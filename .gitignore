@@ -1,0 +1,12 @@
+# === START: [2026-11-27] Базовый gitignore для SSH-клиента на Rust ===
+target/
+Cargo.lock
+**/*.rs.bk
+*.log
+.env
+.env.*
+!.env.example
+.DS_Store
+# Секреты и пользовательские профили с ключами
+/profiles/secrets/
+# === END: [2026-11-27] Базовый gitignore для SSH-клиента на Rust ===
