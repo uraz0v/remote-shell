@@ -1166,9 +1166,10 @@ impl eframe::App for SshApp {
                 let mut trigger_upload_files = false;
                 let mut trigger_upload_folder = false;
 
+// === START: [2026-11-27] Исправление вёрстки SFTP: постоянная кнопка Скачать выбранное, кнопка ⬇ рядом с чекбоксом, левое выравнивание имён ===
                 egui::SidePanel::right("session_sftp_drawer")
                     .resizable(true)
-                    .default_width(560.0)
+                    .default_width(660.0)
                     .min_width(420.0)
                     .show(ctx, |ui| {
                         let (cwd, files, loading, status, progress) = {
@@ -1182,7 +1183,7 @@ impl eframe::App for SshApp {
                             )
                         };
 
-                        // Верхняя строка SFTP панели: путь + спиннер + действия
+                        // Верхняя строка SFTP панели: путь + спиннер
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("SFTP").color(Color32::from_rgb(59, 130, 246)).strong());
                             ui.label(RichText::new(&cwd).monospace().color(Color32::WHITE));
@@ -1192,6 +1193,7 @@ impl eframe::App for SshApp {
                         });
 
                         ui.add_space(4.0);
+                        // Кнопки управления (фиксированный набор, кнопка "Скачать выбранное" всегда на месте!)
                         ui.horizontal_wrapped(|ui| {
                             if ui.button("⬆ Вверх").clicked() {
                                 let parent = std::path::Path::new(&cwd)
@@ -1210,42 +1212,48 @@ impl eframe::App for SshApp {
                             }
                             if ui
                                 .button(
-                                    RichText::new("⬆ Загрузить файлы")
+                                    RichText::new("⬆ Файлы")
                                         .color(Color32::from_rgb(74, 222, 128)),
                                 )
+                                .on_hover_text("Загрузить файлы (Finder)")
                                 .clicked()
                             {
                                 trigger_upload_files = true;
                             }
                             if ui
                                 .button(
-                                    RichText::new("⬆ Загрузить папку")
+                                    RichText::new("⬆ Папку")
                                         .color(Color32::from_rgb(74, 222, 128)),
                                 )
+                                .on_hover_text("Загрузить папку (Finder)")
                                 .clicked()
                             {
                                 trigger_upload_folder = true;
                             }
 
                             let selected_count = self.sftp_selected.len();
-                            if selected_count > 0 {
-                                if ui
-                                    .button(
-                                        RichText::new(format!("⬇ Скачать выбранные ({})", selected_count))
-                                            .color(Color32::from_rgb(96, 165, 250))
-                                            .strong(),
-                                    )
-                                    .clicked()
-                                {
-                                    for f in &files {
-                                        if self.sftp_selected.contains(&f.name) {
-                                            let remote = join_remote_path(&cwd, &f.name);
-                                            download_items.push((remote, f.name.clone(), f.is_dir));
-                                        }
+                            let dl_btn_text = if selected_count > 0 {
+                                format!("⬇ Скачать выбранное ({})", selected_count)
+                            } else {
+                                "⬇ Скачать выбранное".to_string()
+                            };
+                            let dl_btn = egui::Button::new(
+                                RichText::new(dl_btn_text).color(if selected_count > 0 {
+                                    Color32::from_rgb(96, 165, 250)
+                                } else {
+                                    Color32::from_rgb(120, 130, 145)
+                                }),
+                            );
+                            if ui.add_enabled(selected_count > 0, dl_btn).clicked() {
+                                for f in &files {
+                                    if self.sftp_selected.contains(&f.name) {
+                                        let remote = join_remote_path(&cwd, &f.name);
+                                        download_items.push((remote, f.name.clone(), f.is_dir));
                                     }
                                 }
                             }
                         });
+// === END: [2026-11-27] Исправление вёрстки SFTP: постоянная кнопка Скачать выбранное, кнопка ⬇ рядом с чекбоксом, левое выравнивание имён ===
 
                         // Фильтр и статус
                         ui.horizontal(|ui| {
@@ -1310,21 +1318,22 @@ impl eframe::App for SshApp {
 
                         ui.separator();
 
-                        // Таблица файлов (как в Tabby)
+// === START: [2026-11-27] Таблица SFTP с кнопкой ⬇ в начале строки и левым выравниванием столбца Имя ===
+                        // Таблица файлов (чекбокс + ⬇ в начале, затем Имя по левому краю, Размер, Изменён, Права)
                         let filter_q = self.sftp_filter.trim().to_lowercase();
                         egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
                             egui::Grid::new("sftp_files_grid")
                                 .num_columns(6)
-                                .spacing([10.0, 5.0])
+                                .spacing([8.0, 5.0])
                                 .striped(true)
                                 .show(ui, |ui| {
                                     // Заголовки столбцов
+                                    ui.label("");
                                     ui.label("");
                                     ui.label(RichText::new("Имя").strong().color(Color32::from_rgb(160, 170, 185)));
                                     ui.label(RichText::new("Размер").strong().color(Color32::from_rgb(160, 170, 185)));
                                     ui.label(RichText::new("Изменён").strong().color(Color32::from_rgb(160, 170, 185)));
                                     ui.label(RichText::new("Права").strong().color(Color32::from_rgb(160, 170, 185)));
-                                    ui.label("");
                                     ui.end_row();
 
                                     for f in &files {
@@ -1346,12 +1355,28 @@ impl eframe::App for SshApp {
                                             }
                                         }
 
+                                        let dl_tip = if f.is_dir {
+                                            "Скачать папку (рекурсивно)"
+                                        } else {
+                                            "Скачать файл"
+                                        };
+                                        if ui.small_button("⬇").on_hover_text(dl_tip).clicked() {
+                                            download_items.push((
+                                                join_remote_path(&cwd, &f.name),
+                                                f.name.clone(),
+                                                f.is_dir,
+                                            ));
+                                        }
+
                                         let (icon, name_color) = file_icon_and_color(f);
                                         let label_text = format!("{}  {}", icon, f.name);
                                         let item_resp = ui.add(
-                                            egui::Button::new(RichText::new(label_text).color(name_color))
-                                                .frame(false),
+                                            egui::Label::new(RichText::new(label_text).color(name_color))
+                                                .sense(Sense::click()),
                                         );
+                                        if item_resp.hovered() {
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
                                         if item_resp.clicked() && f.is_dir {
                                             self.sftp_selected.clear();
                                             navigate_to = Some(join_remote_path(&cwd, &f.name));
@@ -1377,23 +1402,11 @@ impl eframe::App for SshApp {
                                                 .monospace()
                                                 .color(Color32::from_rgb(140, 150, 165)),
                                         );
-
-                                        let dl_tip = if f.is_dir {
-                                            "Скачать папку (рекурсивно)"
-                                        } else {
-                                            "Скачать файл"
-                                        };
-                                        if ui.small_button("⬇").on_hover_text(dl_tip).clicked() {
-                                            download_items.push((
-                                                join_remote_path(&cwd, &f.name),
-                                                f.name.clone(),
-                                                f.is_dir,
-                                            ));
-                                        }
                                         ui.end_row();
                                     }
                                 });
                         });
+// === END: [2026-11-27] Таблица SFTP с кнопкой ⬇ в начале строки и левым выравниванием столбца Имя ===
 
                         if trigger_upload_files {
                             if let Some(paths) = rfd::FileDialog::new().pick_files() {
