@@ -89,6 +89,8 @@ pub struct Session {
     pub notify_on_finish: bool,
     pub command_started_at: Option<Instant>,
     pub command_start_seq: u64,
+    pub input_line_buf: String,
+    pub last_command: Option<String>,
 }
 // === END: [2026-11-27] Поля активности, прогресса и уведомлений в Session ===
 
@@ -547,6 +549,8 @@ impl Session {
             notify_on_finish: false,
             command_started_at: None,
             command_start_seq: 0,
+            input_line_buf: String::new(),
+            last_command: None,
         })
     }
 
@@ -888,6 +892,8 @@ impl Session {
             notify_on_finish: false,
             command_started_at: None,
             command_start_seq: 0,
+            input_line_buf: String::new(),
+            last_command: None,
         })
     }
 
@@ -895,12 +901,43 @@ impl Session {
         matches!(self.kind, SessionKind::Ssh { .. })
     }
 
-// === START: [2026-11-27] Трекинг запуска команды (Enter), непрочитанной активности и системных уведомлений ===
+// === START: [2026-11-27] Умный трекинг имени запущенной команды и краткого вывода для уведомления ===
     pub fn send_input(&mut self, data: &[u8]) {
         if data.contains(&b'\r') {
+            let typed = self.input_line_buf.trim().to_string();
+            let cmd_name = if !typed.is_empty() {
+                Some(typed)
+            } else {
+                // Если команда вызвана из истории (↑) или Tab-дополнением, берём её из строки промпта
+                self.terminal.last_non_empty_line().and_then(|line| {
+                    for sep in ["# ", "$ ", "> ", "% "] {
+                        if let Some(pos) = line.rfind(sep) {
+                            let after = line[pos + sep.len()..].trim().to_string();
+                            if !after.is_empty() {
+                                return Some(after);
+                            }
+                        }
+                    }
+                    None
+                })
+            };
+            self.last_command = cmd_name;
+            self.input_line_buf.clear();
             self.command_started_at = Some(Instant::now());
             self.command_start_seq = self.terminal.output_seq();
             self.terminal.clear_progress();
+        } else if data == [0x7f] || data == [0x08] {
+            self.input_line_buf.pop();
+        } else if data == [0x03] || data == [0x15] {
+            self.input_line_buf.clear();
+        } else if !data.starts_with(b"\x1b") {
+            if let Ok(s) = std::str::from_utf8(data) {
+                for ch in s.chars() {
+                    if !ch.is_control() {
+                        self.input_line_buf.push(ch);
+                    }
+                }
+            }
         }
         let _ = self.tx_cmd.send(SessionCommand::Input(data.to_vec()));
     }
@@ -916,35 +953,53 @@ impl Session {
 
         if self.notify_on_finish {
             if let Some(started) = self.command_started_at {
-                // Проверяем: команда работала >= 3 сек, был вывод, и поток затих минимум на 2.2 сек
                 if seq > self.command_start_seq
                     && started.elapsed().as_secs() >= 3
                     && self.terminal.last_output_elapsed_ms() >= 2200
                 {
-                    if let Some(last_line) = self.terminal.last_non_empty_line() {
+                    let recent = self.terminal.get_recent_lines(4);
+                    if let Some(last_line) = recent.last() {
                         let t = last_line.trim_end();
-                        let is_prompt_or_closed = t.ends_with('#')
+                        let is_closed = t.contains("[Соединение закрыто")
+                            || (t.contains("Connection to ") && t.contains("closed"));
+                        let is_prompt = t.ends_with('#')
                             || t.ends_with('$')
                             || t.ends_with('>')
-                            || t.ends_with('%')
-                            || t.contains("[Соединение закрыто")
-                            || t.contains("Connection to ") && t.contains("closed");
-                        if is_prompt_or_closed {
+                            || t.ends_with('%');
+
+                        if is_prompt || is_closed {
                             self.command_started_at = None;
                             self.terminal.clear_progress();
-                            let msg = if t.contains("закрыто") || t.contains("closed") {
-                                "Соединение завершено / оборвалось"
+
+                            let cmd_label = self
+                                .last_command
+                                .take()
+                                .unwrap_or_else(|| "Команда".to_string());
+                            let subtitle = format!("Выполнено: {}", truncate_str(&cmd_label, 50));
+
+                            let body = if is_closed {
+                                "Соединение завершено / оборвалось".to_string()
+                            } else if recent.len() >= 2 {
+                                let preview_lines: Vec<String> = recent[..recent.len() - 1]
+                                    .iter()
+                                    .rev()
+                                    .take(2)
+                                    .rev()
+                                    .cloned()
+                                    .collect();
+                                truncate_str(&preview_lines.join(" | "), 140)
                             } else {
-                                "Запущенная команда завершилась"
+                                "Завершено успешно".to_string()
                             };
-                            send_system_notification(&self.title, msg);
+
+                            send_system_notification(&self.title, &subtitle, &body);
                         }
                     }
                 }
             }
         }
     }
-// === END: [2026-11-27] Трекинг запуска команды (Enter), непрочитанной активности и системных уведомлений ===
+// === END: [2026-11-27] Умный трекинг имени запущенной команды и краткого вывода для уведомления ===
 
     pub fn resize(&self, cols: u16, rows: u16) {
         let (cur_rows, cur_cols) = self.terminal.size();
@@ -1025,16 +1080,27 @@ impl Session {
         }
     }
 }
-// === START: [2026-11-27] Кроссплатформенное системное всплывающее уведомление ===
-fn send_system_notification(title: &str, body: &str) {
-    let title = title.replace('"', "\\\"").replace('\'', "");
-    let body = body.replace('"', "\\\"").replace('\'', "");
+// === START: [2026-11-27] Системное уведомление с подзаголовком команды и кратким выводом ===
+fn truncate_str(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{}...", collected)
+    } else {
+        collected
+    }
+}
+
+fn send_system_notification(title: &str, subtitle: &str, body: &str) {
+    let title = title.replace('\\', "\\\\").replace('"', "\\\"");
+    let subtitle = subtitle.replace('\\', "\\\\").replace('"', "\\\"");
+    let body = body.replace('\\', "\\\\").replace('"', "\\\"");
     thread::spawn(move || {
         #[cfg(target_os = "macos")]
         {
             let script = format!(
-                "display notification \"{}\" with title \"Urazov SSH: {}\" sound name \"Glass\"",
-                body, title
+                "display notification \"{}\" with title \"Urazov SSH: {}\" subtitle \"{}\" sound name \"Glass\"",
+                body, title, subtitle
             );
             let _ = std::process::Command::new("osascript")
                 .args(["-e", &script])
@@ -1043,10 +1109,10 @@ fn send_system_notification(title: &str, body: &str) {
         #[cfg(target_os = "linux")]
         {
             let _ = std::process::Command::new("notify-send")
-                .args([&format!("SSH: {}", title), &body])
+                .args([&format!("Urazov SSH: {}", title), &format!("{}\n{}", subtitle, body)])
                 .output();
         }
     });
 }
-// === END: [2026-11-27] Кроссплатформенное системное всплывающее уведомление ===
+// === END: [2026-11-27] Системное уведомление с подзаголовком команды и кратким выводом ===
 // === END: [2026-11-27] Высокоскоростной SFTP (буфер 1 МБ, pipelining, tcp_nodelay), прогресс, папки и мультивыбор ===
