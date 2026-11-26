@@ -322,12 +322,27 @@ impl SshApp {
             }
 // === END: [2026-11-27] Вызов open_quick_connect по Cmd+E ===
 
+// === START: [2026-11-27] Поддержка Event::Copy, Cmd+Shift+Arrows (порядок вкладок) и copy_text ===
             if input.key_pressed(Key::W) && !self.sessions.is_empty() {
                 self.close_current_tab();
             }
 
             if input.key_pressed(Key::C) {
-                self.copy_selection_to_clipboard();
+                self.copy_selection_to_clipboard(ctx);
+            }
+
+            if input.modifiers.shift && input.key_pressed(Key::ArrowLeft) && self.active_tab_index > 0 {
+                self.sessions.swap(self.active_tab_index, self.active_tab_index - 1);
+                self.active_tab_index -= 1;
+                self.save_tabs_state();
+            }
+            if input.modifiers.shift
+                && input.key_pressed(Key::ArrowRight)
+                && self.active_tab_index + 1 < self.sessions.len()
+            {
+                self.sessions.swap(self.active_tab_index, self.active_tab_index + 1);
+                self.active_tab_index += 1;
+                self.save_tabs_state();
             }
 
             if input.key_pressed(Key::Equals) || input.key_pressed(Key::Plus) {
@@ -339,7 +354,12 @@ impl SshApp {
                 let _ = self.profile_store.save();
             }
         }
+
+        if input.events.iter().any(|e| matches!(e, egui::Event::Copy)) {
+            self.copy_selection_to_clipboard(ctx);
+        }
     }
+// === END: [2026-11-27] Поддержка Event::Copy, Cmd+Shift+Arrows (порядок вкладок) и copy_text ===
 
 // === START: [2026-11-27] Автосохранение списка вкладок при открытии и закрытии ===
     fn open_local_tab(&mut self) {
@@ -371,11 +391,13 @@ impl SshApp {
         self.is_selecting = false;
     }
 
-    fn copy_selection_to_clipboard(&self) {
+// === START: [2026-11-27] Надёжное копирование выделения через ctx.copy_text и arboard ===
+    fn copy_selection_to_clipboard(&self, ctx: &egui::Context) {
         if let (Some(start), Some(end)) = (self.selection_start, self.selection_end) {
             if let Some(session) = self.sessions.get(self.active_tab_index) {
                 let text = session.terminal.get_selected_text(start, end);
                 if !text.is_empty() {
+                    ctx.copy_text(text.clone());
                     if let Ok(mut cb) = arboard::Clipboard::new() {
                         let _ = cb.set_text(text);
                     }
@@ -383,6 +405,7 @@ impl SshApp {
             }
         }
     }
+// === END: [2026-11-27] Надёжное копирование выделения через ctx.copy_text и arboard ===
 
     fn connect_with_profile(&mut self, mut profile: Profile) {
         if !self.quick_connect_password.is_empty() {
@@ -611,18 +634,31 @@ impl eframe::App for SshApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    // --- ЛЕВАЯ ЧАСТЬ: Вкладки (только цифра + имя, двойной клик для переименования) ---
+// === START: [2026-11-27] Переименование всех вкладок, перетаскивание мышью и контекстное меню ===
                     let mut tab_to_close: Option<usize> = None;
-                    for i in 0..self.sessions.len() {
+                    let mut swap_tabs: Option<(usize, usize)> = None;
+                    let mut start_rename: Option<usize> = None;
+                    let mut save_after_rename = false;
+                    let num_tabs = self.sessions.len();
+
+                    for i in 0..num_tabs {
                         let is_active = i == self.active_tab_index;
 
                         if self.renaming_tab_index == Some(i) {
                             let resp = ui.add(
                                 egui::TextEdit::singleline(&mut self.renaming_tab_buf)
-                                    .desired_width(110.0),
+                                    .desired_width(120.0),
                             );
                             if self.renaming_just_started {
                                 resp.request_focus();
+                                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), resp.id) {
+                                    let len = self.renaming_tab_buf.chars().count();
+                                    state.cursor.set_char_range(Some(CCursorRange::two(
+                                        CCursor::new(0),
+                                        CCursor::new(len),
+                                    )));
+                                    state.store(ui.ctx(), resp.id);
+                                }
                                 self.renaming_just_started = false;
                             }
                             let enter = ui.input(|inp| inp.key_pressed(Key::Enter));
@@ -631,6 +667,7 @@ impl eframe::App for SshApp {
                                 let new_name = self.renaming_tab_buf.trim().to_string();
                                 if !new_name.is_empty() {
                                     self.sessions[i].title = new_name;
+                                    save_after_rename = true;
                                 }
                                 self.renaming_tab_index = None;
                                 self.suppress_terminal_input_frames = 2;
@@ -646,16 +683,49 @@ impl eframe::App for SshApp {
                                 RichText::new(label_text).color(Color32::from_rgb(155, 165, 180))
                             };
 
-                            let tab_resp = ui.selectable_label(is_active, rich);
+                            let tab_resp = ui
+                                .add(egui::SelectableLabel::new(is_active, rich))
+                                .interact(Sense::click_and_drag());
+
                             if tab_resp.clicked() {
                                 self.active_tab_index = i;
                                 self.clear_selection();
                             }
                             if tab_resp.double_clicked() {
-                                self.renaming_tab_index = Some(i);
-                                self.renaming_tab_buf = self.sessions[i].title.clone();
-                                self.renaming_just_started = true;
+                                start_rename = Some(i);
                             }
+
+                            // Перетаскивание вкладки мышью влево/вправо
+                            if tab_resp.dragged() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                                let delta_x = tab_resp.drag_delta().x;
+                                if delta_x < -18.0 && i > 0 {
+                                    swap_tabs = Some((i, i - 1));
+                                } else if delta_x > 18.0 && i + 1 < num_tabs {
+                                    swap_tabs = Some((i, i + 1));
+                                }
+                            }
+
+                            // Контекстное меню по правому клику
+                            tab_resp.context_menu(|ui| {
+                                if ui.button("✏ Переименовать").clicked() {
+                                    start_rename = Some(i);
+                                    ui.close_menu();
+                                }
+                                if i > 0 && ui.button("◀ Сдвинуть влево (Cmd+Shift+←)").clicked() {
+                                    swap_tabs = Some((i, i - 1));
+                                    ui.close_menu();
+                                }
+                                if i + 1 < num_tabs && ui.button("▶ Сдвинуть вправо (Cmd+Shift+→)").clicked() {
+                                    swap_tabs = Some((i, i + 1));
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui.button("❌ Закрыть вкладку").clicked() {
+                                    tab_to_close = Some(i);
+                                    ui.close_menu();
+                                }
+                            });
 
                             if is_active && ui.small_button("×").clicked() {
                                 tab_to_close = Some(i);
@@ -663,10 +733,29 @@ impl eframe::App for SshApp {
                         }
                     }
 
+                    if let Some(i) = start_rename {
+                        self.renaming_tab_index = Some(i);
+                        self.renaming_tab_buf = self.sessions[i].title.clone();
+                        self.renaming_just_started = true;
+                    }
+                    if let Some((a, b)) = swap_tabs {
+                        self.sessions.swap(a, b);
+                        if self.active_tab_index == a {
+                            self.active_tab_index = b;
+                        } else if self.active_tab_index == b {
+                            self.active_tab_index = a;
+                        }
+                        self.save_tabs_state();
+                    }
+                    if save_after_rename {
+                        self.save_tabs_state();
+                    }
+
                     if let Some(idx) = tab_to_close {
                         self.active_tab_index = idx;
                         self.close_current_tab();
                     }
+// === END: [2026-11-27] Переименование всех вкладок, перетаскивание мышью и контекстное меню ===
 
                     // --- ПРАВАЯ ЧАСТЬ: Все управляющие кнопки в одну строку справа ---
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -745,10 +834,23 @@ impl eframe::App for SshApp {
                             .desired_width(f32::INFINITY)
                             .hint_text("например: srv.my или admin@192.168.1.1"),
                     );
+// === START: [2026-11-27] Блокировка vertical_arrows в host_edit (чтобы стрелки не прыгали в начало/конец текста) ===
                     if self.quick_connect_just_opened {
                         host_edit.request_focus();
                         self.quick_connect_just_opened = false;
                     }
+                    if host_edit.has_focus() {
+                        ui.memory_mut(|m| {
+                            m.set_focus_lock_filter(
+                                host_edit.id,
+                                EventFilter {
+                                    vertical_arrows: true,
+                                    ..Default::default()
+                                },
+                            );
+                        });
+                    }
+// === END: [2026-11-27] Блокировка vertical_arrows в host_edit (чтобы стрелки не прыгали в начало/конец текста) ===
 
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
@@ -1635,6 +1737,7 @@ impl eframe::App for SshApp {
 
                 session.resize(cols, rows);
 
+// === START: [2026-11-27] Контекстное меню копирования/вставки в терминале и безопасный сброс выделения ===
                 let rect = ui.available_rect_before_wrap();
                 let response = ui.interact(rect, term_id, Sense::click_and_drag());
 
@@ -1663,6 +1766,41 @@ impl eframe::App for SshApp {
                 if response.drag_stopped() {
                     is_selecting = false;
                 }
+
+                let mut ctx_copy = false;
+                let mut ctx_paste = false;
+                response.context_menu(|ui| {
+                    if ui
+                        .add_enabled(sel_start.is_some(), egui::Button::new("📋 Копировать (Cmd+C)"))
+                        .clicked()
+                    {
+                        ctx_copy = true;
+                        ui.close_menu();
+                    }
+                    if ui.button("📥 Вставить (Cmd+V)").clicked() {
+                        ctx_paste = true;
+                        ui.close_menu();
+                    }
+                });
+                if ctx_copy {
+                    if let (Some(s), Some(e)) = (sel_start, sel_end) {
+                        let text = session.terminal.get_selected_text(s, e);
+                        if !text.is_empty() {
+                            ctx.copy_text(text.clone());
+                            if let Ok(mut cb) = arboard::Clipboard::new() {
+                                let _ = cb.set_text(text);
+                            }
+                        }
+                    }
+                }
+                if ctx_paste {
+                    if let Ok(mut cb) = arboard::Clipboard::new() {
+                        if let Ok(text) = cb.get_text() {
+                            session.send_paste_safe(&text);
+                        }
+                    }
+                }
+// === END: [2026-11-27] Контекстное меню копирования/вставки в терминале и безопасный сброс выделения ===
 
                 let app_cursor = session
                     .terminal
@@ -1782,18 +1920,65 @@ impl eframe::App for SshApp {
                         _ => None,
                     };
 
+// === START: [2026-11-27] Сплошная отрисовка фона строками (run-length merging) для 100% устранения сетки ===
                     for r in 0..rows as usize {
                         let y = rect.min.y + (r as f32) * line_h;
+                        let y_min = y.floor();
+                        let y_max = (y + line_h).ceil();
+
+                        // 1. Сначала рисуем сплошные полосы фона в строке (объединяя смежные ячейки одного цвета!)
+                        let mut run_color: Option<Color32> = None;
+                        let mut run_start_col: usize = 0;
+
+                        for c in 0..=cols as usize {
+                            let cell_bg = if c < cols as usize {
+                                let is_cursor =
+                                    !hide_cursor && r == cur_row as usize && c == cur_col as usize;
+                                let is_selected = if let Some((s, e)) = sel_range {
+                                    (r, c) >= s && (r, c) <= e
+                                } else {
+                                    false
+                                };
+                                if is_cursor {
+                                    Some(palette.cursor)
+                                } else if is_selected {
+                                    Some(palette.selection)
+                                } else if let Some(cell) = screen.cell(r as u16, c as u16) {
+                                    let mut fg = vt_color_to_egui(cell.fgcolor(), true, cell.bold(), &palette);
+                                    let mut bg = vt_color_to_egui(cell.bgcolor(), false, false, &palette);
+                                    if cell.inverse() {
+                                        std::mem::swap(&mut fg, &mut bg);
+                                    }
+                                    if bg != palette.bg {
+                                        Some(bg)
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+
+                            if cell_bg != run_color {
+                                if let Some(col_val) = run_color {
+                                    let x_min = (rect.min.x + (run_start_col as f32) * char_w).floor();
+                                    let x_max = (rect.min.x + (c as f32) * char_w).ceil();
+                                    painter.rect_filled(
+                                        Rect::from_min_max(Pos2::new(x_min, y_min), Pos2::new(x_max, y_max)),
+                                        0.0,
+                                        col_val,
+                                    );
+                                }
+                                run_color = cell_bg;
+                                run_start_col = c;
+                            }
+                        }
+
+                        // 2. Затем рисуем текст и подчёркивание поверх сплошного фона
                         for c in 0..cols as usize {
                             let x = rect.min.x + (c as f32) * char_w;
-                            // Перекрытие на 0.5px и округление убирает субпиксельную сетку в mc!
-                            let bg_rect = Rect::from_min_max(
-                                Pos2::new(x.floor(), y.floor()),
-                                Pos2::new((x + char_w).ceil() + 0.5, (y + line_h).ceil() + 0.5),
-                            );
-                            let cell_rect =
-                                Rect::from_min_size(Pos2::new(x, y), Vec2::new(char_w, line_h));
-
                             if let Some(cell) = screen.cell(r as u16, c as u16) {
                                 let mut fg = vt_color_to_egui(cell.fgcolor(), true, cell.bold(), &palette);
                                 let mut bg = vt_color_to_egui(cell.bgcolor(), false, false, &palette);
@@ -1804,19 +1989,8 @@ impl eframe::App for SshApp {
 
                                 let is_cursor =
                                     !hide_cursor && r == cur_row as usize && c == cur_col as usize;
-                                let is_selected = if let Some((s, e)) = sel_range {
-                                    (r, c) >= s && (r, c) <= e
-                                } else {
-                                    false
-                                };
-
                                 if is_cursor {
-                                    painter.rect_filled(cell_rect, 1.0, palette.cursor);
                                     fg = palette.bg;
-                                } else if is_selected {
-                                    painter.rect_filled(bg_rect, 0.0, palette.selection);
-                                } else if bg != palette.bg {
-                                    painter.rect_filled(bg_rect, 0.0, bg);
                                 }
 
                                 let text = cell.contents();
@@ -1842,6 +2016,7 @@ impl eframe::App for SshApp {
                             }
                         }
                     }
+// === END: [2026-11-27] Сплошная отрисовка фона строками (run-length merging) для 100% устранения сетки ===
                 }
             });
             self.selection_start = sel_start;

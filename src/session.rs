@@ -5,7 +5,9 @@ use crate::profile::{AuthType, Profile, SavedTab};
 use crate::terminal::SharedTerminal;
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
-use ssh2::{Session as Ssh2Session, Sftp};
+// === START: [2026-11-27] Поддержка legacy KEX/HostKey/Ciphers/MAC и keyboard-interactive для Cisco ASA ===
+use ssh2::{KeyboardInteractivePrompt, MethodType, Prompt, Session as Ssh2Session, Sftp};
+// === END: [2026-11-27] Поддержка legacy KEX/HostKey/Ciphers/MAC и keyboard-interactive для Cisco ASA ===
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -83,6 +85,20 @@ pub struct Session {
     pub sftp_state: Arc<Mutex<SftpState>>,
 }
 
+// === START: [2026-11-27] Настройка legacy-алгоритмов (Cisco ASA) и keyboard-interactive ===
+struct PasswordPrompt(String);
+
+impl KeyboardInteractivePrompt for PasswordPrompt {
+    fn prompt<'a>(
+        &mut self,
+        _username: &str,
+        _instructions: &str,
+        prompts: &[Prompt<'a>],
+    ) -> Vec<String> {
+        prompts.iter().map(|_| self.0.clone()).collect()
+    }
+}
+
 /// Установление и аутентификация SSH-сессии по профилю
 fn establish_ssh_session(profile: &Profile) -> Result<Ssh2Session, String> {
     let tcp_addr = format!("{}:{}", profile.host, profile.port);
@@ -94,20 +110,44 @@ fn establish_ssh_session(profile: &Profile) -> Result<Ssh2Session, String> {
 
     let tcp = TcpStream::connect_timeout(&resolved_addr, Duration::from_secs(10))
         .map_err(|e| format!("Ошибка подключения к {}: {}", resolved_addr, e))?;
-    // Отключаем алгоритм Нагла для минимальных задержек и максимальной скорости SFTP ACK
     let _ = tcp.set_nodelay(true);
 
     let mut sess = Ssh2Session::new().map_err(|e| format!("Ошибка инициализации SSH: {}", e))?;
     sess.set_tcp_stream(tcp);
+
+    // Включаем поддержку как современных, так и legacy алгоритмов (для Cisco ASA / IOS)
+    let _ = sess.method_pref(
+        MethodType::Kex,
+        "curve25519-sha256,curve25519-sha256@libssh.org,ecdh-sha2-nistp256,ecdh-sha2-nistp384,ecdh-sha2-nistp521,diffie-hellman-group-exchange-sha256,diffie-hellman-group14-sha256,diffie-hellman-group14-sha1,diffie-hellman-group1-sha1,diffie-hellman-group-exchange-sha1",
+    );
+    let _ = sess.method_pref(
+        MethodType::HostKey,
+        "ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,rsa-sha2-512,rsa-sha2-256,ssh-rsa",
+    );
+    let crypt = "chacha20-poly1305@openssh.com,aes128-gcm@openssh.com,aes256-gcm@openssh.com,aes256-ctr,aes192-ctr,aes128-ctr,aes256-cbc,aes192-cbc,aes128-cbc,3des-cbc";
+    let _ = sess.method_pref(MethodType::CryptCs, crypt);
+    let _ = sess.method_pref(MethodType::CryptSc, crypt);
+    let mac = "hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com,hmac-sha2-256,hmac-sha2-512,hmac-sha1,hmac-sha1-96";
+    let _ = sess.method_pref(MethodType::MacCs, mac);
+    let _ = sess.method_pref(MethodType::MacSc, mac);
+
     sess.handshake().map_err(|e| format!("Ошибка SSH Handshake: {}", e))?;
 
     let mut authed = false;
 
     if let Some(pwd) = &profile.session_password {
-        if !pwd.is_empty() && sess.userauth_password(&profile.username, pwd).is_ok() {
-            authed = sess.authenticated();
+        if !pwd.is_empty() {
+            if sess.userauth_password(&profile.username, pwd).is_ok() {
+                authed = sess.authenticated();
+            }
+            if !authed {
+                let mut prompter = PasswordPrompt(pwd.clone());
+                let _ = sess.userauth_keyboard_interactive(&profile.username, &mut prompter);
+                authed = sess.authenticated();
+            }
         }
     }
+// === END: [2026-11-27] Настройка legacy-алгоритмов (Cisco ASA) и keyboard-interactive ===
 
     if !authed {
         if let AuthType::KeyFile(path) = &profile.auth_type {

@@ -21,11 +21,12 @@ pub struct ThemePalette {
 
 pub fn get_theme_palette(theme: TerminalTheme) -> ThemePalette {
     match theme {
+// === START: [2026-11-27] Непрозрачный цвет выделения без сетки при перекрытии ===
         TerminalTheme::PureBlack => ThemePalette {
             bg: Color32::from_rgb(0, 0, 0),
             fg: Color32::from_rgb(245, 248, 250),
             cursor: Color32::from_rgb(240, 244, 248),
-            selection: Color32::from_rgba_premultiplied(59, 130, 246, 110),
+            selection: Color32::from_rgb(30, 64, 145),
             ui_panel_bg: Color32::from_rgb(10, 11, 14),
             ui_bar_bg: Color32::from_rgb(14, 16, 20),
         },
@@ -33,7 +34,7 @@ pub fn get_theme_palette(theme: TerminalTheme) -> ThemePalette {
             bg: Color32::from_rgb(10, 12, 16),
             fg: Color32::from_rgb(230, 237, 243),
             cursor: Color32::from_rgb(220, 225, 235),
-            selection: Color32::from_rgba_premultiplied(59, 130, 246, 100),
+            selection: Color32::from_rgb(30, 64, 145),
             ui_panel_bg: Color32::from_rgb(18, 21, 28),
             ui_bar_bg: Color32::from_rgb(22, 26, 35),
         },
@@ -41,7 +42,7 @@ pub fn get_theme_palette(theme: TerminalTheme) -> ThemePalette {
             bg: Color32::from_rgb(40, 42, 54),
             fg: Color32::from_rgb(248, 248, 242),
             cursor: Color32::from_rgb(248, 248, 242),
-            selection: Color32::from_rgba_premultiplied(68, 71, 90, 180),
+            selection: Color32::from_rgb(68, 71, 90),
             ui_panel_bg: Color32::from_rgb(33, 34, 44),
             ui_bar_bg: Color32::from_rgb(28, 29, 38),
         },
@@ -49,7 +50,7 @@ pub fn get_theme_palette(theme: TerminalTheme) -> ThemePalette {
             bg: Color32::from_rgb(0, 43, 54),
             fg: Color32::from_rgb(238, 232, 213),
             cursor: Color32::from_rgb(147, 161, 161),
-            selection: Color32::from_rgba_premultiplied(7, 54, 66, 180),
+            selection: Color32::from_rgb(7, 54, 66),
             ui_panel_bg: Color32::from_rgb(0, 35, 44),
             ui_bar_bg: Color32::from_rgb(0, 30, 38),
         },
@@ -57,10 +58,11 @@ pub fn get_theme_palette(theme: TerminalTheme) -> ThemePalette {
             bg: Color32::from_rgb(29, 32, 33),
             fg: Color32::from_rgb(235, 219, 178),
             cursor: Color32::from_rgb(235, 219, 178),
-            selection: Color32::from_rgba_premultiplied(80, 73, 69, 180),
+            selection: Color32::from_rgb(80, 73, 69),
             ui_panel_bg: Color32::from_rgb(24, 26, 27),
             ui_bar_bg: Color32::from_rgb(20, 22, 23),
         },
+// === END: [2026-11-27] Непрозрачный цвет выделения без сетки при перекрытии ===
     }
 }
 
