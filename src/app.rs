@@ -1,6 +1,9 @@
 // === START: [2026-11-27] Обновлённый UI: единая верхняя панель, PureBlack тема, масштаб UI, настройки тем/шрифтов, без сетки в mc, Finder/DragDrop SFTP ===
 // === START: [2026-11-27] Подключение chrono, HashSet и полей для улучшенного SFTP и UI-шрифта ===
-use crate::profile::{resolve_from_ssh_config, uuid_simple, AuthType, Profile, ProfileStore, TerminalTheme};
+use crate::profile::{
+    resolve_from_ssh_config, uuid_simple, AuthType, Profile, ProfileStore, SavedSplitNode,
+    SavedTab, TerminalTheme,
+};
 use crate::session::{RemoteFileEntry, Session};
 use crate::terminal::{get_theme_palette, vt_color_to_egui};
 use chrono::{DateTime, Local};
@@ -90,6 +93,40 @@ impl SplitNode {
             }
         }
     }
+
+    fn to_saved(&self) -> SavedSplitNode {
+        match self {
+            SplitNode::Leaf(idx) => SavedSplitNode::Leaf(*idx),
+            SplitNode::Split {
+                horizontal,
+                ratio,
+                first,
+                second,
+            } => SavedSplitNode::Split {
+                horizontal: *horizontal,
+                ratio: *ratio,
+                first: Box::new(first.to_saved()),
+                second: Box::new(second.to_saved()),
+            },
+        }
+    }
+
+    fn from_saved(s: &SavedSplitNode) -> Self {
+        match s {
+            SavedSplitNode::Leaf(idx) => SplitNode::Leaf(*idx),
+            SavedSplitNode::Split {
+                horizontal,
+                ratio,
+                first,
+                second,
+            } => SplitNode::Split {
+                horizontal: *horizontal,
+                ratio: *ratio,
+                first: Box::new(SplitNode::from_saved(first)),
+                second: Box::new(SplitNode::from_saved(second)),
+            },
+        }
+    }
 }
 
 pub struct Tab {
@@ -165,16 +202,21 @@ impl Tab {
             BroadcastMode::Off => vec![self.active_pane],
             BroadcastMode::All => (0..self.panes.len()).collect(),
             BroadcastMode::Selected => {
+                // Если у активного окна кнопка 📡 выключена — ввод идёт ТОЛЬКО в это активное окно.
+                // Если включена — ввод рассылается во все окна, у которых включена 📡.
+                if !self.broadcast_targets.contains(&self.active_pane) {
+                    return vec![self.active_pane];
+                }
                 let mut v: Vec<usize> = self
                     .broadcast_targets
                     .iter()
                     .copied()
                     .filter(|&i| i < self.panes.len())
                     .collect();
-                if !v.contains(&self.active_pane) && self.active_pane < self.panes.len() {
+                v.sort_unstable();
+                if v.is_empty() && self.active_pane < self.panes.len() {
                     v.push(self.active_pane);
                 }
-                v.sort_unstable();
                 v
             }
         }
@@ -218,8 +260,22 @@ impl Tab {
     }
 
     pub fn poll_all(&mut self, is_tab_active: bool, notify_output_lines: usize) {
-        for (idx, p) in self.panes.iter_mut().enumerate() {
-            p.poll_activity_and_notify(is_tab_active && idx == self.active_pane, notify_output_lines);
+        for p in &mut self.panes {
+            p.poll_activity_and_notify(is_tab_active, notify_output_lines);
+        }
+    }
+
+    pub fn reconnect_pane(&mut self, idx: usize) {
+        if let Some(old_s) = self.panes.get(idx) {
+            if let Some(new_s) = old_s.reconnect_clone() {
+                self.panes[idx] = new_s;
+            }
+        }
+    }
+
+    pub fn reconnect_all(&mut self) {
+        for idx in 0..self.panes.len() {
+            self.reconnect_pane(idx);
         }
     }
 }
@@ -331,33 +387,75 @@ impl SshApp {
 // === END: [2026-11-27] Поля для SFTP мультивыбора, фильтра, создания папок и Retina UI scale ===
 
 // === START: [2026-11-27] Восстановление вкладок и части истории прошлой сессии при старте ===
+// === START: [2026-11-27] Восстановление многооконных split-вкладок и их истории при старте ===
         if app.profile_store.restore_tabs_on_startup && !app.profile_store.saved_tabs.is_empty() {
             let saved = app.profile_store.saved_tabs.clone();
             let saved_active = app.profile_store.saved_active_tab;
             for tab in saved {
-                let res = if let Some(prof) = tab.profile {
-                    Session::new_ssh(prof, 120, 36)
-                } else {
-                    Session::new_local(120, 36)
-                };
-                if let Ok(mut sess) = res {
-                    sess.title = tab.title;
-                    if !tab.history_lines.is_empty() {
-                        let mut preview = String::from("\x1b[90m--- [История прошлой сессии] ---\r\n");
-                        for line in &tab.history_lines {
-                            preview.push_str(line);
-                            preview.push_str("\r\n");
+                if !tab.panes.is_empty() {
+                    let mut panes = Vec::new();
+                    for sp in &tab.panes {
+                        let res = if let Some(prof) = &sp.profile {
+                            Session::new_ssh(prof.clone(), 120, 36)
+                        } else {
+                            Session::new_local(120, 36)
+                        };
+                        if let Ok(mut sess) = res {
+                            sess.title = sp.title.clone();
+                            if !sp.history_lines.is_empty() {
+                                let mut preview = String::from("\x1b[90m--- [История прошлой сессии] ---\r\n");
+                                for line in &sp.history_lines {
+                                    preview.push_str(line);
+                                    preview.push_str("\r\n");
+                                }
+                                preview.push_str("--- [Новая сессия] ---\x1b[0m\r\n");
+                                sess.terminal.write_bytes(preview.as_bytes());
+                            }
+                            panes.push(sess);
                         }
-                        preview.push_str("--- [Новая сессия] ---\x1b[0m\r\n");
-                        sess.terminal.write_bytes(preview.as_bytes());
                     }
-                    app.tabs.push(Tab::from_session(sess));
+                    if !panes.is_empty() {
+                        let layout = tab
+                            .layout
+                            .as_ref()
+                            .map(SplitNode::from_saved)
+                            .unwrap_or(SplitNode::Leaf(0));
+                        let active_pane = tab.active_pane.min(panes.len() - 1);
+                        app.tabs.push(Tab {
+                            title: tab.title,
+                            panes,
+                            layout,
+                            active_pane,
+                            broadcast_mode: BroadcastMode::Off,
+                            broadcast_targets: HashSet::new(),
+                        });
+                    }
+                } else {
+                    let res = if let Some(prof) = tab.profile {
+                        Session::new_ssh(prof, 120, 36)
+                    } else {
+                        Session::new_local(120, 36)
+                    };
+                    if let Ok(mut sess) = res {
+                        sess.title = tab.title;
+                        if !tab.history_lines.is_empty() {
+                            let mut preview = String::from("\x1b[90m--- [История прошлой сессии] ---\r\n");
+                            for line in &tab.history_lines {
+                                preview.push_str(line);
+                                preview.push_str("\r\n");
+                            }
+                            preview.push_str("--- [Новая сессия] ---\x1b[0m\r\n");
+                            sess.terminal.write_bytes(preview.as_bytes());
+                        }
+                        app.tabs.push(Tab::from_session(sess));
+                    }
                 }
             }
             if !app.tabs.is_empty() {
                 app.active_tab_index = saved_active.min(app.tabs.len() - 1);
             }
         }
+// === END: [2026-11-27] Восстановление многооконных split-вкладок и их истории при старте ===
 
         if app.tabs.is_empty() {
             if let Ok(sess) = Session::new_local(120, 36) {
@@ -623,6 +721,7 @@ impl SshApp {
                 s.title = "local".to_string();
                 tab.split_active(horizontal, s);
                 self.clear_selection();
+                self.save_tabs_state();
             }
         }
     }
@@ -641,6 +740,7 @@ impl SshApp {
             self.close_current_tab();
         } else {
             self.clear_selection();
+            self.save_tabs_state();
         }
     }
 
@@ -852,12 +952,16 @@ impl SshApp {
         self.profile_store.saved_tabs = self
             .tabs
             .iter()
-            .filter_map(|t| {
-                t.active_session().map(|s| {
-                    let mut st = s.to_saved_tab();
-                    st.title = t.title.clone();
-                    st
-                })
+            .map(|t| {
+                let first_saved = t.active_session().map(|s| s.to_saved_tab());
+                SavedTab {
+                    title: t.title.clone(),
+                    profile: first_saved.as_ref().and_then(|s| s.profile.clone()),
+                    history_lines: first_saved.map(|s| s.history_lines).unwrap_or_default(),
+                    panes: t.panes.iter().map(|p| p.to_saved_pane()).collect(),
+                    layout: Some(t.layout.to_saved()),
+                    active_pane: t.active_pane,
+                }
             })
             .collect();
         self.profile_store.saved_active_tab = self.active_tab_index;
@@ -939,6 +1043,7 @@ impl eframe::App for SshApp {
                 ui.horizontal(|ui| {
 // === START: [2026-11-27] Плавное перетаскивание вкладок мышью по центрам прямоугольников ===
                     let mut tab_to_close: Option<usize> = None;
+                    let mut tab_to_reconnect: Option<usize> = None;
                     let mut swap_tabs: Option<(usize, usize)> = None;
                     let mut start_rename: Option<usize> = None;
                     let mut save_after_rename = false;
@@ -1038,6 +1143,10 @@ impl eframe::App for SshApp {
                                     start_rename = Some(i);
                                     ui.close_menu();
                                 }
+                                if ui.button("🔄 Переподключить вкладку").clicked() {
+                                    tab_to_reconnect = Some(i);
+                                    ui.close_menu();
+                                }
                                 let mut notify_val = self.tabs[i].any_notify();
                                 if ui
                                     .checkbox(&mut notify_val, "🔔 Уведомить о завершении команды")
@@ -1116,6 +1225,11 @@ impl eframe::App for SshApp {
                         self.save_tabs_state();
                     }
 
+                    if let Some(idx) = tab_to_reconnect {
+                        if let Some(t) = self.tabs.get_mut(idx) {
+                            t.reconnect_all();
+                        }
+                    }
                     if let Some(idx) = tab_to_close {
                         self.active_tab_index = idx;
                         self.close_current_tab();
@@ -1192,6 +1306,7 @@ impl eframe::App for SshApp {
                                         .clicked()
                                     {
                                         tab.broadcast_mode = BroadcastMode::All;
+                                        tab.broadcast_targets = (0..tab.panes.len()).collect();
                                         ui.close_menu();
                                     }
                                     if ui
@@ -1204,9 +1319,12 @@ impl eframe::App for SshApp {
                                     for idx in 0..tab.panes.len() {
                                         let mut checked = tab.broadcast_mode == BroadcastMode::All
                                             || (tab.broadcast_mode == BroadcastMode::Selected
-                                                && (tab.broadcast_targets.contains(&idx) || idx == tab.active_pane));
+                                                && tab.broadcast_targets.contains(&idx));
                                         let label = format!("[{}] {}", idx + 1, tab.panes[idx].title);
                                         if ui.checkbox(&mut checked, label).changed() {
+                                            if tab.broadcast_mode == BroadcastMode::All {
+                                                tab.broadcast_targets = (0..tab.panes.len()).collect();
+                                            }
                                             tab.broadcast_mode = BroadcastMode::Selected;
                                             if checked {
                                                 tab.broadcast_targets.insert(idx);
@@ -1220,6 +1338,15 @@ impl eframe::App for SshApp {
                         }
 
                         if !self.tabs.is_empty() {
+                            if ui
+                                .button("🔄")
+                                .on_hover_text("Переподключить все панели вкладки")
+                                .clicked()
+                            {
+                                if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
+                                    tab.reconnect_all();
+                                }
+                            }
                             if ui
                                 .button("⬓")
                                 .on_hover_text("Разделить вниз (Cmd+Shift+D)")
@@ -1899,6 +2026,7 @@ impl eframe::App for SshApp {
         let suppress_input = self.suppress_terminal_input_frames > 0;
 
         let mut close_tab_after = false;
+        let mut save_tabs_after = false;
         let mut split_local_after: Option<bool> = None;
         let mut split_ssh_after: Option<bool> = None;
         let mut dup_ssh_after: Option<(Profile, bool)> = None;
@@ -2216,6 +2344,7 @@ impl eframe::App for SshApp {
                 let full_rect = ui.available_rect_before_wrap();
                 let mut focus_pane: Option<usize> = None;
                 let mut close_pane_idx: Option<usize> = None;
+                let mut reconnect_pane_idx: Option<usize> = None;
                 let mut toggle_bcast_idx: Option<usize> = None;
                 let mut pending_input: Vec<u8> = Vec::new();
                 let mut pending_paste: Option<String> = None;
@@ -2233,6 +2362,7 @@ impl eframe::App for SshApp {
                     is_selecting: &mut is_selecting,
                     focus_pane: &mut focus_pane,
                     close_pane_idx: &mut close_pane_idx,
+                    reconnect_pane_idx: &mut reconnect_pane_idx,
                     toggle_bcast_idx: &mut toggle_bcast_idx,
                     split_local_req: &mut split_local_after,
                     split_ssh_req: &mut split_ssh_after,
@@ -2291,6 +2421,9 @@ impl eframe::App for SshApp {
                         }
                     }
                 }
+                if let Some(idx) = reconnect_pane_idx {
+                    tab.reconnect_pane(idx);
+                }
                 if let Some(idx) = close_pane_idx {
                     if tab.close_pane(idx) {
                         close_tab_after = true;
@@ -2298,6 +2431,7 @@ impl eframe::App for SshApp {
                         sel_start = None;
                         sel_end = None;
                         is_selecting = false;
+                        save_tabs_after = true;
                     }
                 }
             });
@@ -2318,6 +2452,8 @@ impl eframe::App for SshApp {
 
         if close_tab_after {
             self.close_current_tab();
+        } else if save_tabs_after {
+            self.save_tabs_state();
         }
         if let Some(horiz) = split_local_after {
             self.split_active_with_local(horiz);
@@ -2350,6 +2486,7 @@ struct PaneRenderCtx<'a> {
     is_selecting: &'a mut bool,
     focus_pane: &'a mut Option<usize>,
     close_pane_idx: &'a mut Option<usize>,
+    reconnect_pane_idx: &'a mut Option<usize>,
     toggle_bcast_idx: &'a mut Option<usize>,
     split_local_req: &'a mut Option<bool>,
     split_ssh_req: &'a mut Option<bool>,
@@ -2484,7 +2621,12 @@ fn render_single_pane(
     let is_bcast_target = match broadcast_mode {
         BroadcastMode::Off => false,
         BroadcastMode::All => true,
-        BroadcastMode::Selected => broadcast_targets.contains(&pane_idx) || is_active,
+        BroadcastMode::Selected => broadcast_targets.contains(&pane_idx),
+    };
+    let active_sends_broadcast = match broadcast_mode {
+        BroadcastMode::Off => false,
+        BroadcastMode::All => true,
+        BroadcastMode::Selected => broadcast_targets.contains(&active_pane),
     };
 
     let mut term_rect = pane_rect;
@@ -2506,7 +2648,7 @@ fn render_single_pane(
         };
         ui.painter().rect_filled(header_rect, 0.0, header_bg);
 
-        let border_col = if is_bcast_target && broadcast_mode != BroadcastMode::Off {
+        let border_col = if is_bcast_target && active_sends_broadcast {
             if is_active {
                 Color32::from_rgb(251, 146, 60)
             } else {
@@ -2514,11 +2656,13 @@ fn render_single_pane(
             }
         } else if is_active {
             Color32::from_rgb(56, 189, 248)
+        } else if is_bcast_target {
+            Color32::from_rgb(140, 90, 40)
         } else {
             Color32::from_rgb(38, 44, 56)
         };
         ui.painter()
-            .rect_stroke(pane_rect, 0.0, Stroke::new(1.2, border_col));
+            .rect_stroke(pane_rect, 0.0, Stroke::new(1.2_f32, border_col));
 
         ui.allocate_new_ui(
             egui::UiBuilder::new().max_rect(header_rect.shrink2(Vec2::new(6.0, 2.0))),
@@ -2546,14 +2690,21 @@ fn render_single_pane(
                         if ui.small_button("×").on_hover_text("Закрыть панель").clicked() {
                             *rcx.close_pane_idx = Some(pane_idx);
                         }
-                        let bcast_btn = if is_bcast_target && broadcast_mode != BroadcastMode::Off {
+                        if ui
+                            .small_button("🔄")
+                            .on_hover_text("Переподключить панель")
+                            .clicked()
+                        {
+                            *rcx.reconnect_pane_idx = Some(pane_idx);
+                        }
+                        let bcast_btn = if is_bcast_target {
                             RichText::new("📡").color(Color32::from_rgb(251, 146, 60))
                         } else {
                             RichText::new("📡").color(Color32::from_rgb(110, 120, 135))
                         };
                         if ui
                             .small_button(bcast_btn)
-                            .on_hover_text("Включить/исключить панель из рассылки ввода")
+                            .on_hover_text("Включить/выключить участие окна в рассылке (если выключено — ввод остаётся только в этом окне)")
                             .clicked()
                         {
                             *rcx.toggle_bcast_idx = Some(pane_idx);
@@ -2615,6 +2766,7 @@ fn render_single_pane(
 
     let mut ctx_copy = false;
     let mut ctx_paste = false;
+    let mut ctx_reconnect = false;
     let mut ctx_split_ssh_h = false;
     let mut ctx_split_ssh_v = false;
     let mut ctx_split_loc_h = false;
@@ -2636,6 +2788,10 @@ fn render_single_pane(
         }
         if ui.button("📥 Вставить (Cmd+V)").clicked() {
             ctx_paste = true;
+            ui.close_menu();
+        }
+        if ui.button("🔄 Переподключить это окно").clicked() {
+            ctx_reconnect = true;
             ui.close_menu();
         }
         ui.separator();
@@ -2686,6 +2842,9 @@ fn render_single_pane(
                 *rcx.pending_paste = Some(text);
             }
         }
+    }
+    if ctx_reconnect {
+        *rcx.reconnect_pane_idx = Some(pane_idx);
     }
     if ctx_split_ssh_h {
         *rcx.focus_pane = Some(pane_idx);
@@ -2812,12 +2971,33 @@ fn render_single_pane(
         });
     }
 
+// === START: [2026-11-27] Прокрутка истории терминала колесом мыши / тачпадом ===
+    if response.hovered() && !rcx.modal_open {
+        let scroll_y = rcx.ctx.input(|i| i.smooth_scroll_delta.y);
+        if scroll_y.abs() > 0.5 {
+            if let Ok(mut parser) = session.terminal.parser.lock() {
+                if !parser.screen().alternate_screen() {
+                    let cur_sb = parser.screen().scrollback();
+                    let lines_delta = ((scroll_y.abs() / line_h).round() as usize).max(1);
+                    let new_sb = if scroll_y > 0.0 {
+                        cur_sb.saturating_add(lines_delta)
+                    } else {
+                        cur_sb.saturating_sub(lines_delta)
+                    };
+                    parser.set_scrollback(new_sb);
+                }
+            }
+        }
+    }
+// === END: [2026-11-27] Прокрутка истории терминала колесом мыши / тачпадом ===
+
     let palette = rcx.palette;
     let painter = ui.painter_at(term_rect);
     if let Ok(parser) = session.terminal.parser.lock() {
         let screen = parser.screen();
+        let scrollback_offset = screen.scrollback();
         let (cur_row, cur_col) = screen.cursor_position();
-        let hide_cursor = screen.hide_cursor();
+        let hide_cursor = screen.hide_cursor() || scrollback_offset > 0;
 
         let sel_range = if is_active {
             match (*rcx.sel_start, *rcx.sel_end) {
@@ -2920,6 +3100,22 @@ fn render_single_pane(
                     }
                 }
             }
+        }
+        if scrollback_offset > 0 {
+            let badge_text = format!("↑ {}", scrollback_offset);
+            let badge_pos = Pos2::new(term_rect.max.x - 10.0, term_rect.max.y - 8.0);
+            let badge_rect = Rect::from_min_max(
+                Pos2::new(badge_pos.x - 56.0, badge_pos.y - 18.0),
+                badge_pos,
+            );
+            painter.rect_filled(badge_rect, 4.0, Color32::from_rgba_unmultiplied(30, 41, 59, 220));
+            painter.text(
+                badge_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                badge_text,
+                FontId::proportional(11.0),
+                Color32::from_rgb(56, 189, 248),
+            );
         }
     }
 }

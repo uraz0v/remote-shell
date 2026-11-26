@@ -150,13 +150,40 @@ impl TerminalTheme {
 }
 
 // === START: [2026-11-27] Добавление SavedTab и настройки restore_tabs_on_startup ===
+// === START: [2026-11-27] Сохранение split-панелей и их макета в SavedTab ===
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedPane {
+    pub title: String,
+    pub profile: Option<Profile>,
+    #[serde(default)]
+    pub history_lines: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum SavedSplitNode {
+    Leaf(usize),
+    Split {
+        horizontal: bool,
+        ratio: f32,
+        first: Box<SavedSplitNode>,
+        second: Box<SavedSplitNode>,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SavedTab {
     pub title: String,
     pub profile: Option<Profile>,
     #[serde(default)]
     pub history_lines: Vec<String>,
+    #[serde(default)]
+    pub panes: Vec<SavedPane>,
+    #[serde(default)]
+    pub layout: Option<SavedSplitNode>,
+    #[serde(default)]
+    pub active_pane: usize,
 }
+// === END: [2026-11-27] Сохранение split-панелей и их макета в SavedTab ===
 
 fn default_true() -> bool {
     true

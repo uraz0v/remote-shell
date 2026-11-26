@@ -941,12 +941,36 @@ impl Session {
         })
     }
 
+// === START: [2026-11-27] Метод reconnect_clone для переподключения отдельной панели или вкладки ===
+    pub fn reconnect_clone(&self) -> Option<Session> {
+        let (rows, cols) = self.terminal.size();
+        let res = match &self.kind {
+            SessionKind::Ssh { profile, .. } => Session::new_ssh(profile.clone(), cols, rows),
+            SessionKind::Local => Session::new_local(cols, rows),
+        };
+        if let Ok(mut new_s) = res {
+            new_s.title = self.title.clone();
+            new_s.notify_on_finish = self.notify_on_finish;
+            Some(new_s)
+        } else {
+            None
+        }
+    }
+// === END: [2026-11-27] Метод reconnect_clone для переподключения отдельной панели или вкладки ===
+
     pub fn is_ssh(&self) -> bool {
         matches!(self.kind, SessionKind::Ssh { .. })
     }
 
 // === START: [2026-11-27] Умный трекинг имени запущенной команды и краткого вывода для уведомления ===
+// === START: [2026-11-27] Сброс scrollback в 0 при вводе с клавиатуры ===
     pub fn send_input(&mut self, data: &[u8]) {
+        if let Ok(mut p) = self.terminal.parser.lock() {
+            if p.screen().scrollback() > 0 {
+                p.set_scrollback(0);
+            }
+        }
+// === END: [2026-11-27] Сброс scrollback в 0 при вводе с клавиатуры ===
         if data.contains(&b'\r') {
 // === START: [2026-11-27] Приоритет чтения итоговой команды из строки промпта терминала (учёт правок стрелками/истории) ===
             let prompt_cmd = self.terminal.last_non_empty_line().and_then(|line| {
@@ -1059,6 +1083,11 @@ impl Session {
     }
 
     pub fn send_paste_safe(&self, text: &str) {
+        if let Ok(mut p) = self.terminal.parser.lock() {
+            if p.screen().scrollback() > 0 {
+                p.set_scrollback(0);
+            }
+        }
         let tx = self.tx_cmd.clone();
         let delay_ms = self.paste_delay_ms;
         let text = text.to_string();
@@ -1104,6 +1133,18 @@ impl Session {
     }
 
 // === START: [2026-11-27] Метод to_saved_tab для сохранения вкладок и части истории ===
+    pub fn to_saved_pane(&self) -> crate::profile::SavedPane {
+        let profile = match &self.kind {
+            SessionKind::Local => None,
+            SessionKind::Ssh { profile, .. } => Some(profile.clone()),
+        };
+        crate::profile::SavedPane {
+            title: self.title.clone(),
+            profile,
+            history_lines: self.terminal.get_recent_lines(60),
+        }
+    }
+
     pub fn to_saved_tab(&self) -> SavedTab {
         let profile = match &self.kind {
             SessionKind::Local => None,
@@ -1113,6 +1154,9 @@ impl Session {
             title: self.title.clone(),
             profile,
             history_lines: self.terminal.get_recent_lines(60),
+            panes: Vec::new(),
+            layout: None,
+            active_pane: 0,
         }
     }
 
