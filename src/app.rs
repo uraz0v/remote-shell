@@ -585,7 +585,7 @@ impl eframe::App for SshApp {
 // === START: [2026-11-27] Опрос активности и уведомлений для всех вкладок ===
         for i in 0..self.sessions.len() {
             let is_active = i == self.active_tab_index;
-            self.sessions[i].poll_activity_and_notify(is_active);
+            self.sessions[i].poll_activity_and_notify(is_active, self.profile_store.notify_output_lines);
         }
 // === END: [2026-11-27] Опрос активности и уведомлений для всех вкладок ===
 
@@ -1267,6 +1267,23 @@ impl eframe::App for SshApp {
                                             let _ = self.profile_store.save();
                                         }
                                         ui.end_row();
+
+// === START: [2026-11-27] Настройка количества строк вывода в системном уведомлении ===
+                                        ui.label("Строк вывода в уведомлении:");
+                                        if ui
+                                            .add(
+                                                egui::DragValue::new(
+                                                    &mut self.profile_store.notify_output_lines,
+                                                )
+                                                .range(0..=10)
+                                                .speed(0.1),
+                                            )
+                                            .changed()
+                                        {
+                                            let _ = self.profile_store.save();
+                                        }
+                                        ui.end_row();
+// === END: [2026-11-27] Настройка количества строк вывода в системном уведомлении ===
                                     });
 // === END: [2026-11-27] Настройка восстановления вкладок при открытии программы ===
                             }

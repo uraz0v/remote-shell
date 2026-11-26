@@ -173,13 +173,21 @@ pub struct ProfileStore {
     pub default_username: String,
     #[serde(default)]
     pub window_state: WindowState,
+// === START: [2026-11-27] Настройка количества строк вывода в системном уведомлении (notify_output_lines) ===
     #[serde(default = "default_true")]
     pub restore_tabs_on_startup: bool,
+    #[serde(default = "default_notify_output_lines")]
+    pub notify_output_lines: usize,
     #[serde(default)]
     pub saved_tabs: Vec<SavedTab>,
     #[serde(default)]
     pub saved_active_tab: usize,
 }
+
+fn default_notify_output_lines() -> usize {
+    2
+}
+// === END: [2026-11-27] Настройка количества строк вывода в системном уведомлении (notify_output_lines) ===
 
 fn default_font_size() -> f32 {
     15.0
@@ -210,6 +218,7 @@ impl Default for ProfileStore {
             default_username: whoami(),
             window_state: WindowState::default(),
             restore_tabs_on_startup: true,
+            notify_output_lines: default_notify_output_lines(),
             saved_tabs: Vec::new(),
             saved_active_tab: 0,
         }
@@ -239,6 +248,9 @@ impl ProfileStore {
                 if store.ui_font_size < 10.0 || store.ui_font_size > 28.0 {
                     store.ui_font_size = default_ui_font_size();
                 }
+                if store.notify_output_lines > 10 {
+                    store.notify_output_lines = default_notify_output_lines();
+                }
                 store.window_state = store.window_state.sanitized();
                 return store;
             }
@@ -257,6 +269,7 @@ impl ProfileStore {
             default_username: whoami(),
             window_state: WindowState::default(),
             restore_tabs_on_startup: true,
+            notify_output_lines: default_notify_output_lines(),
             saved_tabs: Vec::new(),
             saved_active_tab: 0,
         };

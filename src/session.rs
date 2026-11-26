@@ -111,14 +111,31 @@ impl KeyboardInteractivePrompt for PasswordPrompt {
 /// Установление и аутентификация SSH-сессии по профилю
 fn establish_ssh_session(profile: &Profile) -> Result<Ssh2Session, String> {
     let tcp_addr = format!("{}:{}", profile.host, profile.port);
-    let resolved_addr = tcp_addr
+// === START: [2026-11-27] Перебор всех DNS-адресов с приоритетом IPv4 (fallback с IPv6 при No route to host) ===
+    let mut addrs: Vec<std::net::SocketAddr> = tcp_addr
         .to_socket_addrs()
         .map_err(|e| format!("Ошибка DNS для {}: {}", tcp_addr, e))?
-        .next()
-        .ok_or_else(|| format!("Не удалось разрешить адрес {}", tcp_addr))?;
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("Не удалось разрешить адрес {}", tcp_addr));
+    }
+    addrs.sort_by_key(|a| if a.is_ipv4() { 0 } else { 1 });
 
-    let tcp = TcpStream::connect_timeout(&resolved_addr, Duration::from_secs(10))
-        .map_err(|e| format!("Ошибка подключения к {}: {}", resolved_addr, e))?;
+    let mut tcp_opt = None;
+    let mut last_err = String::new();
+    for addr in &addrs {
+        match TcpStream::connect_timeout(addr, Duration::from_secs(10)) {
+            Ok(stream) => {
+                tcp_opt = Some(stream);
+                break;
+            }
+            Err(e) => {
+                last_err = format!("Ошибка подключения к {}: {}", addr, e);
+            }
+        }
+    }
+    let tcp = tcp_opt.ok_or(last_err)?;
+// === END: [2026-11-27] Перебор всех DNS-адресов с приоритетом IPv4 (fallback с IPv6 при No route to host) ===
     let _ = tcp.set_nodelay(true);
 
     let mut sess = Ssh2Session::new().map_err(|e| format!("Ошибка инициализации SSH: {}", e))?;
@@ -942,7 +959,7 @@ impl Session {
         let _ = self.tx_cmd.send(SessionCommand::Input(data.to_vec()));
     }
 
-    pub fn poll_activity_and_notify(&mut self, is_active: bool) {
+    pub fn poll_activity_and_notify(&mut self, is_active: bool, notify_output_lines: usize) {
         let seq = self.terminal.output_seq();
         if is_active {
             self.last_seen_seq = seq;
@@ -957,7 +974,8 @@ impl Session {
                     && started.elapsed().as_secs() >= 3
                     && self.terminal.last_output_elapsed_ms() >= 2200
                 {
-                    let recent = self.terminal.get_recent_lines(4);
+                    let fetch_count = notify_output_lines.saturating_add(2).max(4);
+                    let recent = self.terminal.get_recent_lines(fetch_count);
                     if let Some(last_line) = recent.last() {
                         let t = last_line.trim_end();
                         let is_closed = t.contains("[Соединение закрыто")
@@ -975,29 +993,30 @@ impl Session {
                                 .last_command
                                 .take()
                                 .unwrap_or_else(|| "Команда".to_string());
-                            let status_line = if is_closed {
+                            let notif_title = if is_closed {
                                 format!("⚠️ {}: {}", self.title, truncate_str(&cmd_label, 50))
                             } else {
                                 format!("✅ {}: {}", self.title, truncate_str(&cmd_label, 50))
                             };
 
-                            let output_summary = if is_closed {
+                            let notif_body = if is_closed {
                                 "Соединение завершено / оборвалось".to_string()
+                            } else if notify_output_lines == 0 {
+                                "Завершено успешно".to_string()
                             } else if recent.len() >= 2 {
                                 let preview_lines: Vec<String> = recent[..recent.len() - 1]
                                     .iter()
                                     .rev()
-                                    .take(2)
+                                    .take(notify_output_lines)
                                     .rev()
-                                    .map(|l| truncate_str(l.trim(), 80))
+                                    .map(|l| truncate_str(l.trim(), 90))
                                     .collect();
                                 preview_lines.join("\n")
                             } else {
                                 "Завершено успешно".to_string()
                             };
 
-                            let body = format!("{}\n{}", status_line, output_summary);
-                            send_system_notification(&body);
+                            send_system_notification(&notif_title, &notif_body);
                         }
                     }
                 }
@@ -1106,7 +1125,8 @@ unsafe extern "C" {
     );
 }
 
-fn send_system_notification(body: &str) {
+fn send_system_notification(title: &str, body: &str) {
+    let title_owned = title.to_string();
     let body_owned = body.to_string();
     thread::spawn(move || {
         #[cfg(target_os = "macos")]
@@ -1114,7 +1134,7 @@ fn send_system_notification(body: &str) {
             let has_bundle = unsafe { urazov_has_bundle_id() != 0 };
             if has_bundle {
                 if let (Ok(c_title), Ok(c_body)) = (
-                    std::ffi::CString::new("Urazov SSH"),
+                    std::ffi::CString::new(title_owned.as_str()),
                     std::ffi::CString::new(body_owned.as_str()),
                 ) {
                     unsafe {
@@ -1123,10 +1143,11 @@ fn send_system_notification(body: &str) {
                     return;
                 }
             }
+            let title_esc = title_owned.replace('\\', "\\\\").replace('"', "\\\"");
             let body_esc = body_owned.replace('\\', "\\\\").replace('"', "\\\"");
             let script = format!(
-                "display notification \"{}\" with title \"Urazov SSH\" sound name \"Glass\"",
-                body_esc
+                "display notification \"{}\" with title \"{}\" sound name \"Glass\"",
+                body_esc, title_esc
             );
             let _ = std::process::Command::new("osascript")
                 .args(["-e", &script])
@@ -1135,7 +1156,7 @@ fn send_system_notification(body: &str) {
         #[cfg(target_os = "linux")]
         {
             let _ = std::process::Command::new("notify-send")
-                .args(["Urazov SSH", &body_owned])
+                .args([&title_owned, &body_owned])
                 .output();
         }
     });
