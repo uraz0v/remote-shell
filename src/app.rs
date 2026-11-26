@@ -2396,7 +2396,7 @@ fn render_split_node(
             let splitter_thickness = 4.0f32;
             let (first_rect, splitter_rect, second_rect) = if *horizontal {
                 let w = (rect.width() - splitter_thickness).max(40.0);
-                let w1 = (w * *ratio).clamp(80.0, (w - 80.0).max(80.0));
+                let w1 = (w * *ratio).floor().clamp(80.0, (w - 80.0).max(80.0));
                 let r1 = Rect::from_min_max(rect.min, Pos2::new(rect.min.x + w1, rect.max.y));
                 let sr = Rect::from_min_max(
                     Pos2::new(rect.min.x + w1, rect.min.y),
@@ -2406,7 +2406,7 @@ fn render_split_node(
                 (r1, sr, r2)
             } else {
                 let h = (rect.height() - splitter_thickness).max(40.0);
-                let h1 = (h * *ratio).clamp(60.0, (h - 60.0).max(60.0));
+                let h1 = (h * *ratio).floor().clamp(60.0, (h - 60.0).max(60.0));
                 let r1 = Rect::from_min_max(rect.min, Pos2::new(rect.max.x, rect.min.y + h1));
                 let sr = Rect::from_min_max(
                     Pos2::new(rect.min.x, rect.min.y + h1),

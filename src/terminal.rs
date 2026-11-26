@@ -278,8 +278,10 @@ impl SharedTerminal {
             if cur_rows == rows && cur_cols == cols {
                 return;
             }
-            // Если изменилась ширина и мы в обычном режиме (не mc/vim), пересчитываем переносы строк (reflow)!
-            if cur_cols != cols && !parser.screen().alternate_screen() {
+// === START: [2026-11-27] Пересчёт экрана из raw_history при изменении ширины ИЛИ высоты (чтобы нижние split-панели не обрезали курсор) ===
+            // Если изменился размер и мы в обычном режиме (не mc/vim), пересчитываем переносы и позицию экрана!
+            if (cur_cols != cols || cur_rows != rows) && !parser.screen().alternate_screen() {
+// === END: [2026-11-27] Пересчёт экрана из raw_history при изменении ширины ИЛИ высоты (чтобы нижние split-панели не обрезали курсор) ===
                 let history_snapshot: Vec<u8> = self
                     .raw_history
                     .lock()
