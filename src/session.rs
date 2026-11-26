@@ -1,22 +1,36 @@
-// === START: [2026-11-27] Потокобезопасный SSH (non-blocking single-thread loop) и фоновый SFTP без зависаний ===
+// === START: [2026-11-27] Высокоскоростной SFTP (буфер 1 МБ, pipelining, tcp_nodelay), прогресс, папки и мультивыбор ===
 use crate::profile::{AuthType, Profile};
 use crate::terminal::SharedTerminal;
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
-use ssh2::Session as Ssh2Session;
-use std::fs::File;
+use ssh2::{Session as Ssh2Session, Sftp};
+use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const SFTP_CHUNK_SIZE: usize = 1024 * 1024; // 1 МБ буфер для максимального pipelining в libssh2
 
 #[derive(Clone, Debug)]
 pub struct RemoteFileEntry {
     pub name: String,
     pub is_dir: bool,
+    pub is_symlink: bool,
     pub size: u64,
+    pub mtime: Option<u64>,
+    pub perm: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SftpProgress {
+    pub active: bool,
+    pub label: String,
+    pub done_bytes: u64,
+    pub total_bytes: u64,
+    pub speed_mb_s: f64,
 }
 
 #[derive(Default)]
@@ -25,6 +39,7 @@ pub struct SftpState {
     pub files: Vec<RemoteFileEntry>,
     pub loading: bool,
     pub status: Option<String>,
+    pub progress: SftpProgress,
 }
 
 pub enum SessionCommand {
@@ -34,8 +49,17 @@ pub enum SessionCommand {
 
 pub enum SftpCommand {
     ListDir(String),
-    Download(String, PathBuf),
-    Upload(PathBuf, String),
+    Mkdir(String),
+    /// Скачивание одного или нескольких файлов/каталогов: (remote_full_path, item_name, is_dir)
+    DownloadItems {
+        items: Vec<(String, String, bool)>,
+        local_dir: PathBuf,
+    },
+    /// Загрузка одного или нескольких локальных файлов/каталогов в remote_dir
+    UploadItems {
+        local_paths: Vec<PathBuf>,
+        remote_dir: String,
+    },
 }
 
 pub enum SessionKind {
@@ -68,6 +92,8 @@ fn establish_ssh_session(profile: &Profile) -> Result<Ssh2Session, String> {
 
     let tcp = TcpStream::connect_timeout(&resolved_addr, Duration::from_secs(10))
         .map_err(|e| format!("Ошибка подключения к {}: {}", resolved_addr, e))?;
+    // Отключаем алгоритм Нагла для минимальных задержек и максимальной скорости SFTP ACK
+    let _ = tcp.set_nodelay(true);
 
     let mut sess = Ssh2Session::new().map_err(|e| format!("Ошибка инициализации SSH: {}", e))?;
     sess.set_tcp_stream(tcp);
@@ -118,8 +144,170 @@ fn establish_ssh_session(profile: &Profile) -> Result<Ssh2Session, String> {
     Ok(sess)
 }
 
+fn read_dir_entries(sftp: &Sftp, path: &Path) -> Result<Vec<RemoteFileEntry>, ssh2::Error> {
+    let dir = sftp.readdir(path)?;
+    let mut entries: Vec<RemoteFileEntry> = dir
+        .into_iter()
+        .map(|(p, stat)| {
+            let name = p
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string();
+            let is_symlink = stat.perm.map(|m| (m & 0o170000) == 0o120000).unwrap_or(false);
+            RemoteFileEntry {
+                name,
+                is_dir: stat.is_dir(),
+                is_symlink,
+                size: stat.size.unwrap_or(0),
+                mtime: stat.mtime,
+                perm: stat.perm,
+            }
+        })
+        .collect();
+    entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then(a.name.cmp(&b.name)));
+    Ok(entries)
+}
+
+fn copy_with_progress<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    total_bytes: u64,
+    label: &str,
+    sftp_state: &Arc<Mutex<SftpState>>,
+) -> Result<u64, std::io::Error> {
+    let mut buf = vec![0u8; SFTP_CHUNK_SIZE];
+    let mut done: u64 = 0;
+    let start = Instant::now();
+    let mut last_ui_update = Instant::now();
+
+    if let Ok(mut st) = sftp_state.lock() {
+        st.progress = SftpProgress {
+            active: true,
+            label: label.to_string(),
+            done_bytes: 0,
+            total_bytes,
+            speed_mb_s: 0.0,
+        };
+    }
+
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n])?;
+        done += n as u64;
+
+        if last_ui_update.elapsed() >= Duration::from_millis(80) {
+            let secs = start.elapsed().as_secs_f64().max(0.001);
+            let speed = (done as f64 / (1024.0 * 1024.0)) / secs;
+            if let Ok(mut st) = sftp_state.lock() {
+                st.progress.done_bytes = done;
+                st.progress.speed_mb_s = speed;
+            }
+            last_ui_update = Instant::now();
+        }
+    }
+    writer.flush()?;
+
+    let secs = start.elapsed().as_secs_f64().max(0.001);
+    let speed = (done as f64 / (1024.0 * 1024.0)) / secs;
+    if let Ok(mut st) = sftp_state.lock() {
+        st.progress.done_bytes = done;
+        st.progress.speed_mb_s = speed;
+    }
+
+    Ok(done)
+}
+
+fn join_remote(base: &str, name: &str) -> String {
+    if base.ends_with('/') {
+        format!("{}{}", base, name)
+    } else {
+        format!("{}/{}", base, name)
+    }
+}
+
+fn download_recursive(
+    sftp: &Sftp,
+    remote_path: &str,
+    local_dest: &Path,
+    is_dir: bool,
+    sftp_state: &Arc<Mutex<SftpState>>,
+) -> Result<(), String> {
+    if is_dir {
+        fs::create_dir_all(local_dest).map_err(|e| format!("Ошибка создания папки: {}", e))?;
+        let entries = sftp
+            .readdir(Path::new(remote_path))
+            .map_err(|e| format!("Ошибка чтения папки {}: {}", remote_path, e))?;
+        for (p, stat) in entries {
+            let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+            if name == "." || name == ".." {
+                continue;
+            }
+            let child_remote = join_remote(remote_path, &name);
+            let child_local = local_dest.join(&name);
+            download_recursive(sftp, &child_remote, &child_local, stat.is_dir(), sftp_state)?;
+        }
+        Ok(())
+    } else {
+        let total = sftp
+            .stat(Path::new(remote_path))
+            .ok()
+            .and_then(|s| s.size)
+            .unwrap_or(0);
+        let mut rf = sftp
+            .open(Path::new(remote_path))
+            .map_err(|e| format!("Ошибка открытия {}: {}", remote_path, e))?;
+        let mut lf =
+            File::create(local_dest).map_err(|e| format!("Ошибка создания {}: {}", local_dest.display(), e))?;
+        let fname = Path::new(remote_path)
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        copy_with_progress(&mut rf, &mut lf, total, &format!("⬇ {}", fname), sftp_state)
+            .map_err(|e| format!("Ошибка скачивания {}: {}", fname, e))?;
+        Ok(())
+    }
+}
+
+fn upload_recursive(
+    sftp: &Sftp,
+    local_src: &Path,
+    remote_dest: &str,
+    sftp_state: &Arc<Mutex<SftpState>>,
+) -> Result<(), String> {
+    if local_src.is_dir() {
+        let _ = sftp.mkdir(Path::new(remote_dest), 0o755);
+        let entries = fs::read_dir(local_src).map_err(|e| format!("Ошибка чтения папки: {}", e))?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            let child_remote = join_remote(remote_dest, &name);
+            upload_recursive(sftp, &path, &child_remote, sftp_state)?;
+        }
+        Ok(())
+    } else {
+        let total = fs::metadata(local_src).map(|m| m.len()).unwrap_or(0);
+        let mut lf =
+            File::open(local_src).map_err(|e| format!("Ошибка чтения {}: {}", local_src.display(), e))?;
+        let mut rf = sftp
+            .create(Path::new(remote_dest))
+            .map_err(|e| format!("Ошибка создания {}: {}", remote_dest, e))?;
+        let fname = local_src
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        copy_with_progress(&mut lf, &mut rf, total, &format!("⬆ {}", fname), sftp_state)
+            .map_err(|e| format!("Ошибка загрузки {}: {}", fname, e))?;
+        Ok(())
+    }
+}
+
 impl Session {
-    /// Создание локальной консоли с UTF-8 локалью и полноценным ресайзом
     pub fn new_local(cols: u16, rows: u16) -> Result<Self, Box<dyn std::error::Error>> {
         let pty_system = native_pty_system();
         let pair = pty_system.openpty(PtySize {
@@ -197,7 +385,7 @@ impl Session {
                     .unwrap()
                     .as_millis()
             ),
-            title: "Локальная консоль".to_string(),
+            title: "local".to_string(),
             terminal,
             kind: SessionKind::Local,
             tx_cmd: tx,
@@ -207,7 +395,6 @@ impl Session {
         })
     }
 
-    /// Создание удаленного SSH подключения: неблокирующий цикл в одном потоке + отдельный фоновый поток SFTP
     pub fn new_ssh(profile: Profile, cols: u16, rows: u16) -> Result<Self, Box<dyn std::error::Error>> {
         let terminal = SharedTerminal::new(cols, rows);
         let term_clone = terminal.clone();
@@ -221,7 +408,7 @@ impl Session {
         let paste_delay = profile.paste_line_delay_ms;
         let p_clone = profile.clone();
 
-        // Поток интерактивного SSH shell (неблокирующий, без deadlock!)
+        // Интерактивный SSH shell
         thread::spawn(move || {
             term_clone.write_bytes(
                 format!(
@@ -261,20 +448,16 @@ impl Session {
                 return;
             }
 
-            // Переключаем в неблокирующий режим: один поток управляет и чтением, и записью!
             sess.set_blocking(false);
 
             let mut buf = [0u8; 8192];
             loop {
                 let mut did_work = false;
 
-                // 1. Чтение данных с сервера (stdout + stderr)
                 match channel.read(&mut buf) {
                     Ok(0) => {
                         if channel.eof() {
-// === START: [2026-11-27] Замена b"..." на .as_bytes() для UTF-8 строки закрытия ===
                             term_clone.write_bytes("\r\n[Соединение закрыто сервером]\r\n".as_bytes());
-// === END: [2026-11-27] Замена b"..." на .as_bytes() для UTF-8 строки закрытия ===
                             break;
                         }
                     }
@@ -286,7 +469,6 @@ impl Session {
                     Err(_) => break,
                 }
 
-                // 2. Обработка исходящего ввода и ресайза
                 while let Ok(cmd) = rx.try_recv() {
                     did_work = true;
                     match cmd {
@@ -305,7 +487,6 @@ impl Session {
                             let _ = channel.flush();
                         }
                         SessionCommand::Resize(c, r) => {
-                            // Временный blocking для корректного request_pty_size
                             sess.set_blocking(true);
                             let _ = channel.request_pty_size(c as u32, r as u32, None, None);
                             sess.set_blocking(false);
@@ -319,13 +500,14 @@ impl Session {
             }
         });
 
-        // Фоновый поток SFTP (независимая сессия, чтобы никогда не вешать UI и консоль)
+        // Фоновый высокоскоростной поток SFTP
         let (tx_sftp, rx_sftp): (Sender<SftpCommand>, Receiver<SftpCommand>) = unbounded();
         let sftp_state = Arc::new(Mutex::new(SftpState {
             cwd: "/".to_string(),
             files: Vec::new(),
             loading: false,
             status: None,
+            progress: SftpProgress::default(),
         }));
         let sftp_state_bg = sftp_state.clone();
         let p_sftp = profile.clone();
@@ -341,7 +523,6 @@ impl Session {
                     }
                     match establish_ssh_session(&p_sftp) {
                         Ok(s) => {
-                            // Устанавливаем стартовую директорию как домашнюю папку пользователя
                             if let Ok(sftp) = s.sftp() {
                                 if let Ok(home_path) = sftp.realpath(Path::new(".")) {
                                     if let Ok(mut st) = sftp_state_bg.lock() {
@@ -368,7 +549,10 @@ impl Session {
                 match cmd {
                     SftpCommand::ListDir(req_path) => {
                         let target_path = if req_path.is_empty() {
-                            sftp_state_bg.lock().map(|s| s.cwd.clone()).unwrap_or_else(|_| "/".to_string())
+                            sftp_state_bg
+                                .lock()
+                                .map(|s| s.cwd.clone())
+                                .unwrap_or_else(|_| "/".to_string())
                         } else {
                             req_path
                         };
@@ -380,36 +564,19 @@ impl Session {
                                     .map(|p| p.to_string_lossy().to_string())
                                     .unwrap_or(target_path);
 
-                                match sftp.readdir(Path::new(&resolved)) {
-                                    Ok(dir) => {
-                                        let mut entries: Vec<RemoteFileEntry> = dir
-                                            .into_iter()
-                                            .map(|(p, stat)| {
-                                                let name = p
-                                                    .file_name()
-                                                    .unwrap_or_default()
-                                                    .to_string_lossy()
-                                                    .to_string();
-                                                RemoteFileEntry {
-                                                    name,
-                                                    is_dir: stat.is_dir(),
-                                                    size: stat.size.unwrap_or(0),
-                                                }
-                                            })
-                                            .collect();
-                                        entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then(a.name.cmp(&b.name)));
-
+                                match read_dir_entries(&sftp, Path::new(&resolved)) {
+                                    Ok(entries) => {
                                         if let Ok(mut st) = sftp_state_bg.lock() {
                                             st.cwd = resolved;
                                             st.files = entries;
                                             st.loading = false;
-                                            st.status = Some(format!("Файлов: {}", st.files.len()));
+                                            st.status = Some(format!("Элементов: {}", st.files.len()));
                                         }
                                     }
                                     Err(e) => {
                                         if let Ok(mut st) = sftp_state_bg.lock() {
                                             st.loading = false;
-                                            st.status = Some(format!("Ошибка чтения каталога: {}", e));
+                                            st.status = Some(format!("Ошибка чтения: {}", e));
                                         }
                                     }
                                 }
@@ -423,130 +590,114 @@ impl Session {
                             }
                         }
                     }
-// === START: [2026-11-27] Улучшение SFTP Download/Upload с обработкой ошибок и автообновлением ===
-                    SftpCommand::Download(remote_file, local_dest) => {
-                        if let Ok(mut st) = sftp_state_bg.lock() {
-                            st.loading = true;
-                            st.status = Some(format!("Скачивание {}...", remote_file));
-                        }
-                        match sess.sftp() {
-                            Ok(sftp) => match sftp.open(Path::new(&remote_file)) {
-                                Ok(mut rf) => match File::create(&local_dest) {
-                                    Ok(mut lf) => match std::io::copy(&mut rf, &mut lf) {
-                                        Ok(bytes) => {
-                                            let _ = lf.flush();
-                                            if let Ok(mut st) = sftp_state_bg.lock() {
-                                                st.loading = false;
-                                                st.status = Some(format!(
-                                                    "Скачано ({} B) -> {}",
-                                                    bytes,
-                                                    local_dest.display()
-                                                ));
-                                            }
-                                        }
-                                        Err(e) => {
-                                            if let Ok(mut st) = sftp_state_bg.lock() {
-                                                st.loading = false;
-                                                st.status = Some(format!("Ошибка чтения/записи: {}", e));
-                                            }
-                                        }
-                                    },
-                                    Err(e) => {
+                    SftpCommand::Mkdir(dir_path) => {
+                        if let Ok(sftp) = sess.sftp() {
+                            match sftp.mkdir(Path::new(&dir_path), 0o755) {
+                                Ok(_) => {
+                                    let cur_cwd = sftp_state_bg
+                                        .lock()
+                                        .map(|s| s.cwd.clone())
+                                        .unwrap_or_else(|_| "/".to_string());
+                                    if let Ok(entries) = read_dir_entries(&sftp, Path::new(&cur_cwd)) {
                                         if let Ok(mut st) = sftp_state_bg.lock() {
-                                            st.loading = false;
-                                            st.status = Some(format!("Ошибка создания файла: {}", e));
+                                            st.files = entries;
+                                            st.status = Some(format!("Создана папка: {}", dir_path));
                                         }
                                     }
-                                },
+                                }
                                 Err(e) => {
                                     if let Ok(mut st) = sftp_state_bg.lock() {
-                                        st.loading = false;
-                                        st.status = Some(format!("Ошибка открытия на сервере: {}", e));
+                                        st.status = Some(format!("Ошибка mkdir: {}", e));
                                     }
-                                }
-                            },
-                            Err(e) => {
-                                cached_sess = None;
-                                if let Ok(mut st) = sftp_state_bg.lock() {
-                                    st.loading = false;
-                                    st.status = Some(format!("SFTP ошибка: {}", e));
                                 }
                             }
                         }
                     }
-                    SftpCommand::Upload(local_src, remote_dest) => {
-                        if let Ok(mut st) = sftp_state_bg.lock() {
-                            st.loading = true;
-                            st.status = Some(format!("Загрузка {}...", local_src.display()));
-                        }
+                    SftpCommand::DownloadItems { items, local_dir } => {
                         match sess.sftp() {
-                            Ok(sftp) => match (File::open(&local_src), sftp.create(Path::new(&remote_dest))) {
-                                (Ok(mut lf), Ok(mut rf)) => match std::io::copy(&mut lf, &mut rf) {
-                                    Ok(bytes) => {
-                                        let _ = rf.flush();
-                                        // Обновляем список файлов в текущей директории после загрузки
-                                        let cur_cwd = sftp_state_bg
-                                            .lock()
-                                            .map(|s| s.cwd.clone())
-                                            .unwrap_or_else(|_| "/".to_string());
-                                        if let Ok(dir) = sftp.readdir(Path::new(&cur_cwd)) {
-                                            let mut entries: Vec<RemoteFileEntry> = dir
-                                                .into_iter()
-                                                .map(|(p, stat)| {
-                                                    let name = p
-                                                        .file_name()
-                                                        .unwrap_or_default()
-                                                        .to_string_lossy()
-                                                        .to_string();
-                                                    RemoteFileEntry {
-                                                        name,
-                                                        is_dir: stat.is_dir(),
-                                                        size: stat.size.unwrap_or(0),
-                                                    }
-                                                })
-                                                .collect();
-                                            entries.sort_by(|a, b| {
-                                                b.is_dir.cmp(&a.is_dir).then(a.name.cmp(&b.name))
-                                            });
-                                            if let Ok(mut st) = sftp_state_bg.lock() {
-                                                st.files = entries;
-                                            }
-                                        }
-                                        if let Ok(mut st) = sftp_state_bg.lock() {
-                                            st.loading = false;
-                                            st.status = Some(format!("Загружено ({} B): {}", bytes, remote_dest));
-                                        }
-                                    }
-                                    Err(e) => {
-                                        if let Ok(mut st) = sftp_state_bg.lock() {
-                                            st.loading = false;
-                                            st.status = Some(format!("Ошибка передачи: {}", e));
-                                        }
-                                    }
-                                },
-                                (Err(e), _) => {
-                                    if let Ok(mut st) = sftp_state_bg.lock() {
-                                        st.loading = false;
-                                        st.status = Some(format!("Ошибка чтения локального файла: {}", e));
+                            Ok(sftp) => {
+                                let mut errors = Vec::new();
+                                for (remote_path, name, is_dir) in &items {
+                                    let dest = local_dir.join(name);
+                                    if let Err(e) =
+                                        download_recursive(&sftp, remote_path, &dest, *is_dir, &sftp_state_bg)
+                                    {
+                                        errors.push(e);
                                     }
                                 }
-                                (_, Err(e)) => {
-                                    if let Ok(mut st) = sftp_state_bg.lock() {
-                                        st.loading = false;
-                                        st.status = Some(format!("Ошибка создания на сервере: {}", e));
+                                if let Ok(mut st) = sftp_state_bg.lock() {
+                                    st.loading = false;
+                                    st.progress.active = false;
+                                    if errors.is_empty() {
+                                        st.status = Some(format!(
+                                            "Скачано ({} шт.) -> {}",
+                                            items.len(),
+                                            local_dir.display()
+                                        ));
+                                    } else {
+                                        st.status = Some(errors.join("; "));
                                     }
                                 }
-                            },
+                            }
                             Err(e) => {
                                 cached_sess = None;
                                 if let Ok(mut st) = sftp_state_bg.lock() {
                                     st.loading = false;
+                                    st.progress.active = false;
                                     st.status = Some(format!("SFTP ошибка: {}", e));
                                 }
                             }
                         }
                     }
-// === END: [2026-11-27] Улучшение SFTP Download/Upload с обработкой ошибок и автообновлением ===
+                    SftpCommand::UploadItems {
+                        local_paths,
+                        remote_dir,
+                    } => {
+                        match sess.sftp() {
+                            Ok(sftp) => {
+                                let mut errors = Vec::new();
+                                for local_src in &local_paths {
+                                    let name = local_src
+                                        .file_name()
+                                        .unwrap_or_default()
+                                        .to_string_lossy()
+                                        .to_string();
+                                    let remote_dest = join_remote(&remote_dir, &name);
+                                    if let Err(e) =
+                                        upload_recursive(&sftp, local_src, &remote_dest, &sftp_state_bg)
+                                    {
+                                        errors.push(e);
+                                    }
+                                }
+                                if let Ok(entries) = read_dir_entries(&sftp, Path::new(&remote_dir)) {
+                                    if let Ok(mut st) = sftp_state_bg.lock() {
+                                        st.files = entries;
+                                    }
+                                }
+                                if let Ok(mut st) = sftp_state_bg.lock() {
+                                    st.loading = false;
+                                    st.progress.active = false;
+                                    if errors.is_empty() {
+                                        st.status = Some(format!(
+                                            "Загружено ({} шт.) в {}",
+                                            local_paths.len(),
+                                            remote_dir
+                                        ));
+                                    } else {
+                                        st.status = Some(errors.join("; "));
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                cached_sess = None;
+                                if let Ok(mut st) = sftp_state_bg.lock() {
+                                    st.loading = false;
+                                    st.progress.active = false;
+                                    st.status = Some(format!("SFTP ошибка: {}", e));
+                                }
+                            }
+                        }
+                    }
                 }
             }
         });
@@ -561,15 +712,16 @@ impl Session {
             ),
             title,
             terminal,
-            kind: SessionKind::Ssh {
-                profile,
-                tx_sftp,
-            },
+            kind: SessionKind::Ssh { profile, tx_sftp },
             tx_cmd: tx,
             paste_delay_ms: paste_delay,
             sftp_open: false,
             sftp_state,
         })
+    }
+
+    pub fn is_ssh(&self) -> bool {
+        matches!(self.kind, SessionKind::Ssh { .. })
     }
 
     pub fn send_input(&self, data: &[u8]) {
@@ -584,7 +736,6 @@ impl Session {
         }
     }
 
-    /// Безопасная вставка (Paste Pacing) — предотвращает зависание Cisco ASA при импорте сертификатов
     pub fn send_paste_safe(&self, text: &str) {
         let tx = self.tx_cmd.clone();
         let delay_ms = self.paste_delay_ms;
@@ -612,27 +763,34 @@ impl Session {
                 st.loading = true;
             }
             let _ = tx_sftp.send(SftpCommand::ListDir(path.to_string()));
-        } else if let Ok(mut st) = self.sftp_state.lock() {
-            st.status = Some("SFTP доступен только для SSH-сессий".to_string());
         }
     }
 
-// === START: [2026-11-27] Добавление request_sftp_upload и is_ssh ===
-    pub fn is_ssh(&self) -> bool {
-        matches!(self.kind, SessionKind::Ssh { .. })
-    }
-
-    pub fn request_sftp_download(&self, remote_path: &str, local_dest: PathBuf) {
+    pub fn request_sftp_mkdir(&self, dir_path: &str) {
         if let SessionKind::Ssh { tx_sftp, .. } = &self.kind {
-            let _ = tx_sftp.send(SftpCommand::Download(remote_path.to_string(), local_dest));
+            let _ = tx_sftp.send(SftpCommand::Mkdir(dir_path.to_string()));
         }
     }
 
-    pub fn request_sftp_upload(&self, local_src: PathBuf, remote_dest: String) {
+    pub fn request_sftp_download_items(&self, items: Vec<(String, String, bool)>, local_dir: PathBuf) {
         if let SessionKind::Ssh { tx_sftp, .. } = &self.kind {
-            let _ = tx_sftp.send(SftpCommand::Upload(local_src, remote_dest));
+            if let Ok(mut st) = self.sftp_state.lock() {
+                st.loading = true;
+            }
+            let _ = tx_sftp.send(SftpCommand::DownloadItems { items, local_dir });
         }
     }
-// === END: [2026-11-27] Добавление request_sftp_upload и is_ssh ===
+
+    pub fn request_sftp_upload_items(&self, local_paths: Vec<PathBuf>, remote_dir: String) {
+        if let SessionKind::Ssh { tx_sftp, .. } = &self.kind {
+            if let Ok(mut st) = self.sftp_state.lock() {
+                st.loading = true;
+            }
+            let _ = tx_sftp.send(SftpCommand::UploadItems {
+                local_paths,
+                remote_dir,
+            });
+        }
+    }
 }
-// === END: [2026-11-27] Потокобезопасный SSH (non-blocking single-thread loop) и фоновый SFTP без зависаний ===
+// === END: [2026-11-27] Высокоскоростной SFTP (буфер 1 МБ, pipelining, tcp_nodelay), прогресс, папки и мультивыбор ===

@@ -142,12 +142,15 @@ impl TerminalTheme {
     }
 }
 
+// === START: [2026-11-27] Добавление ui_font_size и корректного ui_scale (1.0 относительно нативного Retina DPI) ===
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfileStore {
     pub profiles: Vec<Profile>,
     pub recent_hosts: Vec<String>,
     #[serde(default = "default_font_size")]
     pub font_size: f32,
+    #[serde(default = "default_ui_font_size")]
+    pub ui_font_size: f32,
     #[serde(default = "default_ui_scale")]
     pub ui_scale: f32,
     #[serde(default = "default_font_family")]
@@ -161,11 +164,15 @@ pub struct ProfileStore {
 }
 
 fn default_font_size() -> f32 {
-    14.5
+    15.0
+}
+
+fn default_ui_font_size() -> f32 {
+    15.0
 }
 
 fn default_ui_scale() -> f32 {
-    1.15
+    1.0
 }
 
 fn default_font_family() -> String {
@@ -178,6 +185,7 @@ impl Default for ProfileStore {
             profiles: Vec::new(),
             recent_hosts: Vec::new(),
             font_size: default_font_size(),
+            ui_font_size: default_ui_font_size(),
             ui_scale: default_ui_scale(),
             font_family: default_font_family(),
             theme: TerminalTheme::PureBlack,
@@ -186,6 +194,7 @@ impl Default for ProfileStore {
         }
     }
 }
+// === END: [2026-11-27] Добавление ui_font_size и корректного ui_scale (1.0 относительно нативного Retina DPI) ===
 // === END: [2026-11-27] Добавление тем оформления, масштаба UI и выбора шрифта в ProfileStore ===
 
 impl ProfileStore {
@@ -202,8 +211,12 @@ impl ProfileStore {
                     store.default_username = whoami();
                 }
 // === START: [2026-11-27] Обновление инициализации полей ProfileStore::load ===
+// === START: [2026-11-27] Обновление ProfileStore::load для ui_font_size ===
                 if store.ui_scale < 0.7 || store.ui_scale > 2.5 {
                     store.ui_scale = default_ui_scale();
+                }
+                if store.ui_font_size < 10.0 || store.ui_font_size > 28.0 {
+                    store.ui_font_size = default_ui_font_size();
                 }
                 store.window_state = store.window_state.sanitized();
                 return store;
@@ -215,12 +228,14 @@ impl ProfileStore {
             profiles: vec![default_cisco],
             recent_hosts: vec!["192.168.1.1".to_string()],
             font_size: default_font_size(),
+            ui_font_size: default_ui_font_size(),
             ui_scale: default_ui_scale(),
             font_family: default_font_family(),
             theme: TerminalTheme::PureBlack,
             default_username: whoami(),
             window_state: WindowState::default(),
         };
+// === END: [2026-11-27] Обновление ProfileStore::load для ui_font_size ===
 // === END: [2026-11-27] Обновление инициализации полей ProfileStore::load ===
         let _ = store.save();
         store

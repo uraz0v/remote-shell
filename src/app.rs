@@ -1,13 +1,17 @@
 // === START: [2026-11-27] Обновлённый UI: единая верхняя панель, PureBlack тема, масштаб UI, настройки тем/шрифтов, без сетки в mc, Finder/DragDrop SFTP ===
+// === START: [2026-11-27] Подключение chrono, HashSet и полей для улучшенного SFTP и UI-шрифта ===
 use crate::profile::{resolve_from_ssh_config, uuid_simple, AuthType, Profile, ProfileStore, TerminalTheme};
-use crate::session::Session;
+use crate::session::{RemoteFileEntry, Session};
 use crate::terminal::{get_theme_palette, vt_color_to_egui};
+use chrono::{DateTime, Local};
 use eframe::egui::{
     self,
     text::{CCursor, CCursorRange},
     Color32, EventFilter, FontData, FontDefinitions, FontFamily, FontId, Id, Key, Pos2, Rect,
-    RichText, Sense, Stroke, Vec2,
+    RichText, Sense, Stroke, TextStyle, Vec2,
 };
+use std::collections::HashSet;
+// === END: [2026-11-27] Подключение chrono, HashSet и полей для улучшенного SFTP и UI-шрифта ===
 
 #[derive(PartialEq, Eq)]
 pub enum SettingsTab {
@@ -45,10 +49,17 @@ pub struct SshApp {
     pub editing_port_str: String,
     pub editing_delay_str: String,
 
+// === START: [2026-11-27] Поля для SFTP мультивыбора, фильтра, создания папок и Retina UI scale ===
     // Защита от утечки Enter/Esc после закрытия модалки
     pub suppress_terminal_input_frames: u8,
     pub checked_monitor_bounds: bool,
     pub loaded_font_family: String,
+
+    // SFTP панель
+    pub sftp_selected: HashSet<String>,
+    pub sftp_filter: String,
+    pub show_sftp_mkdir: bool,
+    pub sftp_mkdir_name: String,
 
     // Выделение текста мышью в терминале: (row, col)
     pub selection_start: Option<(usize, usize)>,
@@ -62,7 +73,6 @@ impl SshApp {
         let default_user = store.default_username.clone();
         let font_family = store.font_family.clone();
         Self::setup_fonts(&cc.egui_ctx, &font_family);
-        cc.egui_ctx.set_pixels_per_point(store.ui_scale);
 
         let mut app = Self {
             profile_store: store,
@@ -88,10 +98,15 @@ impl SshApp {
             suppress_terminal_input_frames: 0,
             checked_monitor_bounds: false,
             loaded_font_family: font_family,
+            sftp_selected: HashSet::new(),
+            sftp_filter: String::new(),
+            show_sftp_mkdir: false,
+            sftp_mkdir_name: String::new(),
             selection_start: None,
             selection_end: None,
             is_selecting: false,
         };
+// === END: [2026-11-27] Поля для SFTP мультивыбора, фильтра, создания папок и Retina UI scale ===
 
         if let Ok(sess) = Session::new_local(120, 36) {
             app.sessions.push(sess);
@@ -133,6 +148,7 @@ impl SshApp {
         ctx.set_fonts(fonts);
     }
 
+// === START: [2026-11-27] Настройка контрастных цветов и размеров шрифтов всего интерфейса ===
     fn apply_ui_visuals(&self, ctx: &egui::Context) {
         let palette = get_theme_palette(self.profile_store.theme);
         let mut visuals = egui::Visuals::dark();
@@ -143,19 +159,32 @@ impl SshApp {
         visuals.faint_bg_color = Color32::from_rgb(24, 27, 34);
 
         visuals.widgets.noninteractive.bg_fill = palette.ui_panel_bg;
-        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(241, 245, 249));
+        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(241, 245, 249));
         visuals.widgets.inactive.bg_fill = Color32::from_rgb(26, 29, 38);
-        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(226, 232, 240));
+        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(226, 232, 240));
         visuals.widgets.hovered.bg_fill = Color32::from_rgb(42, 48, 62);
-        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
         visuals.widgets.active.bg_fill = Color32::from_rgb(59, 130, 246);
-        visuals.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+        visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
         visuals.selection.bg_fill = Color32::from_rgb(37, 99, 235);
-        visuals.selection.stroke = Stroke::new(1.0, Color32::from_rgb(96, 165, 250));
-        visuals.window_stroke = Stroke::new(1.0, Color32::from_rgb(45, 52, 68));
+        visuals.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(96, 165, 250));
+        visuals.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(45, 52, 68));
 
         ctx.set_visuals(visuals);
+
+        let ui_sz = self.profile_store.ui_font_size;
+        let mut style = (*ctx.style()).clone();
+        style.text_styles = [
+            (TextStyle::Small, FontId::new((ui_sz - 2.0).max(10.0), FontFamily::Proportional)),
+            (TextStyle::Body, FontId::new(ui_sz, FontFamily::Proportional)),
+            (TextStyle::Button, FontId::new(ui_sz, FontFamily::Proportional)),
+            (TextStyle::Heading, FontId::new(ui_sz + 3.0, FontFamily::Proportional)),
+            (TextStyle::Monospace, FontId::new(ui_sz, FontFamily::Monospace)),
+        ]
+        .into();
+        ctx.set_style(style);
     }
+// === END: [2026-11-27] Настройка контрастных цветов и размеров шрифтов всего интерфейса ===
 
     fn sync_window_state(&mut self, ctx: &egui::Context) {
         let (outer_rect, inner_rect, maximized, monitor_size) = ctx.input(|i| {
@@ -395,15 +424,21 @@ impl SshApp {
 }
 
 impl eframe::App for SshApp {
-    fn on_exit(&mut self) {
+// === START: [2026-11-27] Обновление сигнатуры on_exit для glow ===
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+// === END: [2026-11-27] Обновление сигнатуры on_exit для glow ===
         let _ = self.profile_store.save();
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.apply_ui_visuals(ctx);
-        if (ctx.pixels_per_point() - self.profile_store.ui_scale).abs() > 0.01 {
-            ctx.set_pixels_per_point(self.profile_store.ui_scale);
+// === START: [2026-11-27] Масштаб интерфейса относительно нативного Retina DPI ===
+        let native_ppp = ctx.native_pixels_per_point().unwrap_or(1.0);
+        let target_ppp = native_ppp * self.profile_store.ui_scale;
+        if (ctx.pixels_per_point() - target_ppp).abs() > 0.01 {
+            ctx.set_pixels_per_point(target_ppp);
         }
+// === END: [2026-11-27] Масштаб интерфейса относительно нативного Retina DPI ===
         if self.loaded_font_family != self.profile_store.font_family {
             self.loaded_font_family = self.profile_store.font_family.clone();
             Self::setup_fonts(ctx, &self.loaded_font_family);
@@ -418,13 +453,17 @@ impl eframe::App for SshApp {
 
         let palette = get_theme_palette(self.profile_store.theme);
         let term_id = Id::new("terminal_canvas");
+// === START: [2026-11-27] Учёт SFTP фильтра и mkdir в focus_lock_filter ===
         let modal_open = self.show_quick_connect
             || self.show_settings_modal
             || self.editing_profile.is_some()
-            || self.renaming_tab_index.is_some();
+            || self.renaming_tab_index.is_some()
+            || self.show_sftp_mkdir;
 
-        // Блокируем фокус-навигацию egui по кнопкам стрелками/Tab, когда открыт терминал!
-        if !modal_open && !self.sessions.is_empty() {
+        let wants_kb_elsewhere = ctx.wants_keyboard_input()
+            && ctx.memory(|m| m.focused()) != Some(term_id);
+
+        if !modal_open && !wants_kb_elsewhere && !self.sessions.is_empty() {
             ctx.memory_mut(|m| {
                 m.request_focus(term_id);
                 m.set_focus_lock_filter(
@@ -438,6 +477,7 @@ impl eframe::App for SshApp {
                 );
             });
         }
+// === END: [2026-11-27] Учёт SFTP фильтра и mkdir в focus_lock_filter ===
 
         // ЕДИНАЯ ВЕРХНЯЯ ПАНЕЛЬ: вкладки слева, кнопки справа
         egui::TopBottomPanel::top("top_unified_bar")
@@ -761,13 +801,14 @@ impl eframe::App for SshApp {
                                     .num_columns(2)
                                     .spacing([12.0, 10.0])
                                     .show(ui, |ui| {
+// === START: [2026-11-27] Добавление настройки размера шрифта интерфейса (ui_font_size) ===
                                         ui.label("Масштаб интерфейса:");
                                         ui.horizontal(|ui| {
                                             if ui
                                                 .add(
                                                     egui::Slider::new(
                                                         &mut self.profile_store.ui_scale,
-                                                        0.85..=2.0,
+                                                        0.80..=2.0,
                                                     )
                                                     .step_by(0.05),
                                                 )
@@ -776,11 +817,28 @@ impl eframe::App for SshApp {
                                                 let _ = self.profile_store.save();
                                             }
                                             if ui.button("Сброс").clicked() {
-                                                self.profile_store.ui_scale = 1.15;
+                                                self.profile_store.ui_scale = 1.0;
                                                 let _ = self.profile_store.save();
                                             }
                                         });
                                         ui.end_row();
+
+                                        ui.label("Шрифт интерфейса (кнопки, SFTP):");
+                                        if ui
+                                            .add(
+                                                egui::Slider::new(
+                                                    &mut self.profile_store.ui_font_size,
+                                                    11.0..=24.0,
+                                                )
+                                                .step_by(0.5)
+                                                .suffix(" px"),
+                                            )
+                                            .changed()
+                                        {
+                                            let _ = self.profile_store.save();
+                                        }
+                                        ui.end_row();
+// === END: [2026-11-27] Добавление настройки размера шрифта интерфейса (ui_font_size) ===
 
                                         ui.label("Размер шрифта терминала:");
                                         if ui
@@ -1014,7 +1072,8 @@ impl eframe::App for SshApp {
             }
         }
 
-        // Обработка Drag & Drop файлов из Finder прямо в окно SSH-сессии
+// === START: [2026-11-27] Обновлённый Drag & Drop (файлы и папки) и SFTP-менеджер в стиле Tabby с прогрессом и таблицей ===
+        // Обработка Drag & Drop файлов и папок из Finder прямо в окно SSH-сессии
         let dropped_files = ctx.input(|i| i.raw.dropped_files.clone());
         if !dropped_files.is_empty() {
             if let Some(session) = self.sessions.get_mut(self.active_tab_index) {
@@ -1028,17 +1087,9 @@ impl eframe::App for SshApp {
                         .lock()
                         .map(|s| s.cwd.clone())
                         .unwrap_or_else(|_| "/".to_string());
-                    for df in dropped_files {
-                        if let Some(path) = df.path {
-                            if let Some(fname) = path.file_name().and_then(|n| n.to_str()) {
-                                let remote = if cwd.ends_with('/') {
-                                    format!("{}{}", cwd, fname)
-                                } else {
-                                    format!("{}/{}", cwd, fname)
-                                };
-                                session.request_sftp_upload(path, remote);
-                            }
-                        }
+                    let paths: Vec<_> = dropped_files.into_iter().filter_map(|df| df.path).collect();
+                    if !paths.is_empty() {
+                        session.request_sftp_upload_items(paths, cwd);
                     }
                 }
             }
@@ -1051,93 +1102,250 @@ impl eframe::App for SshApp {
         let suppress_input = self.suppress_terminal_input_frames > 0;
 
         if let Some(session) = self.sessions.get_mut(self.active_tab_index) {
-            // Боковая SFTP-панель
+            // Боковая SFTP-панель в стиле Tabby (столбцы: чекбокс, иконка+имя, размер, время, права, скачивание)
             if session.sftp_open {
                 let mut navigate_to: Option<String> = None;
-                let mut download_file: Option<(String, String)> = None;
-                let mut trigger_upload_picker = false;
+                let mut download_items: Vec<(String, String, bool)> = Vec::new();
+                let mut trigger_upload_files = false;
+                let mut trigger_upload_folder = false;
 
                 egui::SidePanel::right("session_sftp_drawer")
                     .resizable(true)
-                    .default_width(350.0)
+                    .default_width(560.0)
+                    .min_width(420.0)
                     .show(ctx, |ui| {
-                        let (cwd, files, loading, status) = {
+                        let (cwd, files, loading, status, progress) = {
                             let st = session.sftp_state.lock().unwrap();
-                            (st.cwd.clone(), st.files.clone(), st.loading, st.status.clone())
+                            (
+                                st.cwd.clone(),
+                                st.files.clone(),
+                                st.loading,
+                                st.status.clone(),
+                                st.progress.clone(),
+                            )
                         };
 
+                        // Верхняя строка SFTP панели: путь + спиннер + действия
                         ui.horizontal(|ui| {
-                            ui.heading("📁 SFTP Файлы");
+                            ui.label(RichText::new("SFTP").color(Color32::from_rgb(59, 130, 246)).strong());
+                            ui.label(RichText::new(&cwd).monospace().color(Color32::WHITE));
                             if loading {
                                 ui.spinner();
                             }
                         });
-                        ui.label(RichText::new(&cwd).monospace().small());
-                        if let Some(st_msg) = status {
-                            ui.label(RichText::new(st_msg).small().color(Color32::from_rgb(250, 204, 21)));
-                        }
 
-                        ui.horizontal(|ui| {
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
                             if ui.button("⬆ Вверх").clicked() {
                                 let parent = std::path::Path::new(&cwd)
                                     .parent()
                                     .map(|p| p.to_string_lossy().to_string())
                                     .unwrap_or_else(|| "/".to_string());
+                                self.sftp_selected.clear();
                                 navigate_to = Some(parent);
                             }
-                            if ui.button("🔄 Обновить").clicked() {
+                            if ui.button("🔄").on_hover_text("Обновить").clicked() {
                                 navigate_to = Some(cwd.clone());
                             }
-                            if ui.button(RichText::new("⬆ Загрузить (Finder)").color(Color32::from_rgb(74, 222, 128))).clicked() {
-                                trigger_upload_picker = true;
+                            if ui.button("➕ Папка").on_hover_text("Создать каталог на сервере").clicked() {
+                                self.show_sftp_mkdir = true;
+                                self.sftp_mkdir_name.clear();
+                            }
+                            if ui
+                                .button(
+                                    RichText::new("⬆ Загрузить файлы")
+                                        .color(Color32::from_rgb(74, 222, 128)),
+                                )
+                                .clicked()
+                            {
+                                trigger_upload_files = true;
+                            }
+                            if ui
+                                .button(
+                                    RichText::new("⬆ Загрузить папку")
+                                        .color(Color32::from_rgb(74, 222, 128)),
+                                )
+                                .clicked()
+                            {
+                                trigger_upload_folder = true;
+                            }
+
+                            let selected_count = self.sftp_selected.len();
+                            if selected_count > 0 {
+                                if ui
+                                    .button(
+                                        RichText::new(format!("⬇ Скачать выбранные ({})", selected_count))
+                                            .color(Color32::from_rgb(96, 165, 250))
+                                            .strong(),
+                                    )
+                                    .clicked()
+                                {
+                                    for f in &files {
+                                        if self.sftp_selected.contains(&f.name) {
+                                            let remote = join_remote_path(&cwd, &f.name);
+                                            download_items.push((remote, f.name.clone(), f.is_dir));
+                                        }
+                                    }
+                                }
                             }
                         });
 
-                        ui.label(RichText::new("Можно также перетащить файлы из Finder прямо в окно").weak().small());
+                        // Фильтр и статус
+                        ui.horizontal(|ui| {
+                            ui.label("Фильтр:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.sftp_filter)
+                                    .desired_width(180.0)
+                                    .hint_text("поиск файла..."),
+                            );
+                            if !self.sftp_filter.is_empty() && ui.small_button("×").clicked() {
+                                self.sftp_filter.clear();
+                            }
+                            if let Some(st_msg) = status {
+                                ui.label(
+                                    RichText::new(st_msg).color(Color32::from_rgb(250, 204, 21)),
+                                );
+                            }
+                        });
+
+                        // Реальный ProgressBar со скоростью MB/s
+                        if progress.active {
+                            let frac = if progress.total_bytes > 0 {
+                                (progress.done_bytes as f32 / progress.total_bytes as f32).clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            let text = format!(
+                                "{}  {:.1}%  ({} / {})  {:.2} MB/s",
+                                progress.label,
+                                frac * 100.0,
+                                format_size(progress.done_bytes),
+                                format_size(progress.total_bytes),
+                                progress.speed_mb_s
+                            );
+                            ui.add(egui::ProgressBar::new(frac).text(text).animate(true));
+                        }
+
+                        // Модальный мини-блок создания каталога
+                        if self.show_sftp_mkdir {
+                            ui.horizontal(|ui| {
+                                ui.label("Имя папки:");
+                                let ed = ui.add(
+                                    egui::TextEdit::singleline(&mut self.sftp_mkdir_name)
+                                        .desired_width(160.0),
+                                );
+                                ed.request_focus();
+                                if ui.button("Создать").clicked()
+                                    || (ui.input(|i| i.key_pressed(Key::Enter))
+                                        && !self.sftp_mkdir_name.trim().is_empty())
+                                {
+                                    let target = join_remote_path(&cwd, self.sftp_mkdir_name.trim());
+                                    session.request_sftp_mkdir(&target);
+                                    self.show_sftp_mkdir = false;
+                                }
+                                if ui.button("Отмена").clicked()
+                                    || ui.input(|i| i.key_pressed(Key::Escape))
+                                {
+                                    self.show_sftp_mkdir = false;
+                                }
+                            });
+                        }
+
                         ui.separator();
 
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            for f in &files {
-                                if f.name == "." || f.name == ".." {
-                                    continue;
-                                }
-                                ui.horizontal(|ui| {
-                                    if f.is_dir {
-                                        if ui.button(format!("📁 {}", f.name)).clicked() {
-                                            let next = if cwd.ends_with('/') {
-                                                format!("{}{}", cwd, f.name)
-                                            } else {
-                                                format!("{}/{}", cwd, f.name)
-                                            };
-                                            navigate_to = Some(next);
+                        // Таблица файлов (как в Tabby)
+                        let filter_q = self.sftp_filter.trim().to_lowercase();
+                        egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+                            egui::Grid::new("sftp_files_grid")
+                                .num_columns(6)
+                                .spacing([10.0, 5.0])
+                                .striped(true)
+                                .show(ui, |ui| {
+                                    // Заголовки столбцов
+                                    ui.label("");
+                                    ui.label(RichText::new("Имя").strong().color(Color32::from_rgb(160, 170, 185)));
+                                    ui.label(RichText::new("Размер").strong().color(Color32::from_rgb(160, 170, 185)));
+                                    ui.label(RichText::new("Изменён").strong().color(Color32::from_rgb(160, 170, 185)));
+                                    ui.label(RichText::new("Права").strong().color(Color32::from_rgb(160, 170, 185)));
+                                    ui.label("");
+                                    ui.end_row();
+
+                                    for f in &files {
+                                        if f.name == "." || f.name == ".." {
+                                            continue;
                                         }
-                                    } else {
-                                        ui.label(format!("📄 {} ({} B)", f.name, f.size));
-                                        if ui.small_button("⬇").on_hover_text("Скачать с сервера").clicked() {
-                                            let remote = if cwd.ends_with('/') {
-                                                format!("{}{}", cwd, f.name)
-                                            } else {
-                                                format!("{}/{}", cwd, f.name)
-                                            };
-                                            download_file = Some((remote, f.name.clone()));
+                                        if !filter_q.is_empty()
+                                            && !f.name.to_lowercase().contains(&filter_q)
+                                        {
+                                            continue;
                                         }
+
+                                        let mut checked = self.sftp_selected.contains(&f.name);
+                                        if ui.checkbox(&mut checked, "").changed() {
+                                            if checked {
+                                                self.sftp_selected.insert(f.name.clone());
+                                            } else {
+                                                self.sftp_selected.remove(&f.name);
+                                            }
+                                        }
+
+                                        let (icon, name_color) = file_icon_and_color(f);
+                                        let label_text = format!("{}  {}", icon, f.name);
+                                        let item_resp = ui.add(
+                                            egui::Button::new(RichText::new(label_text).color(name_color))
+                                                .frame(false),
+                                        );
+                                        if item_resp.clicked() && f.is_dir {
+                                            self.sftp_selected.clear();
+                                            navigate_to = Some(join_remote_path(&cwd, &f.name));
+                                        }
+
+                                        let size_str = if f.is_dir {
+                                            "—".to_string()
+                                        } else {
+                                            format_size(f.size)
+                                        };
+                                        ui.label(
+                                            RichText::new(size_str)
+                                                .color(Color32::from_rgb(185, 195, 210)),
+                                        );
+
+                                        ui.label(
+                                            RichText::new(format_mtime(f.mtime))
+                                                .color(Color32::from_rgb(160, 170, 185)),
+                                        );
+
+                                        ui.label(
+                                            RichText::new(format_perm(f.perm, f.is_dir, f.is_symlink))
+                                                .monospace()
+                                                .color(Color32::from_rgb(140, 150, 165)),
+                                        );
+
+                                        let dl_tip = if f.is_dir {
+                                            "Скачать папку (рекурсивно)"
+                                        } else {
+                                            "Скачать файл"
+                                        };
+                                        if ui.small_button("⬇").on_hover_text(dl_tip).clicked() {
+                                            download_items.push((
+                                                join_remote_path(&cwd, &f.name),
+                                                f.name.clone(),
+                                                f.is_dir,
+                                            ));
+                                        }
+                                        ui.end_row();
                                     }
                                 });
-                            }
                         });
 
-                        if trigger_upload_picker {
+                        if trigger_upload_files {
                             if let Some(paths) = rfd::FileDialog::new().pick_files() {
-                                for path in paths {
-                                    if let Some(fname) = path.file_name().and_then(|n| n.to_str()) {
-                                        let remote = if cwd.ends_with('/') {
-                                            format!("{}{}", cwd, fname)
-                                        } else {
-                                            format!("{}/{}", cwd, fname)
-                                        };
-                                        session.request_sftp_upload(path, remote);
-                                    }
-                                }
+                                session.request_sftp_upload_items(paths, cwd.clone());
+                            }
+                        }
+                        if trigger_upload_folder {
+                            if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                                session.request_sftp_upload_items(vec![folder], cwd.clone());
                             }
                         }
                     });
@@ -1145,12 +1353,28 @@ impl eframe::App for SshApp {
                 if let Some(path) = navigate_to {
                     session.request_sftp_list(&path);
                 }
-                if let Some((remote, name)) = download_file {
-                    if let Some(dest) = rfd::FileDialog::new().set_file_name(&name).save_file() {
-                        session.request_sftp_download(&remote, dest);
+                if !download_items.is_empty() {
+                    if download_items.len() == 1 && !download_items[0].2 {
+                        let (remote, name, _) = &download_items[0];
+                        if let Some(dest) = rfd::FileDialog::new().set_file_name(name).save_file() {
+                            if let Some(parent) = dest.parent() {
+                                let dest_name = dest
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| name.clone());
+                                session.request_sftp_download_items(
+                                    vec![(remote.clone(), dest_name, false)],
+                                    parent.to_path_buf(),
+                                );
+                            }
+                        }
+                    } else if let Some(target_dir) = rfd::FileDialog::new().pick_folder() {
+                        session.request_sftp_download_items(download_items, target_dir);
+                        self.sftp_selected.clear();
                     }
                 }
             }
+// === END: [2026-11-27] Обновлённый Drag & Drop (файлы и папки) и SFTP-менеджер в стиле Tabby с прогрессом и таблицей ===
 
             // Центральная область терминала
             let frame = egui::Frame::none().fill(palette.bg).inner_margin(6.0);
@@ -1206,7 +1430,9 @@ impl eframe::App for SshApp {
                     .map(|p| p.screen().application_cursor())
                     .unwrap_or(false);
 
-                if !modal_open && !suppress_input {
+// === START: [2026-11-27] Проверка wants_kb_elsewhere перед перехватом ввода терминала ===
+                if !modal_open && !wants_kb_elsewhere && !suppress_input {
+// === END: [2026-11-27] Проверка wants_kb_elsewhere перед перехватом ввода терминала ===
                     let mut input_bytes = Vec::new();
                     ctx.input(|i| {
                         for event in &i.events {
@@ -1396,7 +1622,104 @@ impl eframe::App for SshApp {
     }
 }
 
+// === START: [2026-11-27] Вспомогательные функции форматирования SFTP (размер, дата, права, иконки по расширению) ===
+fn join_remote_path(base: &str, name: &str) -> String {
+    if base.ends_with('/') {
+        format!("{}{}", base, name)
+    } else {
+        format!("{}/{}", base, name)
+    }
+}
+
+fn format_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{} B", bytes)
+    } else if bytes < 1024 * 1024 {
+        format!("{:.2} KB", bytes as f64 / 1024.0)
+    } else if bytes < 1024 * 1024 * 1024 {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+fn format_mtime(mtime: Option<u64>) -> String {
+    match mtime {
+        Some(ts) => {
+            if let Some(dt) = DateTime::from_timestamp(ts as i64, 0) {
+                let local: DateTime<Local> = dt.with_timezone(&Local);
+                local.format("%Y-%m-%d %H:%M").to_string()
+            } else {
+                "—".to_string()
+            }
+        }
+        None => "—".to_string(),
+    }
+}
+
+fn format_perm(perm: Option<u32>, is_dir: bool, is_symlink: bool) -> String {
+    let Some(m) = perm else {
+        return "---------".to_string();
+    };
+    let kind = if is_symlink {
+        'l'
+    } else if is_dir {
+        'd'
+    } else {
+        '-'
+    };
+    let bits = [
+        (0o400, 'r'), (0o200, 'w'), (0o100, 'x'),
+        (0o040, 'r'), (0o020, 'w'), (0o010, 'x'),
+        (0o004, 'r'), (0o002, 'w'), (0o001, 'x'),
+    ];
+    let mut s = String::with_capacity(10);
+    s.push(kind);
+    for (mask, ch) in bits {
+        s.push(if (m & mask) != 0 { ch } else { '-' });
+    }
+    s
+}
+
+fn file_icon_and_color(entry: &RemoteFileEntry) -> (&'static str, Color32) {
+    if entry.is_symlink {
+        return ("🔗", Color32::from_rgb(250, 204, 21));
+    }
+    if entry.is_dir {
+        return ("📁", Color32::from_rgb(96, 165, 250));
+    }
+    let ext = std::path::Path::new(&entry.name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+
+    match ext.as_str() {
+        "sh" | "bash" | "zsh" | "py" | "rs" | "go" | "js" | "ts" | "rb" | "pl" => {
+            ("📜", Color32::from_rgb(74, 222, 128))
+        }
+        "conf" | "cfg" | "ini" | "yaml" | "yml" | "json" | "toml" | "xml" => {
+            ("⚙", Color32::from_rgb(56, 189, 248))
+        }
+        "log" | "txt" | "md" | "csv" => ("📝", Color32::from_rgb(203, 213, 225)),
+        "zip" | "tar" | "gz" | "bz2" | "xz" | "7z" | "rar" | "tgz" => {
+            ("📦", Color32::from_rgb(251, 146, 60))
+        }
+        "pem" | "crt" | "cer" | "key" | "p12" | "pfx" | "pub" => {
+            ("🔑", Color32::from_rgb(244, 114, 182))
+        }
+        "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" => {
+            ("🖼", Color32::from_rgb(192, 132, 252))
+        }
+        "iso" | "dmg" | "exe" | "bin" | "deb" | "rpm" => {
+            ("💿", Color32::from_rgb(248, 113, 113))
+        }
+        _ => ("📄", Color32::from_rgb(241, 245, 249)),
+    }
+}
+
 fn key_to_ctrl_byte(key: Key) -> Option<u8> {
+// === END: [2026-11-27] Вспомогательные функции форматирования SFTP (размер, дата, права, иконки по расширению) ===
     match key {
         Key::A => Some(0x01),
         Key::B => Some(0x02),

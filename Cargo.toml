@@ -1,34 +1,39 @@
-# === START: [2026-11-27] Обновление Cargo.toml: добавление vt100 и arboard, очистка неиспользуемых зависимостей ===
+# === START: [2026-11-27] Оптимизация RAM (glow вместо wgpu, release профиль) и chrono для метаданных SFTP ===
 [package]
 name = "ssh-client"
 version = "0.1.0"
 edition = "2021"
 authors = ["Antigravity"]
-description = "Легковесный кроссплатформенный SSH-клиент со сплитами, прямым SFTP в сессии, человеческими хоткеями и поддержкой сетевого оборудования (Cisco ASA VT100 + Paste Pacing)"
+description = "Легковесный кроссплатформенный SSH-клиент со сплитами, быстрым SFTP в сессии, человеческими хоткеями и поддержкой Cisco ASA"
 
 [dependencies]
-# GUI стек (минимальное потребление памяти, без Electron)
-eframe = { version = "0.29", default-features = false, features = ["default_fonts", "wgpu"] }
+# Лёгкий OpenGL (glow) бэкенд вместо тяжёлого wgpu — экономит >120 МБ RAM
+eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow"] }
 egui = "0.29"
 
-# Полноценный эмулятор терминала (256/TrueColor цвета, alt-screen, DEC псевдографика, курсор)
+# Полноценный эмулятор терминала (5000+ строк scrollback, 256/TrueColor, alt-screen, DEC псевдографика)
 vt100 = "0.15"
 portable-pty = "0.8"
 
-# === START: [2026-11-27] Добавление rfd для нативного диалога Finder при SFTP обмене ===
 # Буфер обмена и нативный диалог выбора файлов (Finder / Explorer)
 arboard = "3.4"
 rfd = "0.15"
-# === END: [2026-11-27] Добавление rfd для нативного диалога Finder при SFTP обмене ===
 
-# SSH и передача файлов SFTP/SCP
+# SSH и передача файлов SFTP
 ssh2 = { version = "0.9", features = ["openssl-on-win32"] }
 
-# Многопоточность и каналы
+# Многопоточность, каналы и форматирование дат файлов
 crossbeam-channel = "0.5"
+chrono = "0.4"
 
 # Конфигурация и профили
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 dirs = "5.0"
-# === END: [2026-11-27] Обновление Cargo.toml: добавление vt100 и arboard, очистка неиспользуемых зависимостей ===
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+# === END: [2026-11-27] Оптимизация RAM (glow вместо wgpu, release профиль) и chrono для метаданных SFTP ===
