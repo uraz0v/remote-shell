@@ -24,10 +24,13 @@ pub struct SshApp {
     pub sessions: Vec<Session>,
     pub active_tab_index: usize,
 
-    // Переименование вкладки по двойному клику
+// === START: [2026-11-27] Поле dragging_tab_index для плавного перетаскивания вкладок ===
+    // Переименование и перетаскивание вкладок
     pub renaming_tab_index: Option<usize>,
     pub renaming_tab_buf: String,
     pub renaming_just_started: bool,
+    pub dragging_tab_index: Option<usize>,
+// === END: [2026-11-27] Поле dragging_tab_index для плавного перетаскивания вкладок ===
 
 // === START: [2026-11-27] Поля quick_connect_selected_idx и sftp_panel_gen ===
     // Quick Connect (Cmd+E)
@@ -87,6 +90,7 @@ impl SshApp {
             renaming_tab_index: None,
             renaming_tab_buf: String::new(),
             renaming_just_started: false,
+            dragging_tab_index: None,
             show_quick_connect: false,
             quick_connect_just_opened: false,
             quick_connect_query: String::new(),
@@ -634,11 +638,12 @@ impl eframe::App for SshApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-// === START: [2026-11-27] Переименование всех вкладок, перетаскивание мышью и контекстное меню ===
+// === START: [2026-11-27] Плавное перетаскивание вкладок мышью по центрам прямоугольников ===
                     let mut tab_to_close: Option<usize> = None;
                     let mut swap_tabs: Option<(usize, usize)> = None;
                     let mut start_rename: Option<usize> = None;
                     let mut save_after_rename = false;
+                    let mut tab_rects: Vec<(usize, Rect)> = Vec::new();
                     let num_tabs = self.sessions.len();
 
                     for i in 0..num_tabs {
@@ -686,6 +691,7 @@ impl eframe::App for SshApp {
                             let tab_resp = ui
                                 .add(egui::SelectableLabel::new(is_active, rich))
                                 .interact(Sense::click_and_drag());
+                            tab_rects.push((i, tab_resp.rect));
 
                             if tab_resp.clicked() {
                                 self.active_tab_index = i;
@@ -694,19 +700,11 @@ impl eframe::App for SshApp {
                             if tab_resp.double_clicked() {
                                 start_rename = Some(i);
                             }
-
-                            // Перетаскивание вкладки мышью влево/вправо
-                            if tab_resp.dragged() {
-                                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                                let delta_x = tab_resp.drag_delta().x;
-                                if delta_x < -18.0 && i > 0 {
-                                    swap_tabs = Some((i, i - 1));
-                                } else if delta_x > 18.0 && i + 1 < num_tabs {
-                                    swap_tabs = Some((i, i + 1));
-                                }
+                            if tab_resp.drag_started() {
+                                self.dragging_tab_index = Some(i);
+                                self.active_tab_index = i;
                             }
 
-                            // Контекстное меню по правому клику
                             tab_resp.context_menu(|ui| {
                                 if ui.button("✏ Переименовать").clicked() {
                                     start_rename = Some(i);
@@ -732,6 +730,36 @@ impl eframe::App for SshApp {
                             }
                         }
                     }
+
+                    // Плавная перестановка по координате курсора относительно центров соседних вкладок
+                    if let Some(drag_idx) = self.dragging_tab_index {
+                        let primary_down = ctx.input(|inp| inp.pointer.primary_down());
+                        if primary_down {
+                            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                            if let Some(pos) = ctx.input(|inp| inp.pointer.hover_pos()) {
+                                if drag_idx > 0 {
+                                    if let Some((_, left_r)) = tab_rects.iter().find(|(idx, _)| *idx == drag_idx - 1) {
+                                        if pos.x < left_r.center().x {
+                                            swap_tabs = Some((drag_idx, drag_idx - 1));
+                                            self.dragging_tab_index = Some(drag_idx - 1);
+                                        }
+                                    }
+                                }
+                                if swap_tabs.is_none() && drag_idx + 1 < num_tabs {
+                                    if let Some((_, right_r)) = tab_rects.iter().find(|(idx, _)| *idx == drag_idx + 1) {
+                                        if pos.x > right_r.center().x {
+                                            swap_tabs = Some((drag_idx, drag_idx + 1));
+                                            self.dragging_tab_index = Some(drag_idx + 1);
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            self.dragging_tab_index = None;
+                            self.save_tabs_state();
+                        }
+                    }
+// === END: [2026-11-27] Плавное перетаскивание вкладок мышью по центрам прямоугольников ===
 
                     if let Some(i) = start_rename {
                         self.renaming_tab_index = Some(i);

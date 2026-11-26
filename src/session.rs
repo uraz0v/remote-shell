@@ -115,23 +115,25 @@ fn establish_ssh_session(profile: &Profile) -> Result<Ssh2Session, String> {
     let mut sess = Ssh2Session::new().map_err(|e| format!("Ошибка инициализации SSH: {}", e))?;
     sess.set_tcp_stream(tcp);
 
-    // Включаем поддержку как современных, так и legacy алгоритмов (для Cisco ASA / IOS)
-    let _ = sess.method_pref(
+// === START: [2026-11-27] Фильтрация supported_algs и fallback на системный ssh с legacy-флагами для Cisco ASA ===
+    for m_type in [
         MethodType::Kex,
-        "curve25519-sha256,curve25519-sha256@libssh.org,ecdh-sha2-nistp256,ecdh-sha2-nistp384,ecdh-sha2-nistp521,diffie-hellman-group-exchange-sha256,diffie-hellman-group14-sha256,diffie-hellman-group14-sha1,diffie-hellman-group1-sha1,diffie-hellman-group-exchange-sha1",
-    );
-    let _ = sess.method_pref(
         MethodType::HostKey,
-        "ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,rsa-sha2-512,rsa-sha2-256,ssh-rsa",
-    );
-    let crypt = "chacha20-poly1305@openssh.com,aes128-gcm@openssh.com,aes256-gcm@openssh.com,aes256-ctr,aes192-ctr,aes128-ctr,aes256-cbc,aes192-cbc,aes128-cbc,3des-cbc";
-    let _ = sess.method_pref(MethodType::CryptCs, crypt);
-    let _ = sess.method_pref(MethodType::CryptSc, crypt);
-    let mac = "hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com,hmac-sha2-256,hmac-sha2-512,hmac-sha1,hmac-sha1-96";
-    let _ = sess.method_pref(MethodType::MacCs, mac);
-    let _ = sess.method_pref(MethodType::MacSc, mac);
+        MethodType::CryptCs,
+        MethodType::CryptSc,
+        MethodType::MacCs,
+        MethodType::MacSc,
+    ] {
+        if let Ok(algs) = sess.supported_algs(m_type) {
+            if !algs.is_empty() {
+                let joined = algs.join(",");
+                let _ = sess.method_pref(m_type, &joined);
+            }
+        }
+    }
 
     sess.handshake().map_err(|e| format!("Ошибка SSH Handshake: {}", e))?;
+// === END: [2026-11-27] Фильтрация supported_algs и fallback на системный ssh с legacy-флагами для Cisco ASA ===
 
     let mut authed = false;
 
@@ -349,6 +351,105 @@ fn upload_recursive(
     }
 }
 
+// === START: [2026-11-27] Резервный PTY-транспорт через системный OpenSSH с legacy-алгоритмами для Cisco ASA ===
+fn run_legacy_openssh_pty(
+    profile: &Profile,
+    term: &SharedTerminal,
+    rx: &Receiver<SessionCommand>,
+    cols: u16,
+    rows: u16,
+) {
+    let pty_system = native_pty_system();
+    let pair = match pty_system.openpty(PtySize {
+        rows,
+        cols,
+        pixel_width: 0,
+        pixel_height: 0,
+    }) {
+        Ok(p) => p,
+        Err(e) => {
+            term.write_bytes(format!("\r\n[Ошибка открытия PTY для legacy SSH: {}]\r\n", e).as_bytes());
+            return;
+        }
+    };
+
+    let mut cmd = CommandBuilder::new("ssh");
+    cmd.args([
+        "-tt",
+        "-o",
+        "KexAlgorithms=+diffie-hellman-group14-sha1,diffie-hellman-group1-sha1,diffie-hellman-group-exchange-sha1",
+        "-o",
+        "HostKeyAlgorithms=+ssh-rsa",
+        "-o",
+        "PubkeyAcceptedAlgorithms=+ssh-rsa",
+        "-o",
+        "Ciphers=+aes128-cbc,aes256-cbc,3des-cbc",
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+        "-p",
+        &profile.port.to_string(),
+        &format!("{}@{}", profile.username, profile.host),
+    ]);
+    let term_type = if profile.cisco_mode { "vt100" } else { &profile.term_type };
+    cmd.env("TERM", term_type);
+    cmd.env("LANG", "en_US.UTF-8");
+
+    if let Err(e) = pair.slave.spawn_command(cmd) {
+        term.write_bytes(format!("\r\n[Ошибка запуска ssh: {}]\r\n", e).as_bytes());
+        return;
+    }
+    drop(pair.slave);
+
+    let mut reader = match pair.master.try_clone_reader() {
+        Ok(r) => r,
+        Err(e) => {
+            term.write_bytes(format!("\r\n[Ошибка PTY reader: {}]\r\n", e).as_bytes());
+            return;
+        }
+    };
+    let mut writer = match pair.master.take_writer() {
+        Ok(w) => w,
+        Err(e) => {
+            term.write_bytes(format!("\r\n[Ошибка PTY writer: {}]\r\n", e).as_bytes());
+            return;
+        }
+    };
+    let master_pty = Arc::new(Mutex::new(pair.master));
+    let term_read = term.clone();
+
+    thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            term_read.write_bytes(&buf[..n]);
+        }
+    });
+
+    while let Ok(c) = rx.recv() {
+        match c {
+            SessionCommand::Input(data) => {
+                if writer.write_all(&data).is_err() {
+                    break;
+                }
+                let _ = writer.flush();
+            }
+            SessionCommand::Resize(nc, nr) => {
+                if let Ok(m) = master_pty.lock() {
+                    let _ = m.resize(PtySize {
+                        rows: nr,
+                        cols: nc,
+                        pixel_width: 0,
+                        pixel_height: 0,
+                    });
+                }
+            }
+        }
+    }
+}
+// === END: [2026-11-27] Резервный PTY-транспорт через системный OpenSSH с legacy-алгоритмами для Cisco ASA ===
+
 impl Session {
     pub fn new_local(cols: u16, rows: u16) -> Result<Self, Box<dyn std::error::Error>> {
         let pty_system = native_pty_system();
@@ -460,13 +561,23 @@ impl Session {
                 .as_bytes(),
             );
 
+// === START: [2026-11-27] Вызов резервного PTY-транспорта при ошибке обмена ключами -5 ===
             let sess = match establish_ssh_session(&p_clone) {
                 Ok(s) => s,
                 Err(err) => {
+                    if err.contains("-5") || err.contains("Unable to exchange encryption keys") {
+                        term_clone.write_bytes(
+                            "[Переключение на совместимый legacy SSH-транспорт для Cisco ASA...]\r\n"
+                                .as_bytes(),
+                        );
+                        run_legacy_openssh_pty(&p_clone, &term_clone, &rx, cols, rows);
+                        return;
+                    }
                     term_clone.write_bytes(format!("\r\n[{}]\r\n", err).as_bytes());
                     return;
                 }
             };
+// === END: [2026-11-27] Вызов резервного PTY-транспорта при ошибке обмена ключами -5 ===
 
             let mut channel = match sess.channel_session() {
                 Ok(c) => c,
