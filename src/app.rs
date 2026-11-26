@@ -29,6 +29,7 @@ pub struct SshApp {
     pub renaming_tab_buf: String,
     pub renaming_just_started: bool,
 
+// === START: [2026-11-27] Поля quick_connect_selected_idx и sftp_panel_gen ===
     // Quick Connect (Cmd+E)
     pub show_quick_connect: bool,
     pub quick_connect_just_opened: bool,
@@ -38,6 +39,8 @@ pub struct SshApp {
     pub quick_connect_password: String,
     pub quick_connect_cisco: bool,
     pub quick_connect_save: bool,
+    pub quick_connect_selected_idx: usize,
+// === END: [2026-11-27] Поля quick_connect_selected_idx и sftp_panel_gen ===
 
     // Окно Настроек и Профилей
     pub show_settings_modal: bool,
@@ -55,11 +58,14 @@ pub struct SshApp {
     pub checked_monitor_bounds: bool,
     pub loaded_font_family: String,
 
+// === START: [2026-11-27] Поле sftp_panel_gen для автоширины ===
     // SFTP панель
     pub sftp_selected: HashSet<String>,
     pub sftp_filter: String,
     pub show_sftp_mkdir: bool,
     pub sftp_mkdir_name: String,
+    pub sftp_panel_gen: u64,
+// === END: [2026-11-27] Поле sftp_panel_gen для автоширины ===
 
     // Выделение текста мышью в терминале: (row, col)
     pub selection_start: Option<(usize, usize)>,
@@ -87,8 +93,10 @@ impl SshApp {
             quick_connect_username: default_user,
             quick_connect_port: "22".to_string(),
             quick_connect_password: String::new(),
+// === START: [2026-11-27] Инициализация quick_connect_selected_idx и sftp_panel_gen ===
             quick_connect_cisco: false,
             quick_connect_save: true,
+            quick_connect_selected_idx: 0,
             show_settings_modal: false,
             settings_tab: SettingsTab::Appearance,
             editing_profile: None,
@@ -102,6 +110,8 @@ impl SshApp {
             sftp_filter: String::new(),
             show_sftp_mkdir: false,
             sftp_mkdir_name: String::new(),
+            sftp_panel_gen: 0,
+// === END: [2026-11-27] Инициализация quick_connect_selected_idx и sftp_panel_gen ===
             selection_start: None,
             selection_end: None,
             is_selecting: false,
@@ -306,11 +316,11 @@ impl SshApp {
                 self.open_local_tab();
             }
 
+// === START: [2026-11-27] Вызов open_quick_connect по Cmd+E ===
             if input.key_pressed(Key::E) {
-                self.show_quick_connect = true;
-                self.quick_connect_just_opened = true;
-                self.quick_connect_username = self.profile_store.default_username.clone();
+                self.open_quick_connect();
             }
+// === END: [2026-11-27] Вызов open_quick_connect по Cmd+E ===
 
             if input.key_pressed(Key::W) && !self.sessions.is_empty() {
                 self.close_current_tab();
@@ -392,7 +402,75 @@ impl SshApp {
 // === END: [2026-11-27] Автосохранение списка вкладок при SSH подключении ===
     }
 
+// === START: [2026-11-27] Методы open_quick_connect и connect_as_adhoc (для Shift+Enter) ===
+    fn open_quick_connect(&mut self) {
+        self.show_quick_connect = true;
+        self.quick_connect_just_opened = true;
+        self.quick_connect_query.clear();
+        self.quick_connect_password.clear();
+        self.quick_connect_selected_idx = 0;
+        self.quick_connect_username = self.profile_store.default_username.clone();
+        self.quick_connect_port = "22".to_string();
+    }
+
+    fn connect_as_adhoc(&mut self, host_input: &str, is_cisco: bool) {
+        let trimmed = host_input.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut parts = trimmed.split('@');
+        let (user, host_part) = if trimmed.contains('@') {
+            (parts.next().unwrap_or("user"), parts.next().unwrap_or(trimmed))
+        } else {
+            (self.quick_connect_username.as_str(), trimmed)
+        };
+
+        let default_port = self.quick_connect_port.trim().parse::<u16>().unwrap_or(22);
+        let (host_clean, port) = if host_part.contains(':') {
+            let mut hp = host_part.split(':');
+            (
+                hp.next().unwrap_or(host_part),
+                hp.next().and_then(|p| p.parse().ok()).unwrap_or(default_port),
+            )
+        } else {
+            (host_part, default_port)
+        };
+
+        let mut profile = if is_cisco {
+            Profile::new_cisco(host_clean, host_clean, user)
+        } else {
+            Profile {
+                id: uuid_simple(),
+                name: host_clean.to_string(),
+                host: host_clean.to_string(),
+                port,
+                username: user.to_string(),
+                auth_type: AuthType::Agent,
+                cisco_mode: false,
+                paste_line_delay_ms: 0,
+                term_type: "xterm-256color".to_string(),
+                session_password: None,
+            }
+        };
+
+        if self.quick_connect_save
+            && self.profile_store.find_by_host_or_name(&profile.name).is_none()
+        {
+            self.profile_store.profiles.push(profile.clone());
+            let _ = self.profile_store.save();
+        }
+
+        profile.session_password = if self.quick_connect_password.is_empty() {
+            None
+        } else {
+            Some(self.quick_connect_password.clone())
+        };
+
+        self.connect_with_profile(profile);
+    }
+
     fn connect_to_host(&mut self, host_input: &str, is_cisco: bool) {
+// === END: [2026-11-27] Методы open_quick_connect и connect_as_adhoc (для Shift+Enter) ===
         let trimmed = host_input.trim();
         if trimmed.is_empty() {
             return;
@@ -619,9 +697,11 @@ impl eframe::App for SshApp {
                                 } else {
                                     RichText::new("📁 Файлы").color(Color32::from_rgb(226, 232, 240))
                                 };
+// === START: [2026-11-27] Обновление кнопок Файлы (sftp_panel_gen) и Подключиться (open_quick_connect) ===
                                 if ui.button(btn).clicked() {
                                     sess.sftp_open = !sess.sftp_open;
                                     if sess.sftp_open {
+                                        self.sftp_panel_gen = self.sftp_panel_gen.wrapping_add(1);
                                         sess.request_sftp_list("");
                                     }
                                 }
@@ -636,10 +716,9 @@ impl eframe::App for SshApp {
                             .on_hover_text("Быстрое подключение (Cmd+E)")
                             .clicked()
                         {
-                            self.show_quick_connect = true;
-                            self.quick_connect_just_opened = true;
-                            self.quick_connect_username = self.profile_store.default_username.clone();
+                            self.open_quick_connect();
                         }
+// === END: [2026-11-27] Обновление кнопок Файлы (sftp_panel_gen) и Подключиться (open_quick_connect) ===
 
                         if ui
                             .button("➕ Вкладка")
@@ -723,36 +802,90 @@ impl eframe::App for SshApp {
                     );
                     ui.checkbox(&mut self.quick_connect_save, "Сохранить в профили");
 
+// === START: [2026-11-27] Умный Quick Connect: сортировка по релевантности, стрелки вверх/вниз, Enter vs Shift+Enter vs Cmd+Enter ===
                     let query = self.quick_connect_query.trim().to_lowercase();
-                    let matches: Vec<Profile> = self
-                        .profile_store
-                        .profiles
-                        .iter()
-                        .filter(|p| {
-                            p.name.to_lowercase().contains(&query)
-                                || p.host.to_lowercase().contains(&query)
-                        })
-                        .cloned()
-                        .collect();
+                    if host_edit.changed() {
+                        self.quick_connect_selected_idx = 0;
+                    }
+
+                    let mut scored_matches: Vec<(u8, usize, Profile)> = if query.is_empty() {
+                        Vec::new()
+                    } else {
+                        self.profile_store
+                            .profiles
+                            .iter()
+                            .filter_map(|p| {
+                                let name_l = p.name.to_lowercase();
+                                let host_l = p.host.to_lowercase();
+                                let score = if name_l == query || host_l == query {
+                                    0
+                                } else if name_l.starts_with(&query) || host_l.starts_with(&query) {
+                                    1
+                                } else if name_l.contains(&query) || host_l.contains(&query) {
+                                    2
+                                } else {
+                                    return None;
+                                };
+                                Some((score, name_l.len().min(host_l.len()), p.clone()))
+                            })
+                            .collect()
+                    };
+                    scored_matches.sort_by(|a, b| {
+                        a.0.cmp(&b.0)
+                            .then(a.1.cmp(&b.1))
+                            .then(a.2.name.to_lowercase().cmp(&b.2.name.to_lowercase()))
+                    });
+                    let matches: Vec<Profile> =
+                        scored_matches.into_iter().take(6).map(|x| x.2).collect();
+
+                    if !matches.is_empty() {
+                        if self.quick_connect_selected_idx >= matches.len() {
+                            self.quick_connect_selected_idx = 0;
+                        }
+                        if ui.input(|i| i.key_pressed(Key::ArrowDown)) {
+                            self.quick_connect_selected_idx =
+                                (self.quick_connect_selected_idx + 1) % matches.len();
+                        }
+                        if ui.input(|i| i.key_pressed(Key::ArrowUp)) {
+                            self.quick_connect_selected_idx = if self.quick_connect_selected_idx == 0 {
+                                matches.len() - 1
+                            } else {
+                                self.quick_connect_selected_idx - 1
+                            };
+                        }
+                    }
 
                     let mut connect_profile: Option<Profile> = None;
                     let mut edit_profile: Option<Profile> = None;
 
-                    if !matches.is_empty() && !query.is_empty() {
+                    if !matches.is_empty() {
                         ui.separator();
                         ui.label(
-                            RichText::new("Найдено в профилях (Enter — вход, Cmd+Enter — ред.):")
-                                .italics(),
+                            RichText::new(
+                                "Подходящие профили (↑↓ выбор, Enter — профиль, Shift+Enter — как новый, Cmd+Enter — ред.):",
+                            )
+                            .italics(),
                         );
-                        for p in matches.iter().take(4) {
+                        for (idx, p) in matches.iter().enumerate() {
+                            let is_sel = idx == self.quick_connect_selected_idx;
                             ui.horizontal(|ui| {
-                                if ui
-                                    .button(format!("🔌 {} ({}@{}:{})", p.name, p.username, p.host, p.port))
-                                    .clicked()
-                                {
+                                let label = format!(
+                                    "{} {} ({}@{}:{})",
+                                    if is_sel { "▶" } else { "🔌" },
+                                    p.name,
+                                    p.username,
+                                    p.host,
+                                    p.port
+                                );
+                                let rich = if is_sel {
+                                    RichText::new(label).color(Color32::WHITE).strong()
+                                } else {
+                                    RichText::new(label).color(Color32::from_rgb(185, 195, 210))
+                                };
+                                if ui.selectable_label(is_sel, rich).clicked() {
                                     connect_profile = Some(p.clone());
                                 }
-                                if ui.button("✏ Ред.").clicked() {
+                                if ui.small_button("✏").on_hover_text("Редактировать профиль").clicked() {
                                     edit_profile = Some(p.clone());
                                 }
                             });
@@ -767,29 +900,48 @@ impl eframe::App for SshApp {
                     }
 
                     ui.separator();
-                    let (enter_pressed, cmd_enter, esc_pressed) = ui.input(|i| {
+                    let (enter_plain, shift_enter, cmd_enter, esc_pressed) = ui.input(|i| {
                         let cmd = i.modifiers.mac_cmd || i.modifiers.command || i.modifiers.ctrl;
+                        let shift = i.modifiers.shift;
                         (
-                            i.key_pressed(Key::Enter) && !cmd,
+                            i.key_pressed(Key::Enter) && !cmd && !shift,
+                            i.key_pressed(Key::Enter) && shift && !cmd,
                             i.key_pressed(Key::Enter) && cmd,
                             i.key_pressed(Key::Escape),
                         )
                     });
 
                     ui.horizontal(|ui| {
-                        if cmd_enter {
-                            if let Some(p) = self.profile_store.find_first_matching(&self.quick_connect_query) {
-                                self.show_quick_connect = false;
-                                self.open_profile_editor(p);
+                        if cmd_enter && !matches.is_empty() {
+                            let chosen = matches[self.quick_connect_selected_idx].clone();
+                            self.show_quick_connect = false;
+                            self.open_profile_editor(chosen);
+                        }
+
+                        let has_query = !self.quick_connect_query.trim().is_empty();
+                        if (ui.button(RichText::new("Подключиться (Enter)").strong()).clicked()
+                            || enter_plain)
+                            && has_query
+                        {
+                            if let Some(chosen) = matches.get(self.quick_connect_selected_idx).cloned() {
+                                self.connect_with_profile(chosen);
+                            } else {
+                                let host = self.quick_connect_query.clone();
+                                let is_cisco = self.quick_connect_cisco;
+                                self.connect_to_host(&host, is_cisco);
                             }
                         }
 
-                        if (ui.button(RichText::new("Подключиться (Enter)").strong()).clicked() || enter_pressed)
-                            && !self.quick_connect_query.is_empty()
+                        if (ui
+                            .button("Как новый (Shift+Enter)")
+                            .on_hover_text("Подключиться строго по введённому имени/IP с настройками по умолчанию")
+                            .clicked()
+                            || shift_enter)
+                            && has_query
                         {
                             let host = self.quick_connect_query.clone();
                             let is_cisco = self.quick_connect_cisco;
-                            self.connect_to_host(&host, is_cisco);
+                            self.connect_as_adhoc(&host, is_cisco);
                         }
 
                         if ui.button("Отмена (Esc)").clicked() || esc_pressed {
@@ -797,6 +949,7 @@ impl eframe::App for SshApp {
                             self.suppress_terminal_input_frames = 2;
                         }
                     });
+// === END: [2026-11-27] Умный Quick Connect: сортировка по релевантности, стрелки вверх/вниз, Enter vs Shift+Enter vs Cmd+Enter ===
                 });
         }
 
@@ -1160,28 +1313,44 @@ impl eframe::App for SshApp {
 
         if let Some(session) = self.sessions.get_mut(self.active_tab_index) {
             // Боковая SFTP-панель в стиле Tabby (столбцы: чекбокс, иконка+имя, размер, время, права, скачивание)
+// === START: [2026-11-27] Автоширина SFTP-панели по содержимому с разумным пределом и сбросом через sftp_panel_gen ===
             if session.sftp_open {
                 let mut navigate_to: Option<String> = None;
                 let mut download_items: Vec<(String, String, bool)> = Vec::new();
                 let mut trigger_upload_files = false;
                 let mut trigger_upload_folder = false;
 
-// === START: [2026-11-27] Исправление вёрстки SFTP: постоянная кнопка Скачать выбранное, кнопка ⬇ рядом с чекбоксом, левое выравнивание имён ===
-                egui::SidePanel::right("session_sftp_drawer")
+                let (cwd, files, loading, status, progress) = {
+                    let st = session.sftp_state.lock().unwrap();
+                    (
+                        st.cwd.clone(),
+                        st.files.clone(),
+                        st.loading,
+                        st.status.clone(),
+                        st.progress.clone(),
+                    )
+                };
+
+                // Рассчитываем оптимальную ширину панели по самому длинному имени файла
+                let max_name_chars = files
+                    .iter()
+                    .filter(|f| f.name != "." && f.name != "..")
+                    .map(|f| f.name.chars().count())
+                    .max()
+                    .unwrap_or(18)
+                    .min(34);
+                let char_px = (self.profile_store.ui_font_size * 0.56).max(7.5);
+                let screen_w = ctx.screen_rect().width();
+                let max_allowed = (screen_w * 0.55).min(740.0).max(460.0);
+                let ideal_width = (365.0 + (max_name_chars as f32) * char_px).clamp(450.0, max_allowed);
+
+                let panel_id = format!("session_sftp_drawer_{}", self.sftp_panel_gen);
+                egui::SidePanel::right(panel_id)
                     .resizable(true)
-                    .default_width(660.0)
-                    .min_width(420.0)
+                    .default_width(ideal_width)
+                    .min_width(380.0)
                     .show(ctx, |ui| {
-                        let (cwd, files, loading, status, progress) = {
-                            let st = session.sftp_state.lock().unwrap();
-                            (
-                                st.cwd.clone(),
-                                st.files.clone(),
-                                st.loading,
-                                st.status.clone(),
-                                st.progress.clone(),
-                            )
-                        };
+// === END: [2026-11-27] Автоширина SFTP-панели по содержимому с разумным пределом и сбросом через sftp_panel_gen ===
 
                         // Верхняя строка SFTP панели: путь + спиннер
                         ui.horizontal(|ui| {
@@ -1346,8 +1515,10 @@ impl eframe::App for SshApp {
                                             continue;
                                         }
 
+// === START: [2026-11-27] Компактный Checkbox::without_text без лишнего отступа до кнопки ⬇ ===
                                         let mut checked = self.sftp_selected.contains(&f.name);
-                                        if ui.checkbox(&mut checked, "").changed() {
+                                        if ui.add(egui::Checkbox::without_text(&mut checked)).changed() {
+// === END: [2026-11-27] Компактный Checkbox::without_text без лишнего отступа до кнопки ⬇ ===
                                             if checked {
                                                 self.sftp_selected.insert(f.name.clone());
                                             } else {
