@@ -259,9 +259,10 @@ impl Tab {
         }
     }
 
-    pub fn poll_all(&mut self, is_tab_active: bool, notify_output_lines: usize) {
+    pub fn poll_all(&mut self, is_tab_active: bool, app_focused: bool, notify_output_lines: usize) {
+        let suppress = is_tab_active && app_focused;
         for p in &mut self.panes {
-            p.poll_activity_and_notify(is_tab_active, notify_output_lines);
+            p.poll_activity_and_notify(is_tab_active, suppress, notify_output_lines);
         }
     }
 
@@ -979,9 +980,10 @@ impl eframe::App for SshApp {
         self.apply_ui_visuals(ctx);
 // === START: [2026-11-27] Масштаб интерфейса относительно нативного Retina DPI ===
 // === START: [2026-11-27] Опрос активности и уведомлений для всех вкладок и панелей ===
+        let app_focused = ctx.input(|i| i.focused);
         for i in 0..self.tabs.len() {
             let is_active = i == self.active_tab_index;
-            self.tabs[i].poll_all(is_active, self.profile_store.notify_output_lines);
+            self.tabs[i].poll_all(is_active, app_focused, self.profile_store.notify_output_lines);
         }
 // === END: [2026-11-27] Опрос активности и уведомлений для всех вкладок и панелей ===
 

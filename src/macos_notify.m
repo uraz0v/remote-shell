@@ -3,6 +3,34 @@
 #import <Foundation/Foundation.h>
 #import <UserNotifications/UserNotifications.h>
 
+@interface UrazovNotifyDelegate : NSObject <UNUserNotificationCenterDelegate>
+@end
+
+@implementation UrazovNotifyDelegate
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center
+       willPresentNotification:(UNNotification *)notification
+         withCompletionHandler:(void (^)(UNNotificationPresentationOptions options))completionHandler {
+    (void)center;
+    (void)notification;
+    if (@available(macOS 11.0, *)) {
+        completionHandler(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionSound | UNNotificationPresentationOptionList);
+    } else {
+        completionHandler(UNNotificationPresentationOptionSound | UNNotificationPresentationOptionAlert);
+    }
+}
+@end
+
+static UrazovNotifyDelegate *g_notify_delegate = nil;
+
+static void ensure_notify_delegate(UNUserNotificationCenter *center) {
+    if (g_notify_delegate == nil) {
+        g_notify_delegate = [[UrazovNotifyDelegate alloc] init];
+    }
+    if (center.delegate == nil) {
+        center.delegate = g_notify_delegate;
+    }
+}
+
 int urazov_has_bundle_id(void) {
     @autoreleasepool {
         return [[NSBundle mainBundle] bundleIdentifier] != nil ? 1 : 0;
@@ -15,6 +43,7 @@ void urazov_request_notification_auth(void) {
             return;
         }
         UNUserNotificationCenter *center = [UNUserNotificationCenter currentNotificationCenter];
+        ensure_notify_delegate(center);
         [center requestAuthorizationWithOptions:(UNAuthorizationOptionAlert | UNAuthorizationOptionSound)
                               completionHandler:^(BOOL granted, NSError * _Nullable error) {
             (void)granted;
@@ -40,8 +69,9 @@ void urazov_send_notification(const char *title_utf8, const char *body_utf8) {
         UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:reqId
                                                                               content:content
                                                                               trigger:nil];
-        [[UNUserNotificationCenter currentNotificationCenter] addNotificationRequest:request
-                                                               withCompletionHandler:nil];
+        UNUserNotificationCenter *center = [UNUserNotificationCenter currentNotificationCenter];
+        ensure_notify_delegate(center);
+        [center addNotificationRequest:request withCompletionHandler:nil];
     }
 }
 

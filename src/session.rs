@@ -1008,7 +1008,12 @@ impl Session {
         let _ = self.tx_cmd.send(SessionCommand::Input(data.to_vec()));
     }
 
-    pub fn poll_activity_and_notify(&mut self, is_active: bool, notify_output_lines: usize) {
+    pub fn poll_activity_and_notify(
+        &mut self,
+        is_active: bool,
+        suppress_notify: bool,
+        notify_output_lines: usize,
+    ) {
         let seq = self.terminal.output_seq();
         if is_active {
             self.last_seen_seq = seq;
@@ -1038,34 +1043,38 @@ impl Session {
                             self.command_started_at = None;
                             self.terminal.clear_progress();
 
-                            let cmd_label = self
-                                .last_command
-                                .take()
-                                .unwrap_or_else(|| "Команда".to_string());
-                            let notif_title = if is_closed {
-                                format!("⚠️ {}: {}", self.title, truncate_str(&cmd_label, 50))
-                            } else {
-                                format!("✅ {}: {}", self.title, truncate_str(&cmd_label, 50))
-                            };
+                            if !suppress_notify {
+                                let cmd_label = self
+                                    .last_command
+                                    .take()
+                                    .unwrap_or_else(|| "Команда".to_string());
+                                let notif_title = if is_closed {
+                                    format!("⚠️ {}: {}", self.title, truncate_str(&cmd_label, 50))
+                                } else {
+                                    format!("✅ {}: {}", self.title, truncate_str(&cmd_label, 50))
+                                };
 
-                            let notif_body = if is_closed {
-                                "Соединение завершено / оборвалось".to_string()
-                            } else if notify_output_lines == 0 {
-                                "Завершено успешно".to_string()
-                            } else if recent.len() >= 2 {
-                                let preview_lines: Vec<String> = recent[..recent.len() - 1]
-                                    .iter()
-                                    .rev()
-                                    .take(notify_output_lines)
-                                    .rev()
-                                    .map(|l| truncate_str(l.trim(), 90))
-                                    .collect();
-                                preview_lines.join("\n")
-                            } else {
-                                "Завершено успешно".to_string()
-                            };
+                                let notif_body = if is_closed {
+                                    "Соединение завершено / оборвалось".to_string()
+                                } else if notify_output_lines == 0 {
+                                    "Завершено успешно".to_string()
+                                } else if recent.len() >= 2 {
+                                    let preview_lines: Vec<String> = recent[..recent.len() - 1]
+                                        .iter()
+                                        .rev()
+                                        .take(notify_output_lines)
+                                        .rev()
+                                        .map(|l| truncate_str(l.trim(), 90))
+                                        .collect();
+                                    preview_lines.join("\n")
+                                } else {
+                                    "Завершено успешно".to_string()
+                                };
 
-                            send_system_notification(&notif_title, &notif_body);
+                                send_system_notification(&notif_title, &notif_body);
+                            } else {
+                                self.last_command = None;
+                            }
                         }
                     }
                 }
