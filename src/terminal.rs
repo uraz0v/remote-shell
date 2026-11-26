@@ -341,34 +341,55 @@ fn parse_terminal_progress(bytes: &[u8]) -> Option<Option<f32>> {
         }
     }
 
+// === START: [2026-11-27] Фильтрация ложных процентов (ping packet loss, df, top) в parse_terminal_progress ===
     // 2. Эвристика для вывода команд вроде dnf, apt, yum, curl, wget, rsync (ищем последнее "<N>%")
     if let Some(pct_idx) = s.rfind('%') {
-        let prefix = &s[..pct_idx];
-        let digits: String = prefix
-            .chars()
-            .rev()
-            .take_while(|c| c.is_ascii_digit())
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect();
-        if !digits.is_empty() {
-            // Убедимся, что перед числом пробел, '[' или '(' или начало строки (а не часть URL вроде %20)
-            let before_idx = prefix.len().saturating_sub(digits.len());
-            let valid_prefix = before_idx == 0
-                || matches!(
-                    prefix.as_bytes()[before_idx - 1],
-                    b' ' | b'[' | b'(' | b'\t' | b'\r' | b'\n'
-                );
-            if valid_prefix {
-                if let Ok(pct) = digits.parse::<u32>() {
-                    if pct <= 100 {
-                        return Some(Some((pct as f32) / 100.0));
+        let line_start = s[..pct_idx].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let line_end = s[pct_idx..].find('\n').map(|i| pct_idx + i).unwrap_or(s.len());
+        let line_lower = s[line_start..line_end].to_lowercase();
+
+        let is_stats_line = [
+            "packet loss",
+            "loss",
+            "used",
+            "free",
+            "idle",
+            "cpu",
+            "mem",
+            "disk",
+            "swap",
+        ]
+        .iter()
+        .any(|kw| line_lower.contains(kw));
+
+        if !is_stats_line {
+            let prefix = &s[..pct_idx];
+            let digits: String = prefix
+                .chars()
+                .rev()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            if !digits.is_empty() {
+                let before_idx = prefix.len().saturating_sub(digits.len());
+                let valid_prefix = before_idx == 0
+                    || matches!(
+                        prefix.as_bytes()[before_idx - 1],
+                        b' ' | b'[' | b'(' | b'\t' | b'\r' | b'\n'
+                    );
+                if valid_prefix {
+                    if let Ok(pct) = digits.parse::<u32>() {
+                        if (1..=100).contains(&pct) {
+                            return Some(Some((pct as f32) / 100.0));
+                        }
                     }
                 }
             }
         }
     }
+// === END: [2026-11-27] Фильтрация ложных процентов (ping packet loss, df, top) в parse_terminal_progress ===
 
     None
 }

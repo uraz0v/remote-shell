@@ -1033,7 +1033,7 @@ fn send_system_notification(title: &str, body: &str) {
         #[cfg(target_os = "macos")]
         {
             let script = format!(
-                "display notification \"{}\" with title \"Antigravity SSH: {}\" sound name \"Glass\"",
+                "display notification \"{}\" with title \"Urazov SSH: {}\" sound name \"Glass\"",
                 body, title
             );
             let _ = std::process::Command::new("osascript")
