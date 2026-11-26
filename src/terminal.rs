@@ -157,7 +157,12 @@ impl SharedTerminal {
         }
     }
 
+// === START: [2026-11-27] Поддержка ответов на ANSI-запросы терминала (DSR ESC[6n, ESC[5n, DA ESC[c) для MikroTik RouterOS ===
     pub fn write_bytes(&self, bytes: &[u8]) {
+        let _ = self.write_bytes_with_replies(bytes);
+    }
+
+    pub fn write_bytes_with_replies(&self, bytes: &[u8]) -> Vec<u8> {
         if let Ok(mut hist) = self.raw_history.lock() {
             hist.extend(bytes);
             if hist.len() > MAX_RAW_HISTORY_BYTES {
@@ -165,9 +170,59 @@ impl SharedTerminal {
                 hist.drain(..excess);
             }
         }
+
+        let mut replies = Vec::new();
         if let Ok(mut parser) = self.parser.lock() {
-            parser.process(bytes);
+            let mut i = 0usize;
+            let mut processed_up_to = 0usize;
+            while i < bytes.len() {
+                if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                    let rest = &bytes[i + 2..];
+                    let matched: Option<(usize, u8)> = if rest.starts_with(b"6n") {
+                        Some((4, 1)) // CPR: ESC[row;colR
+                    } else if rest.starts_with(b"?6n") {
+                        Some((5, 2)) // DECXCPR: ESC[?row;colR
+                    } else if rest.starts_with(b"5n") {
+                        Some((4, 3)) // DSR: ESC[0n
+                    } else if rest.starts_with(b"0c") {
+                        Some((4, 4)) // Primary DA
+                    } else if rest.starts_with(b"c") {
+                        Some((3, 4)) // Primary DA
+                    } else if rest.starts_with(b">0c") {
+                        Some((5, 5)) // Secondary DA
+                    } else if rest.starts_with(b">c") {
+                        Some((4, 5)) // Secondary DA
+                    } else {
+                        None
+                    };
+
+                    if let Some((qlen, kind)) = matched {
+                        parser.process(&bytes[processed_up_to..i + qlen]);
+                        processed_up_to = i + qlen;
+                        let (row, col) = parser.screen().cursor_position();
+                        match kind {
+                            1 => replies.extend_from_slice(
+                                format!("\x1b[{};{}R", row + 1, col + 1).as_bytes(),
+                            ),
+                            2 => replies.extend_from_slice(
+                                format!("\x1b[?{};{}R", row + 1, col + 1).as_bytes(),
+                            ),
+                            3 => replies.extend_from_slice(b"\x1b[0n"),
+                            4 => replies.extend_from_slice(b"\x1b[?1;2c"),
+                            5 => replies.extend_from_slice(b"\x1b[>0;10;1c"),
+                            _ => {}
+                        }
+                        i += qlen;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            if processed_up_to < bytes.len() {
+                parser.process(&bytes[processed_up_to..]);
+            }
         }
+
         self.output_seq.fetch_add(1, Ordering::Relaxed);
         self.last_output_ms.store(now_millis(), Ordering::Relaxed);
 
@@ -176,7 +231,10 @@ impl SharedTerminal {
                 *pr = p_update.map(|v| (v, Instant::now()));
             }
         }
+
+        replies
     }
+// === END: [2026-11-27] Поддержка ответов на ANSI-запросы терминала (DSR ESC[6n, ESC[5n, DA ESC[c) для MikroTik RouterOS ===
 
     pub fn output_seq(&self) -> u64 {
         self.output_seq.load(Ordering::Relaxed)

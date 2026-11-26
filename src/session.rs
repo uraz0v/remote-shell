@@ -660,7 +660,23 @@ impl Session {
                         }
                     }
                     Ok(n) => {
-                        term_clone.write_bytes(&buf[..n]);
+// === START: [2026-11-27] Отправка ответов терминала (ESC[6n / ESC[c) обратно в SSH-канал ===
+                        let replies = term_clone.write_bytes_with_replies(&buf[..n]);
+                        if !replies.is_empty() {
+                            let mut offset = 0;
+                            while offset < replies.len() {
+                                match channel.write(&replies[offset..]) {
+                                    Ok(0) => break,
+                                    Ok(wn) => offset += wn,
+                                    Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
+                                        thread::sleep(Duration::from_millis(1));
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            let _ = channel.flush();
+                        }
+// === END: [2026-11-27] Отправка ответов терминала (ESC[6n / ESC[c) обратно в SSH-канал ===
                         did_work = true;
                     }
                     Err(ref e) if e.kind() == ErrorKind::WouldBlock => {}
