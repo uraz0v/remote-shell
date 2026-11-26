@@ -24,6 +24,11 @@ pub struct Profile {
     pub paste_line_delay_ms: u64,
     /// Тип терминала (vt100, vt102, xterm-256color)
     pub term_type: String,
+// === START: [2026-11-27] Опция профиля hide_host_in_tab_title (скрывать Хост/IP в заголовке вкладки) ===
+    /// Не показывать Хост / IP в названии вкладки, если оно отличается от Названия
+    #[serde(default)]
+    pub hide_host_in_tab_title: bool,
+// === END: [2026-11-27] Опция профиля hide_host_in_tab_title (скрывать Хост/IP в заголовке вкладки) ===
     /// Пароль для текущей сессии (не сериализуется в открытый файл)
     #[serde(skip)]
     pub session_password: Option<String>,
@@ -41,6 +46,7 @@ impl Default for Profile {
             cisco_mode: false,
             paste_line_delay_ms: 0,
             term_type: "xterm-256color".to_string(),
+            hide_host_in_tab_title: false,
             session_password: None,
         }
     }
@@ -58,6 +64,7 @@ impl Profile {
             cisco_mode: true,
             paste_line_delay_ms: 15,
             term_type: "vt100".to_string(),
+            hide_host_in_tab_title: false,
             session_password: None,
         }
     }
@@ -402,6 +409,7 @@ pub fn resolve_from_ssh_config(host_alias: &str) -> Option<Profile> {
         cisco_mode: false,
         paste_line_delay_ms: 0,
         term_type: "xterm-256color".to_string(),
+        hide_host_in_tab_title: false,
         session_password: None,
     })
 }

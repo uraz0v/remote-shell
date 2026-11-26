@@ -476,6 +476,7 @@ impl SshApp {
                 cisco_mode: false,
                 paste_line_delay_ms: 0,
                 term_type: "xterm-256color".to_string(),
+                hide_host_in_tab_title: false,
                 session_password: None,
             }
         };
@@ -545,6 +546,7 @@ impl SshApp {
                     cisco_mode: false,
                     paste_line_delay_ms: 0,
                     term_type: "xterm-256color".to_string(),
+                    hide_host_in_tab_title: false,
                     session_password: None,
                 }
             }
@@ -1379,6 +1381,15 @@ impl eframe::App for SshApp {
                             ui.label("Хост / IP:");
                             ui.text_edit_singleline(&mut prof.host);
                             ui.end_row();
+
+// === START: [2026-11-27] Галочка в профиле «Не показывать Хост / IP в названии вкладки» ===
+                            ui.label("");
+                            ui.checkbox(
+                                &mut prof.hide_host_in_tab_title,
+                                "Не показывать Хост / IP в названии вкладки",
+                            );
+                            ui.end_row();
+// === END: [2026-11-27] Галочка в профиле «Не показывать Хост / IP в названии вкладки» ===
 
                             ui.label("Порт:");
                             ui.text_edit_singleline(&mut self.editing_port_str);

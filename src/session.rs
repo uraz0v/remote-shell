@@ -585,11 +585,13 @@ impl Session {
         let term_clone = terminal.clone();
         let (tx, rx): (Sender<SessionCommand>, Receiver<SessionCommand>) = unbounded();
 
-        let title = if profile.name == profile.host {
-            profile.host.clone()
+// === START: [2026-11-27] Учёт опции hide_host_in_tab_title при формировании заголовка вкладки ===
+        let title = if profile.hide_host_in_tab_title || profile.name == profile.host {
+            profile.name.clone()
         } else {
             format!("{} ({})", profile.name, profile.host)
         };
+// === END: [2026-11-27] Учёт опции hide_host_in_tab_title при формировании заголовка вкладки ===
         let paste_delay = profile.paste_line_delay_ms;
         let p_clone = profile.clone();
 
