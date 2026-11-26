@@ -561,18 +561,19 @@ impl Session {
                 .as_bytes(),
             );
 
-// === START: [2026-11-27] Вызов резервного PTY-транспорта при ошибке обмена ключами -5 ===
+// === START: [2026-11-27] Переключение на интерактивный OpenSSH PTY при -5 и при необходимости интерактивного ввода пароля/ключа ===
             let sess = match establish_ssh_session(&p_clone) {
                 Ok(s) => s,
                 Err(err) => {
-                    if err.contains("-5") || err.contains("Unable to exchange encryption keys") {
-                        term_clone.write_bytes(
-                            "[Переключение на совместимый legacy SSH-транспорт для Cisco ASA...]\r\n"
-                                .as_bytes(),
-                        );
+                    if err.contains("-5")
+                        || err.contains("Unable to exchange encryption keys")
+                        || err.contains("Ошибка авторизации")
+                    {
+                        term_clone.write_bytes("[Режим совместимости SSH...]\r\n".as_bytes());
                         run_legacy_openssh_pty(&p_clone, &term_clone, &rx, cols, rows);
                         return;
                     }
+// === END: [2026-11-27] Переключение на интерактивный OpenSSH PTY при -5 и при необходимости интерактивного ввода пароля/ключа ===
                     term_clone.write_bytes(format!("\r\n[{}]\r\n", err).as_bytes());
                     return;
                 }
