@@ -9,51 +9,155 @@ use eframe::egui::{IconData, Pos2, Vec2};
 use profile::ProfileStore;
 use std::sync::Arc;
 
+// === START: [2026-11-27] Обновлённая иконка Urazov SSH (терминал >U_) и инициализация macOS Dock/уведомлений ===
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn urazov_request_notification_auth();
+    fn urazov_set_dock_icon_rgba(rgba: *const u8, width: i32, height: i32);
+}
+
+fn sdf_rounded_box(px: f32, py: f32, cx: f32, cy: f32, hw: f32, hh: f32, r: f32) -> f32 {
+    let dx = (px - cx).abs() - hw + r;
+    let dy = (py - cy).abs() - hh + r;
+    dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r
+}
+
+fn sdf_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let (pax, pay) = (px - ax, py - ay);
+    let (bax, bay) = (bx - ax, by - ay);
+    let denom = bax * bax + bay * bay;
+    let h = if denom > 1e-9 {
+        ((pax * bax + pay * bay) / denom).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (pax - bax * h).hypot(pay - bay * h)
+}
+
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn sample_icon_pixel(u: f32, v: f32) -> (f32, f32, f32, f32) {
+    let d_outer = sdf_rounded_box(u, v, 0.5, 0.5, 0.44, 0.44, 0.19);
+    if d_outer > 0.02 {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let alpha = 1.0 - smoothstep(-0.008, 0.008, d_outer);
+
+    let mut r = 12.0 + (1.0 - v) * 14.0;
+    let mut g = 18.0 + (1.0 - v) * 20.0;
+    let mut b = 30.0 + (1.0 - v) * 32.0;
+
+    if v < 0.27 {
+        let t_bar = 1.0 - smoothstep(0.255, 0.27, v);
+        r = r * (1.0 - t_bar) + 30.0 * t_bar;
+        g = g * (1.0 - t_bar) + 41.0 * t_bar;
+        b = b * (1.0 - t_bar) + 59.0 * t_bar;
+    }
+
+    let d_div = (v - 0.27).abs();
+    if d_div < 0.008 {
+        let t_div = (1.0 - smoothstep(0.0, 0.008, d_div)) * 0.4;
+        r = r * (1.0 - t_div) + 56.0 * t_div;
+        g = g * (1.0 - t_div) + 189.0 * t_div;
+        b = b * (1.0 - t_div) + 248.0 * t_div;
+    }
+
+    let dots = [
+        (0.22f32, 0.175f32, 239.0f32, 68.0f32, 68.0f32),
+        (0.295, 0.175, 245.0, 158.0, 11.0),
+        (0.37, 0.175, 34.0, 197.0, 94.0),
+    ];
+    for (dx, dy, dr, dg, db) in dots {
+        let dd = (u - dx).hypot(v - dy) - 0.024;
+        if dd < 0.008 {
+            let t_dot = 1.0 - smoothstep(-0.006, 0.006, dd);
+            r = r * (1.0 - t_dot) + dr * t_dot;
+            g = g * (1.0 - t_dot) + dg * t_dot;
+            b = b * (1.0 - t_dot) + db * t_dot;
+        }
+    }
+
+    if d_outer > -0.026 {
+        let t_rim = smoothstep(-0.026, -0.012, d_outer) * 0.65;
+        r = r * (1.0 - t_rim) + 56.0 * t_rim;
+        g = g * (1.0 - t_rim) + 189.0 * t_rim;
+        b = b * (1.0 - t_rim) + 248.0 * t_rim;
+    }
+
+    let d_chev = sdf_segment(u, v, 0.18, 0.46, 0.29, 0.56)
+        .min(sdf_segment(u, v, 0.29, 0.56, 0.18, 0.66))
+        - 0.030;
+    if d_chev < 0.01 {
+        let t_c = 1.0 - smoothstep(-0.006, 0.006, d_chev);
+        r = r * (1.0 - t_c) + 56.0 * t_c;
+        g = g * (1.0 - t_c) + 189.0 * t_c;
+        b = b * (1.0 - t_c) + 248.0 * t_c;
+    }
+
+    let (cx, top_y, arc_cy, radius, thickness) = (0.53f32, 0.42f32, 0.62f32, 0.125f32, 0.042f32);
+    let d_left = sdf_segment(u, v, cx - radius, top_y, cx - radius, arc_cy) - thickness;
+    let d_right = sdf_segment(u, v, cx + radius, top_y, cx + radius, arc_cy) - thickness;
+    let d_arc = if v >= arc_cy {
+        ((u - cx).hypot(v - arc_cy) - radius).abs() - thickness
+    } else {
+        1.0
+    };
+    let d_u = d_left.min(d_right).min(d_arc);
+    if d_u < 0.01 {
+        let t_u = 1.0 - smoothstep(-0.006, 0.006, d_u);
+        r = r * (1.0 - t_u) + 244.0 * t_u;
+        g = g * (1.0 - t_u) + 248.0 * t_u;
+        b = b * (1.0 - t_u) + 255.0 * t_u;
+    }
+
+    let d_cur = sdf_rounded_box(u, v, 0.79, 0.73, 0.065, 0.032, 0.012);
+    if d_cur < 0.04 {
+        let glow = (-d_cur.max(0.0) * 45.0).exp() * 0.35;
+        r = (r + 74.0 * glow).min(255.0);
+        g = (g + 222.0 * glow).min(255.0);
+        b = (b + 128.0 * glow).min(255.0);
+    }
+    if d_cur < 0.01 {
+        let t_cur = 1.0 - smoothstep(-0.006, 0.006, d_cur);
+        r = r * (1.0 - t_cur) + 74.0 * t_cur;
+        g = g * (1.0 - t_cur) + 222.0 * t_cur;
+        b = b * (1.0 - t_cur) + 128.0 * t_cur;
+    }
+
+    (r, g, b, alpha)
+}
+
 fn create_app_icon() -> IconData {
-    let size = 64usize;
+    let size = 128usize;
     let mut rgba = vec![0u8; size * size * 4];
+    let ss = 2usize;
+    let inv_ss2 = 1.0 / ((ss * ss) as f32);
 
     for y in 0..size {
         for x in 0..size {
-            let idx = (y * size + x) * 4;
-            // Скруглённый квадрат
-            let fx = (x as f32) - 31.5;
-            let fy = (y as f32) - 31.5;
-            let ax = fx.abs() - 20.0;
-            let ay = fy.abs() - 20.0;
-            let dist = (ax.max(0.0).powi(2) + ay.max(0.0).powi(2)).sqrt() + ax.max(ay).min(0.0) - 10.0;
-
-            if dist <= 0.0 {
-                // Внутри иконки: тёмный фон или синяя окантовка
-                let (mut r, mut g, mut b, a) = if dist > -2.5 {
-                    (59u8, 130u8, 246u8, 255u8) // Голубая рамка
-                } else {
-                    (13u8, 17u8, 23u8, 255u8) // Глубокий тёмный фон
-                };
-
-                // Буква "U" (Urazov SSH) по центру
-                let in_left_bar = (16..=22).contains(&x) && (16..=42).contains(&y);
-                let in_right_bar = (36..=42).contains(&x) && (16..=42).contains(&y);
-                let in_bottom_bar = (18..=40).contains(&x) && (40..=46).contains(&y);
-                if in_left_bar || in_right_bar || in_bottom_bar {
-                    r = 240;
-                    g = 248;
-                    b = 255;
+            let (mut sr, mut sg, mut sb, mut sa) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            for sy in 0..ss {
+                for sx in 0..ss {
+                    let u = (x as f32 + (sx as f32 + 0.5) / ss as f32) / size as f32;
+                    let v = (y as f32 + (sy as f32 + 0.5) / ss as f32) / size as f32;
+                    let (r, g, b, a) = sample_icon_pixel(u, v);
+                    sr += r * a;
+                    sg += g * a;
+                    sb += b * a;
+                    sa += a;
                 }
-
-                // Зелёный терминальный курсор "_" справа внизу
-                let in_cursor = (45..=53).contains(&x) && (42..=46).contains(&y);
-                if in_cursor {
-                    r = 74;
-                    g = 222;
-                    b = 128;
-                }
-
-                rgba[idx] = r;
-                rgba[idx + 1] = g;
-                rgba[idx + 2] = b;
-                rgba[idx + 3] = a;
             }
+            sa *= inv_ss2;
+            let idx = (y * size + x) * 4;
+            if sa > 1e-4 {
+                rgba[idx] = ((sr * inv_ss2) / sa).clamp(0.0, 255.0) as u8;
+                rgba[idx + 1] = ((sg * inv_ss2) / sa).clamp(0.0, 255.0) as u8;
+                rgba[idx + 2] = ((sb * inv_ss2) / sa).clamp(0.0, 255.0) as u8;
+            }
+            rgba[idx + 3] = (sa * 255.0).clamp(0.0, 255.0) as u8;
         }
     }
 
@@ -63,17 +167,25 @@ fn create_app_icon() -> IconData {
         height: size as u32,
     }
 }
+// === END: [2026-11-27] Обновлённая иконка Urazov SSH (терминал >U_) и инициализация macOS Dock/уведомлений ===
 
 fn main() -> Result<(), eframe::Error> {
     let store = ProfileStore::load();
     let ws = store.window_state.sanitized();
+    let icon = create_app_icon();
+
+    #[cfg(target_os = "macos")]
+    unsafe {
+        urazov_set_dock_icon_rgba(icon.rgba.as_ptr(), icon.width as i32, icon.height as i32);
+        urazov_request_notification_auth();
+    }
 
     let viewport = eframe::egui::ViewportBuilder::default()
         .with_position(Pos2::new(ws.x, ws.y))
         .with_inner_size(Vec2::new(ws.width, ws.height))
         .with_min_inner_size(Vec2::new(600.0, 400.0))
         .with_maximized(ws.maximized)
-        .with_icon(Arc::new(create_app_icon()))
+        .with_icon(Arc::new(icon))
         .with_title("Urazov SSH");
 
     let native_options = eframe::NativeOptions {

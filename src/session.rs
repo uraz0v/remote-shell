@@ -1096,15 +1096,37 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
     }
 }
 
-// === START: [2026-11-27] Системное уведомление с единым заголовком Urazov SSH и многострочным телом ===
+// === START: [2026-11-27] Нативная отправка уведомлений macOS из .app-бандла (с иконкой приложения) и fallback на osascript ===
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn urazov_has_bundle_id() -> std::os::raw::c_int;
+    fn urazov_send_notification(
+        title_utf8: *const std::os::raw::c_char,
+        body_utf8: *const std::os::raw::c_char,
+    );
+}
+
 fn send_system_notification(body: &str) {
-    let body = body.replace('\\', "\\\\").replace('"', "\\\"");
+    let body_owned = body.to_string();
     thread::spawn(move || {
         #[cfg(target_os = "macos")]
         {
+            let has_bundle = unsafe { urazov_has_bundle_id() != 0 };
+            if has_bundle {
+                if let (Ok(c_title), Ok(c_body)) = (
+                    std::ffi::CString::new("Urazov SSH"),
+                    std::ffi::CString::new(body_owned.as_str()),
+                ) {
+                    unsafe {
+                        urazov_send_notification(c_title.as_ptr(), c_body.as_ptr());
+                    }
+                    return;
+                }
+            }
+            let body_esc = body_owned.replace('\\', "\\\\").replace('"', "\\\"");
             let script = format!(
                 "display notification \"{}\" with title \"Urazov SSH\" sound name \"Glass\"",
-                body
+                body_esc
             );
             let _ = std::process::Command::new("osascript")
                 .args(["-e", &script])
@@ -1113,11 +1135,11 @@ fn send_system_notification(body: &str) {
         #[cfg(target_os = "linux")]
         {
             let _ = std::process::Command::new("notify-send")
-                .args(["Urazov SSH", &body])
+                .args(["Urazov SSH", &body_owned])
                 .output();
         }
     });
 }
-// === END: [2026-11-27] Системное уведомление с единым заголовком Urazov SSH и многострочным телом ===
+// === END: [2026-11-27] Нативная отправка уведомлений macOS из .app-бандла (с иконкой приложения) и fallback на osascript ===
 // === END: [2026-11-27] Системное уведомление с подзаголовком команды и кратким выводом ===
 // === END: [2026-11-27] Высокоскоростной SFTP (буфер 1 МБ, pipelining, tcp_nodelay), прогресс, папки и мультивыбор ===
