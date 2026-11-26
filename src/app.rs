@@ -2346,6 +2346,7 @@ impl eframe::App for SshApp {
                 let mut close_pane_idx: Option<usize> = None;
                 let mut reconnect_pane_idx: Option<usize> = None;
                 let mut toggle_bcast_idx: Option<usize> = None;
+                let mut toggle_notify_idx: Option<usize> = None;
                 let mut pending_input: Vec<u8> = Vec::new();
                 let mut pending_paste: Option<String> = None;
 
@@ -2364,6 +2365,7 @@ impl eframe::App for SshApp {
                     close_pane_idx: &mut close_pane_idx,
                     reconnect_pane_idx: &mut reconnect_pane_idx,
                     toggle_bcast_idx: &mut toggle_bcast_idx,
+                    toggle_notify_idx: &mut toggle_notify_idx,
                     split_local_req: &mut split_local_after,
                     split_ssh_req: &mut split_ssh_after,
                     dup_ssh_req: &mut dup_ssh_after,
@@ -2423,6 +2425,11 @@ impl eframe::App for SshApp {
                 }
                 if let Some(idx) = reconnect_pane_idx {
                     tab.reconnect_pane(idx);
+                }
+                if let Some(idx) = toggle_notify_idx {
+                    if let Some(p) = tab.panes.get_mut(idx) {
+                        p.notify_on_finish = !p.notify_on_finish;
+                    }
                 }
                 if let Some(idx) = close_pane_idx {
                     if tab.close_pane(idx) {
@@ -2488,6 +2495,7 @@ struct PaneRenderCtx<'a> {
     close_pane_idx: &'a mut Option<usize>,
     reconnect_pane_idx: &'a mut Option<usize>,
     toggle_bcast_idx: &'a mut Option<usize>,
+    toggle_notify_idx: &'a mut Option<usize>,
     split_local_req: &'a mut Option<bool>,
     split_ssh_req: &'a mut Option<bool>,
     dup_ssh_req: &'a mut Option<(Profile, bool)>,
@@ -2709,6 +2717,18 @@ fn render_single_pane(
                         {
                             *rcx.toggle_bcast_idx = Some(pane_idx);
                         }
+                        let notify_btn = if session.notify_on_finish {
+                            RichText::new("🔔").color(Color32::from_rgb(250, 204, 21))
+                        } else {
+                            RichText::new("🔔").color(Color32::from_rgb(110, 120, 135))
+                        };
+                        if ui
+                            .small_button(notify_btn)
+                            .on_hover_text("Уведомить о завершении команды в этом окне")
+                            .clicked()
+                        {
+                            *rcx.toggle_notify_idx = Some(pane_idx);
+                        }
                     });
                 });
             },
@@ -2793,6 +2813,13 @@ fn render_single_pane(
         if ui.button("🔄 Переподключить это окно").clicked() {
             ctx_reconnect = true;
             ui.close_menu();
+        }
+        let mut notify_pane_val = session.notify_on_finish;
+        if ui
+            .checkbox(&mut notify_pane_val, "🔔 Уведомить о завершении команды")
+            .changed()
+        {
+            *rcx.toggle_notify_idx = Some(pane_idx);
         }
         ui.separator();
         if ui.button("◫ Разделить вправо (SSH / Quick Connect)").clicked() {
