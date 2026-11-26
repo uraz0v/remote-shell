@@ -975,9 +975,13 @@ impl Session {
                                 .last_command
                                 .take()
                                 .unwrap_or_else(|| "Команда".to_string());
-                            let subtitle = format!("Выполнено: {}", truncate_str(&cmd_label, 50));
+                            let status_line = if is_closed {
+                                format!("⚠️ {}: {}", self.title, truncate_str(&cmd_label, 50))
+                            } else {
+                                format!("✅ {}: {}", self.title, truncate_str(&cmd_label, 50))
+                            };
 
-                            let body = if is_closed {
+                            let output_summary = if is_closed {
                                 "Соединение завершено / оборвалось".to_string()
                             } else if recent.len() >= 2 {
                                 let preview_lines: Vec<String> = recent[..recent.len() - 1]
@@ -985,14 +989,15 @@ impl Session {
                                     .rev()
                                     .take(2)
                                     .rev()
-                                    .cloned()
+                                    .map(|l| truncate_str(l.trim(), 80))
                                     .collect();
-                                truncate_str(&preview_lines.join(" | "), 140)
+                                preview_lines.join("\n")
                             } else {
                                 "Завершено успешно".to_string()
                             };
 
-                            send_system_notification(&self.title, &subtitle, &body);
+                            let body = format!("{}\n{}", status_line, output_summary);
+                            send_system_notification(&body);
                         }
                     }
                 }
@@ -1091,16 +1096,15 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn send_system_notification(title: &str, subtitle: &str, body: &str) {
-    let title = title.replace('\\', "\\\\").replace('"', "\\\"");
-    let subtitle = subtitle.replace('\\', "\\\\").replace('"', "\\\"");
+// === START: [2026-11-27] Системное уведомление с единым заголовком Urazov SSH и многострочным телом ===
+fn send_system_notification(body: &str) {
     let body = body.replace('\\', "\\\\").replace('"', "\\\"");
     thread::spawn(move || {
         #[cfg(target_os = "macos")]
         {
             let script = format!(
-                "display notification \"{}\" with title \"Urazov SSH: {}\" subtitle \"{}\" sound name \"Glass\"",
-                body, title, subtitle
+                "display notification \"{}\" with title \"Urazov SSH\" sound name \"Glass\"",
+                body
             );
             let _ = std::process::Command::new("osascript")
                 .args(["-e", &script])
@@ -1109,10 +1113,11 @@ fn send_system_notification(title: &str, subtitle: &str, body: &str) {
         #[cfg(target_os = "linux")]
         {
             let _ = std::process::Command::new("notify-send")
-                .args([&format!("Urazov SSH: {}", title), &format!("{}\n{}", subtitle, body)])
+                .args(["Urazov SSH", &body])
                 .output();
         }
     });
 }
+// === END: [2026-11-27] Системное уведомление с единым заголовком Urazov SSH и многострочным телом ===
 // === END: [2026-11-27] Системное уведомление с подзаголовком команды и кратким выводом ===
 // === END: [2026-11-27] Высокоскоростной SFTP (буфер 1 МБ, pipelining, tcp_nodelay), прогресс, папки и мультивыбор ===
