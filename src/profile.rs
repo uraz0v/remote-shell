@@ -142,7 +142,19 @@ impl TerminalTheme {
     }
 }
 
-// === START: [2026-11-27] Добавление ui_font_size и корректного ui_scale (1.0 относительно нативного Retina DPI) ===
+// === START: [2026-11-27] Добавление SavedTab и настройки restore_tabs_on_startup ===
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedTab {
+    pub title: String,
+    pub profile: Option<Profile>,
+    #[serde(default)]
+    pub history_lines: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfileStore {
     pub profiles: Vec<Profile>,
@@ -161,6 +173,12 @@ pub struct ProfileStore {
     pub default_username: String,
     #[serde(default)]
     pub window_state: WindowState,
+    #[serde(default = "default_true")]
+    pub restore_tabs_on_startup: bool,
+    #[serde(default)]
+    pub saved_tabs: Vec<SavedTab>,
+    #[serde(default)]
+    pub saved_active_tab: usize,
 }
 
 fn default_font_size() -> f32 {
@@ -191,10 +209,13 @@ impl Default for ProfileStore {
             theme: TerminalTheme::PureBlack,
             default_username: whoami(),
             window_state: WindowState::default(),
+            restore_tabs_on_startup: true,
+            saved_tabs: Vec::new(),
+            saved_active_tab: 0,
         }
     }
 }
-// === END: [2026-11-27] Добавление ui_font_size и корректного ui_scale (1.0 относительно нативного Retina DPI) ===
+// === END: [2026-11-27] Добавление SavedTab и настройки restore_tabs_on_startup ===
 // === END: [2026-11-27] Добавление тем оформления, масштаба UI и выбора шрифта в ProfileStore ===
 
 impl ProfileStore {
@@ -230,11 +251,16 @@ impl ProfileStore {
             font_size: default_font_size(),
             ui_font_size: default_ui_font_size(),
             ui_scale: default_ui_scale(),
+// === START: [2026-11-27] Обновление ProfileStore::load для restore_tabs_on_startup ===
             font_family: default_font_family(),
             theme: TerminalTheme::PureBlack,
             default_username: whoami(),
             window_state: WindowState::default(),
+            restore_tabs_on_startup: true,
+            saved_tabs: Vec::new(),
+            saved_active_tab: 0,
         };
+// === END: [2026-11-27] Обновление ProfileStore::load для restore_tabs_on_startup ===
 // === END: [2026-11-27] Обновление ProfileStore::load для ui_font_size ===
 // === END: [2026-11-27] Обновление инициализации полей ProfileStore::load ===
         let _ = store.save();

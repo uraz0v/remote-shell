@@ -1,5 +1,7 @@
 // === START: [2026-11-27] Высокоскоростной SFTP (буфер 1 МБ, pipelining, tcp_nodelay), прогресс, папки и мультивыбор ===
-use crate::profile::{AuthType, Profile};
+// === START: [2026-11-27] Импорт SavedTab ===
+use crate::profile::{AuthType, Profile, SavedTab};
+// === END: [2026-11-27] Импорт SavedTab ===
 use crate::terminal::SharedTerminal;
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
@@ -781,7 +783,21 @@ impl Session {
         }
     }
 
+// === START: [2026-11-27] Метод to_saved_tab для сохранения вкладок и части истории ===
+    pub fn to_saved_tab(&self) -> SavedTab {
+        let profile = match &self.kind {
+            SessionKind::Local => None,
+            SessionKind::Ssh { profile, .. } => Some(profile.clone()),
+        };
+        SavedTab {
+            title: self.title.clone(),
+            profile,
+            history_lines: self.terminal.get_recent_lines(60),
+        }
+    }
+
     pub fn request_sftp_upload_items(&self, local_paths: Vec<PathBuf>, remote_dir: String) {
+// === END: [2026-11-27] Метод to_saved_tab для сохранения вкладок и части истории ===
         if let SessionKind::Ssh { tx_sftp, .. } = &self.kind {
             if let Ok(mut st) = self.sftp_state.lock() {
                 st.loading = true;

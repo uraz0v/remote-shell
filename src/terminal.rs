@@ -1,8 +1,13 @@
 // === START: [2026-11-27] Эмулятор vt100 с поддержкой тем оформления (PureBlack, DarkPro, Dracula, Solarized, Gruvbox) ===
+// === START: [2026-11-27] Поддержка Reflow (raw_history до 512КБ) и извлечения истории экрана в SharedTerminal ===
 use crate::profile::TerminalTheme;
 use egui::Color32;
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use vt100::{Color as VtColor, Parser};
+
+const MAX_RAW_HISTORY_BYTES: usize = 512 * 1024;
+// === END: [2026-11-27] Поддержка Reflow (raw_history до 512КБ) и извлечения истории экрана в SharedTerminal ===
 
 #[derive(Clone, Copy)]
 pub struct ThemePalette {
@@ -118,19 +123,29 @@ fn ansi_256_to_rgb(idx: u8) -> Color32 {
     }
 }
 
+// === START: [2026-11-27] Реализация Reflow при изменении ширины и сохранения истории экрана ===
 #[derive(Clone)]
 pub struct SharedTerminal {
     pub parser: Arc<Mutex<Parser>>,
+    raw_history: Arc<Mutex<VecDeque<u8>>>,
 }
 
 impl SharedTerminal {
     pub fn new(cols: u16, rows: u16) -> Self {
         Self {
             parser: Arc::new(Mutex::new(Parser::new(rows, cols, 5000))),
+            raw_history: Arc::new(Mutex::new(VecDeque::with_capacity(64 * 1024))),
         }
     }
 
     pub fn write_bytes(&self, bytes: &[u8]) {
+        if let Ok(mut hist) = self.raw_history.lock() {
+            hist.extend(bytes);
+            if hist.len() > MAX_RAW_HISTORY_BYTES {
+                let excess = hist.len() - MAX_RAW_HISTORY_BYTES;
+                hist.drain(..excess);
+            }
+        }
         if let Ok(mut parser) = self.parser.lock() {
             parser.process(bytes);
         }
@@ -142,9 +157,24 @@ impl SharedTerminal {
         }
         if let Ok(mut parser) = self.parser.lock() {
             let (cur_rows, cur_cols) = parser.screen().size();
-            if cur_rows != rows || cur_cols != cols {
-                parser.set_size(rows, cols);
+            if cur_rows == rows && cur_cols == cols {
+                return;
             }
+            // Если изменилась ширина и мы в обычном режиме (не mc/vim), пересчитываем переносы строк (reflow)!
+            if cur_cols != cols && !parser.screen().alternate_screen() {
+                let history_snapshot: Vec<u8> = self
+                    .raw_history
+                    .lock()
+                    .map(|h| h.iter().copied().collect())
+                    .unwrap_or_default();
+                if !history_snapshot.is_empty() {
+                    let mut new_parser = Parser::new(rows, cols, 5000);
+                    new_parser.process(&history_snapshot);
+                    *parser = new_parser;
+                    return;
+                }
+            }
+            parser.set_size(rows, cols);
         }
     }
 
@@ -155,6 +185,39 @@ impl SharedTerminal {
             (30, 100)
         }
     }
+
+    /// Получение последних видимых непустых строк экрана для сохранения между сессиями
+    pub fn get_recent_lines(&self, max_lines: usize) -> Vec<String> {
+        let Ok(parser) = self.parser.lock() else {
+            return Vec::new();
+        };
+        let screen = parser.screen();
+        let (rows, cols) = screen.size();
+        let mut lines = Vec::new();
+        for r in 0..rows {
+            let mut line = String::new();
+            for c in 0..cols {
+                if let Some(cell) = screen.cell(r, c) {
+                    let t = cell.contents();
+                    if t.is_empty() {
+                        line.push(' ');
+                    } else {
+                        line.push_str(&t);
+                    }
+                }
+            }
+            let trimmed = line.trim_end().to_string();
+            if !trimmed.is_empty() {
+                lines.push(trimmed);
+            }
+        }
+        if lines.len() > max_lines {
+            lines.split_off(lines.len() - max_lines)
+        } else {
+            lines
+        }
+    }
+// === END: [2026-11-27] Реализация Reflow при изменении ширины и сохранения истории экрана ===
 
     pub fn get_selected_text(&self, start: (usize, usize), end: (usize, usize)) -> String {
         let Ok(parser) = self.parser.lock() else {

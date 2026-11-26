@@ -108,11 +108,43 @@ impl SshApp {
         };
 // === END: [2026-11-27] Поля для SFTP мультивыбора, фильтра, создания папок и Retina UI scale ===
 
-        if let Ok(sess) = Session::new_local(120, 36) {
-            app.sessions.push(sess);
+// === START: [2026-11-27] Восстановление вкладок и части истории прошлой сессии при старте ===
+        if app.profile_store.restore_tabs_on_startup && !app.profile_store.saved_tabs.is_empty() {
+            let saved = app.profile_store.saved_tabs.clone();
+            let saved_active = app.profile_store.saved_active_tab;
+            for tab in saved {
+                let res = if let Some(prof) = tab.profile {
+                    Session::new_ssh(prof, 120, 36)
+                } else {
+                    Session::new_local(120, 36)
+                };
+                if let Ok(mut sess) = res {
+                    sess.title = tab.title;
+                    if !tab.history_lines.is_empty() {
+                        let mut preview = String::from("\x1b[90m--- [История прошлой сессии] ---\r\n");
+                        for line in &tab.history_lines {
+                            preview.push_str(line);
+                            preview.push_str("\r\n");
+                        }
+                        preview.push_str("--- [Новая сессия] ---\x1b[0m\r\n");
+                        sess.terminal.write_bytes(preview.as_bytes());
+                    }
+                    app.sessions.push(sess);
+                }
+            }
+            if !app.sessions.is_empty() {
+                app.active_tab_index = saved_active.min(app.sessions.len() - 1);
+            }
+        }
+
+        if app.sessions.is_empty() {
+            if let Ok(sess) = Session::new_local(120, 36) {
+                app.sessions.push(sess);
+            }
         }
 
         app
+// === END: [2026-11-27] Восстановление вкладок и части истории прошлой сессии при старте ===
     }
 
     fn setup_fonts(ctx: &egui::Context, preferred: &str) {
@@ -299,12 +331,14 @@ impl SshApp {
         }
     }
 
+// === START: [2026-11-27] Автосохранение списка вкладок при открытии и закрытии ===
     fn open_local_tab(&mut self) {
         if let Ok(mut s) = Session::new_local(120, 36) {
             s.title = "local".to_string();
             self.sessions.push(s);
             self.active_tab_index = self.sessions.len().saturating_sub(1);
             self.clear_selection();
+            self.save_tabs_state();
         }
     }
 
@@ -317,7 +351,9 @@ impl SshApp {
             self.active_tab_index = self.sessions.len() - 1;
         }
         self.clear_selection();
+        self.save_tabs_state();
     }
+// === END: [2026-11-27] Автосохранение списка вкладок при открытии и закрытии ===
 
     fn clear_selection(&mut self) {
         self.selection_start = None;
@@ -347,10 +383,13 @@ impl SshApp {
             self.active_tab_index = self.sessions.len().saturating_sub(1);
             self.clear_selection();
         }
+// === START: [2026-11-27] Автосохранение списка вкладок при SSH подключении ===
         self.show_quick_connect = false;
         self.quick_connect_query.clear();
         self.quick_connect_password.clear();
         self.suppress_terminal_input_frames = 3;
+        self.save_tabs_state();
+// === END: [2026-11-27] Автосохранение списка вкладок при SSH подключении ===
     }
 
     fn connect_to_host(&mut self, host_input: &str, is_cisco: bool) {
@@ -421,14 +460,19 @@ impl SshApp {
 
         self.connect_with_profile(profile);
     }
+// === START: [2026-11-27] Сохранение открытых вкладок и их истории при выходе и в работе ===
+    fn save_tabs_state(&mut self) {
+        self.profile_store.saved_tabs = self.sessions.iter().map(|s| s.to_saved_tab()).collect();
+        self.profile_store.saved_active_tab = self.active_tab_index;
+        let _ = self.profile_store.save();
+    }
 }
 
 impl eframe::App for SshApp {
-// === START: [2026-11-27] Обновление сигнатуры on_exit для glow ===
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-// === END: [2026-11-27] Обновление сигнатуры on_exit для glow ===
-        let _ = self.profile_store.save();
+        self.save_tabs_state();
     }
+// === END: [2026-11-27] Сохранение открытых вкладок и их истории при выходе и в работе ===
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.apply_ui_visuals(ctx);
@@ -889,7 +933,20 @@ impl eframe::App for SshApp {
                                             }
                                         });
                                         ui.end_row();
+// === START: [2026-11-27] Настройка восстановления вкладок при открытии программы ===
+                                        ui.label("Запуск:");
+                                        if ui
+                                            .checkbox(
+                                                &mut self.profile_store.restore_tabs_on_startup,
+                                                "Восстанавливать открытые вкладки и историю прошлой сессии",
+                                            )
+                                            .changed()
+                                        {
+                                            let _ = self.profile_store.save();
+                                        }
+                                        ui.end_row();
                                     });
+// === END: [2026-11-27] Настройка восстановления вкладок при открытии программы ===
                             }
                             SettingsTab::Profiles => {
                                 ui.horizontal(|ui| {
