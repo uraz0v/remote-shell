@@ -1,9 +1,9 @@
-// === START: [2026-11-27] Модуль профилей с парсингом ~/.ssh/config и настройками шрифта ===
+// === START: [2026-11-27] Модуль профилей: сохранение состояния окна, дефолтный логин и CRUD профилей ===
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AuthType {
     Password,
     KeyFile(String),
@@ -64,11 +64,56 @@ impl Profile {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WindowState {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub maximized: bool,
+}
+
+impl Default for WindowState {
+    fn default() -> Self {
+        Self {
+            x: 120.0,
+            y: 80.0,
+            width: 1180.0,
+            height: 760.0,
+            maximized: false,
+        }
+    }
+}
+
+impl WindowState {
+    /// Защита от открытия окна за пределами экрана / в невидимой зоне
+    pub fn sanitized(&self) -> Self {
+        let mut s = self.clone();
+        if s.width < 500.0 || s.width > 6000.0 {
+            s.width = 1180.0;
+        }
+        if s.height < 350.0 || s.height > 4000.0 {
+            s.height = 760.0;
+        }
+        if s.x < -50.0 || s.x > 3800.0 {
+            s.x = 120.0;
+        }
+        if s.y < 0.0 || s.y > 2200.0 {
+            s.y = 80.0;
+        }
+        s
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfileStore {
     pub profiles: Vec<Profile>,
     pub recent_hosts: Vec<String>,
     #[serde(default = "default_font_size")]
     pub font_size: f32,
+    #[serde(default = "whoami")]
+    pub default_username: String,
+    #[serde(default)]
+    pub window_state: WindowState,
 }
 
 fn default_font_size() -> f32 {
@@ -81,6 +126,8 @@ impl Default for ProfileStore {
             profiles: Vec::new(),
             recent_hosts: Vec::new(),
             font_size: default_font_size(),
+            default_username: whoami(),
+            window_state: WindowState::default(),
         }
     }
 }
@@ -94,7 +141,11 @@ impl ProfileStore {
     pub fn load() -> Self {
         let path = Self::config_path();
         if let Ok(content) = fs::read_to_string(&path) {
-            if let Ok(store) = serde_json::from_str::<Self>(&content) {
+            if let Ok(mut store) = serde_json::from_str::<Self>(&content) {
+                if store.default_username.trim().is_empty() {
+                    store.default_username = whoami();
+                }
+                store.window_state = store.window_state.sanitized();
                 return store;
             }
         }
@@ -104,6 +155,8 @@ impl ProfileStore {
             profiles: vec![default_cisco],
             recent_hosts: vec!["192.168.1.1".to_string()],
             font_size: default_font_size(),
+            default_username: whoami(),
+            window_state: WindowState::default(),
         };
         let _ = store.save();
         store
@@ -125,6 +178,34 @@ impl ProfileStore {
             .iter()
             .find(|p| p.name.to_lowercase() == q || p.host.to_lowercase() == q)
             .cloned()
+    }
+
+    pub fn find_first_matching(&self, query: &str) -> Option<Profile> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return None;
+        }
+        if let Some(exact) = self.find_by_host_or_name(&q) {
+            return Some(exact);
+        }
+        self.profiles
+            .iter()
+            .find(|p| p.name.to_lowercase().contains(&q) || p.host.to_lowercase().contains(&q))
+            .cloned()
+    }
+
+    pub fn upsert_profile(&mut self, profile: Profile) {
+        if let Some(existing) = self.profiles.iter_mut().find(|p| p.id == profile.id) {
+            *existing = profile;
+        } else {
+            self.profiles.push(profile);
+        }
+        let _ = self.save();
+    }
+
+    pub fn delete_profile(&mut self, id: &str) {
+        self.profiles.retain(|p| p.id != id);
+        let _ = self.save();
     }
 }
 
@@ -158,7 +239,7 @@ pub fn resolve_from_ssh_config(host_alias: &str) -> Option<Profile> {
 
         if key == "host" {
             if found_match {
-                break; // уже прочитали нужный блок
+                break;
             }
             in_matching_block = rest.iter().any(|pattern| pattern.to_lowercase() == target);
             if in_matching_block {
@@ -218,4 +299,4 @@ pub fn uuid_simple() -> String {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
     format!("{:x}", now)
 }
-// === END: [2026-11-27] Модуль профилей с парсингом ~/.ssh/config и настройками шрифта ===
+// === END: [2026-11-27] Модуль профилей: сохранение состояния окна, дефолтный логин и CRUD профилей ===

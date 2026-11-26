@@ -1,12 +1,13 @@
-// === START: [2026-11-27] Обновлённый движок сессий: UTF-8 локаль, динамический ресайз PTY/SSH, DNS резолв и fallback ключи ===
+// === START: [2026-11-27] Потокобезопасный SSH (non-blocking single-thread loop) и фоновый SFTP без зависаний ===
 use crate::profile::{AuthType, Profile};
 use crate::terminal::SharedTerminal;
 use crossbeam_channel::{unbounded, Receiver, Sender};
-use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
+use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use ssh2::Session as Ssh2Session;
-use std::io::{Read, Write};
+use std::fs::File;
+use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -18,18 +19,30 @@ pub struct RemoteFileEntry {
     pub size: u64,
 }
 
+#[derive(Default)]
+pub struct SftpState {
+    pub cwd: String,
+    pub files: Vec<RemoteFileEntry>,
+    pub loading: bool,
+    pub status: Option<String>,
+}
+
 pub enum SessionCommand {
     Input(Vec<u8>),
     Resize(u16, u16),
 }
 
+pub enum SftpCommand {
+    ListDir(String),
+    Download(String, PathBuf),
+    Upload(PathBuf, String),
+}
+
 pub enum SessionKind {
-    Local {
-        master_pty: Arc<Mutex<Box<dyn MasterPty + Send>>>,
-    },
+    Local,
     Ssh {
         profile: Profile,
-        ssh_session: Arc<Mutex<Option<Ssh2Session>>>,
+        tx_sftp: Sender<SftpCommand>,
     },
 }
 
@@ -41,9 +54,68 @@ pub struct Session {
     tx_cmd: Sender<SessionCommand>,
     paste_delay_ms: u64,
     pub sftp_open: bool,
-    pub remote_cwd: String,
-    pub remote_files: Vec<RemoteFileEntry>,
-    pub status_message: Option<String>,
+    pub sftp_state: Arc<Mutex<SftpState>>,
+}
+
+/// Установление и аутентификация SSH-сессии по профилю
+fn establish_ssh_session(profile: &Profile) -> Result<Ssh2Session, String> {
+    let tcp_addr = format!("{}:{}", profile.host, profile.port);
+    let resolved_addr = tcp_addr
+        .to_socket_addrs()
+        .map_err(|e| format!("Ошибка DNS для {}: {}", tcp_addr, e))?
+        .next()
+        .ok_or_else(|| format!("Не удалось разрешить адрес {}", tcp_addr))?;
+
+    let tcp = TcpStream::connect_timeout(&resolved_addr, Duration::from_secs(10))
+        .map_err(|e| format!("Ошибка подключения к {}: {}", resolved_addr, e))?;
+
+    let mut sess = Ssh2Session::new().map_err(|e| format!("Ошибка инициализации SSH: {}", e))?;
+    sess.set_tcp_stream(tcp);
+    sess.handshake().map_err(|e| format!("Ошибка SSH Handshake: {}", e))?;
+
+    let mut authed = false;
+
+    if let Some(pwd) = &profile.session_password {
+        if !pwd.is_empty() && sess.userauth_password(&profile.username, pwd).is_ok() {
+            authed = sess.authenticated();
+        }
+    }
+
+    if !authed {
+        if let AuthType::KeyFile(path) = &profile.auth_type {
+            let _ = sess.userauth_pubkey_file(&profile.username, None, Path::new(path), None);
+            authed = sess.authenticated();
+        }
+    }
+
+    if !authed {
+        let _ = sess.userauth_agent(&profile.username);
+        authed = sess.authenticated();
+    }
+
+    if !authed {
+        if let Some(home) = dirs::home_dir() {
+            for key_name in ["id_ed25519", "id_rsa", "id_ecdsa"] {
+                let key_path = home.join(".ssh").join(key_name);
+                if key_path.exists() {
+                    let _ = sess.userauth_pubkey_file(&profile.username, None, &key_path, None);
+                    if sess.authenticated() {
+                        authed = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if !authed {
+        return Err(format!(
+            "Ошибка авторизации для пользователя '{}'. Проверьте ключ или пароль.",
+            profile.username
+        ));
+    }
+
+    Ok(sess)
 }
 
 impl Session {
@@ -66,7 +138,6 @@ impl Session {
         });
 
         let mut cmd = CommandBuilder::new(&shell);
-        // Критично для корректной кириллицы, цветов и псевдографики в mc / vim / htop
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         cmd.env("LANG", "en_US.UTF-8");
@@ -128,23 +199,20 @@ impl Session {
             ),
             title: "Локальная консоль".to_string(),
             terminal,
-            kind: SessionKind::Local { master_pty },
+            kind: SessionKind::Local,
             tx_cmd: tx,
             paste_delay_ms: 0,
             sftp_open: false,
-            remote_cwd: "/".to_string(),
-            remote_files: Vec::new(),
-            status_message: None,
+            sftp_state: Arc::new(Mutex::new(SftpState::default())),
         })
     }
 
-    /// Создание удаленного SSH подключения с DNS-резолвом, перебором ключей и поддержкой пароля
+    /// Создание удаленного SSH подключения: неблокирующий цикл в одном потоке + отдельный фоновый поток SFTP
     pub fn new_ssh(profile: Profile, cols: u16, rows: u16) -> Result<Self, Box<dyn std::error::Error>> {
         let terminal = SharedTerminal::new(cols, rows);
         let term_clone = terminal.clone();
         let (tx, rx): (Sender<SessionCommand>, Receiver<SessionCommand>) = unbounded();
 
-        let tcp_addr = format!("{}:{}", profile.host, profile.port);
         let title = if profile.name == profile.host {
             profile.host.clone()
         } else {
@@ -153,105 +221,23 @@ impl Session {
         let paste_delay = profile.paste_line_delay_ms;
         let p_clone = profile.clone();
 
-        let shared_ssh: Arc<Mutex<Option<Ssh2Session>>> = Arc::new(Mutex::new(None));
-        let shared_ssh_clone = shared_ssh.clone();
-
+        // Поток интерактивного SSH shell (неблокирующий, без deadlock!)
         thread::spawn(move || {
             term_clone.write_bytes(
-                format!("Подключение к {} ({})...\r\n", tcp_addr, p_clone.username).as_bytes(),
+                format!(
+                    "Подключение к {}:{} ({})...\r\n",
+                    p_clone.host, p_clone.port, p_clone.username
+                )
+                .as_bytes(),
             );
 
-            // Настоящий DNS резолв вместо парсинга IP
-            let resolved_addr = match tcp_addr.to_socket_addrs() {
-                Ok(mut addrs) => match addrs.next() {
-                    Some(addr) => addr,
-                    None => {
-                        term_clone.write_bytes(
-                            format!("\r\n[Не удалось разрешить адрес {}]\r\n", tcp_addr).as_bytes(),
-                        );
-                        return;
-                    }
-                },
-                Err(e) => {
-                    term_clone.write_bytes(
-                        format!("\r\n[Ошибка DNS для {}: {}]\r\n", tcp_addr, e).as_bytes(),
-                    );
-                    return;
-                }
-            };
-
-            let tcp = match TcpStream::connect_timeout(&resolved_addr, Duration::from_secs(10)) {
+            let sess = match establish_ssh_session(&p_clone) {
                 Ok(s) => s,
-                Err(e) => {
-                    term_clone.write_bytes(
-                        format!("\r\n[Ошибка подключения к {}: {}]\r\n", resolved_addr, e).as_bytes(),
-                    );
+                Err(err) => {
+                    term_clone.write_bytes(format!("\r\n[{}]\r\n", err).as_bytes());
                     return;
                 }
             };
-
-            let mut sess = match Ssh2Session::new() {
-                Ok(s) => s,
-                Err(e) => {
-                    term_clone.write_bytes(format!("\r\n[Ошибка инициализации SSH: {}]\r\n", e).as_bytes());
-                    return;
-                }
-            };
-
-            sess.set_tcp_stream(tcp);
-            if let Err(e) = sess.handshake() {
-                term_clone.write_bytes(format!("\r\n[Ошибка SSH Handshake: {}]\r\n", e).as_bytes());
-                return;
-            }
-
-            // Попытки аутентификации: пароль -> указанный ключ -> SSH агент -> стандартные ключи (~/.ssh/id_ed25519, id_rsa)
-            let mut authed = false;
-
-            if let Some(pwd) = &p_clone.session_password {
-                if !pwd.is_empty() && sess.userauth_password(&p_clone.username, pwd).is_ok() {
-                    authed = sess.authenticated();
-                }
-            }
-
-            if !authed {
-                if let AuthType::KeyFile(path) = &p_clone.auth_type {
-                    let _ = sess.userauth_pubkey_file(&p_clone.username, None, Path::new(path), None);
-                    authed = sess.authenticated();
-                }
-            }
-
-            if !authed {
-                let _ = sess.userauth_agent(&p_clone.username);
-                authed = sess.authenticated();
-            }
-
-            if !authed {
-                if let Some(home) = dirs::home_dir() {
-                    for key_name in ["id_ed25519", "id_rsa", "id_ecdsa"] {
-                        let key_path = home.join(".ssh").join(key_name);
-                        if key_path.exists() {
-                            let _ = sess.userauth_pubkey_file(&p_clone.username, None, &key_path, None);
-                            if sess.authenticated() {
-                                authed = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-
-            if !authed {
-                term_clone.write_bytes(
-                    format!(
-                        "\r\n[Ошибка авторизации для пользователя '{}'. Укажите пароль в окне быстрого подключения или проверьте ключ]\r\n",
-                        p_clone.username
-                    )
-                    .as_bytes(),
-                );
-                return;
-            }
-
-            *shared_ssh_clone.lock().unwrap() = Some(sess.clone());
 
             let mut channel = match sess.channel_session() {
                 Ok(c) => c,
@@ -275,30 +261,218 @@ impl Session {
                 return;
             }
 
-            let mut chan_read = channel.stream(0);
-            let term_read = term_clone.clone();
+            // Переключаем в неблокирующий режим: один поток управляет и чтением, и записью!
+            sess.set_blocking(false);
 
-            thread::spawn(move || {
-                let mut buf = [0u8; 8192];
-                loop {
-                    match chan_read.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => term_read.write_bytes(&buf[..n]),
-                        Err(_) => break,
-                    }
-                }
-            });
+            let mut buf = [0u8; 8192];
+            loop {
+                let mut did_work = false;
 
-            while let Ok(cmd) = rx.recv() {
-                match cmd {
-                    SessionCommand::Input(data) => {
-                        if channel.write_all(&data).is_err() {
+                // 1. Чтение данных с сервера (stdout + stderr)
+                match channel.read(&mut buf) {
+                    Ok(0) => {
+                        if channel.eof() {
+// === START: [2026-11-27] Замена b"..." на .as_bytes() для UTF-8 строки закрытия ===
+                            term_clone.write_bytes("\r\n[Соединение закрыто сервером]\r\n".as_bytes());
+// === END: [2026-11-27] Замена b"..." на .as_bytes() для UTF-8 строки закрытия ===
                             break;
                         }
-                        let _ = channel.flush();
                     }
-                    SessionCommand::Resize(c, r) => {
-                        let _ = channel.request_pty_size(c as u32, r as u32, None, None);
+                    Ok(n) => {
+                        term_clone.write_bytes(&buf[..n]);
+                        did_work = true;
+                    }
+                    Err(ref e) if e.kind() == ErrorKind::WouldBlock => {}
+                    Err(_) => break,
+                }
+
+                // 2. Обработка исходящего ввода и ресайза
+                while let Ok(cmd) = rx.try_recv() {
+                    did_work = true;
+                    match cmd {
+                        SessionCommand::Input(data) => {
+                            let mut offset = 0;
+                            while offset < data.len() {
+                                match channel.write(&data[offset..]) {
+                                    Ok(0) => break,
+                                    Ok(n) => offset += n,
+                                    Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
+                                        thread::sleep(Duration::from_millis(1));
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            let _ = channel.flush();
+                        }
+                        SessionCommand::Resize(c, r) => {
+                            // Временный blocking для корректного request_pty_size
+                            sess.set_blocking(true);
+                            let _ = channel.request_pty_size(c as u32, r as u32, None, None);
+                            sess.set_blocking(false);
+                        }
+                    }
+                }
+
+                if !did_work {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+        });
+
+        // Фоновый поток SFTP (независимая сессия, чтобы никогда не вешать UI и консоль)
+        let (tx_sftp, rx_sftp): (Sender<SftpCommand>, Receiver<SftpCommand>) = unbounded();
+        let sftp_state = Arc::new(Mutex::new(SftpState {
+            cwd: "/".to_string(),
+            files: Vec::new(),
+            loading: false,
+            status: None,
+        }));
+        let sftp_state_bg = sftp_state.clone();
+        let p_sftp = profile.clone();
+
+        thread::spawn(move || {
+            let mut cached_sess: Option<Ssh2Session> = None;
+
+            while let Ok(cmd) = rx_sftp.recv() {
+                if cached_sess.is_none() {
+                    if let Ok(mut st) = sftp_state_bg.lock() {
+                        st.loading = true;
+                        st.status = Some("Подключение SFTP...".to_string());
+                    }
+                    match establish_ssh_session(&p_sftp) {
+                        Ok(s) => {
+                            // Устанавливаем стартовую директорию как домашнюю папку пользователя
+                            if let Ok(sftp) = s.sftp() {
+                                if let Ok(home_path) = sftp.realpath(Path::new(".")) {
+                                    if let Ok(mut st) = sftp_state_bg.lock() {
+                                        st.cwd = home_path.to_string_lossy().to_string();
+                                    }
+                                }
+                            }
+                            cached_sess = Some(s);
+                        }
+                        Err(e) => {
+                            if let Ok(mut st) = sftp_state_bg.lock() {
+                                st.loading = false;
+                                st.status = Some(format!("Ошибка SFTP: {}", e));
+                            }
+                            continue;
+                        }
+                    }
+                }
+
+                let Some(sess) = cached_sess.as_ref() else {
+                    continue;
+                };
+
+                match cmd {
+                    SftpCommand::ListDir(req_path) => {
+                        let target_path = if req_path.is_empty() {
+                            sftp_state_bg.lock().map(|s| s.cwd.clone()).unwrap_or_else(|_| "/".to_string())
+                        } else {
+                            req_path
+                        };
+
+                        match sess.sftp() {
+                            Ok(sftp) => {
+                                let resolved = sftp
+                                    .realpath(Path::new(&target_path))
+                                    .map(|p| p.to_string_lossy().to_string())
+                                    .unwrap_or(target_path);
+
+                                match sftp.readdir(Path::new(&resolved)) {
+                                    Ok(dir) => {
+                                        let mut entries: Vec<RemoteFileEntry> = dir
+                                            .into_iter()
+                                            .map(|(p, stat)| {
+                                                let name = p
+                                                    .file_name()
+                                                    .unwrap_or_default()
+                                                    .to_string_lossy()
+                                                    .to_string();
+                                                RemoteFileEntry {
+                                                    name,
+                                                    is_dir: stat.is_dir(),
+                                                    size: stat.size.unwrap_or(0),
+                                                }
+                                            })
+                                            .collect();
+                                        entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then(a.name.cmp(&b.name)));
+
+                                        if let Ok(mut st) = sftp_state_bg.lock() {
+                                            st.cwd = resolved;
+                                            st.files = entries;
+                                            st.loading = false;
+                                            st.status = Some(format!("Файлов: {}", st.files.len()));
+                                        }
+                                    }
+                                    Err(e) => {
+                                        if let Ok(mut st) = sftp_state_bg.lock() {
+                                            st.loading = false;
+                                            st.status = Some(format!("Ошибка чтения каталога: {}", e));
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                cached_sess = None;
+                                if let Ok(mut st) = sftp_state_bg.lock() {
+                                    st.loading = false;
+                                    st.status = Some(format!("SFTP отключён: {}", e));
+                                }
+                            }
+                        }
+                    }
+                    SftpCommand::Download(remote_file, local_dest) => {
+                        if let Ok(mut st) = sftp_state_bg.lock() {
+                            st.loading = true;
+                            st.status = Some(format!("Скачивание {}...", remote_file));
+                        }
+                        if let Ok(sftp) = sess.sftp() {
+                            match sftp.open(Path::new(&remote_file)) {
+                                Ok(mut rf) => {
+                                    match File::create(&local_dest) {
+                                        Ok(mut lf) => {
+                                            if std::io::copy(&mut rf, &mut lf).is_ok() {
+                                                if let Ok(mut st) = sftp_state_bg.lock() {
+                                                    st.loading = false;
+                                                    st.status = Some(format!("Скачано в {}", local_dest.display()));
+                                                }
+                                            }
+                                        }
+                                        Err(e) => {
+                                            if let Ok(mut st) = sftp_state_bg.lock() {
+                                                st.loading = false;
+                                                st.status = Some(format!("Ошибка создания файла: {}", e));
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    if let Ok(mut st) = sftp_state_bg.lock() {
+                                        st.loading = false;
+                                        st.status = Some(format!("Ошибка скачивания: {}", e));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    SftpCommand::Upload(local_src, remote_dest) => {
+                        if let Ok(mut st) = sftp_state_bg.lock() {
+                            st.loading = true;
+                            st.status = Some(format!("Загрузка {}...", remote_dest));
+                        }
+                        if let Ok(sftp) = sess.sftp() {
+                            if let (Ok(mut lf), Ok(mut rf)) =
+                                (File::open(&local_src), sftp.create(Path::new(&remote_dest)))
+                            {
+                                let _ = std::io::copy(&mut lf, &mut rf);
+                                if let Ok(mut st) = sftp_state_bg.lock() {
+                                    st.loading = false;
+                                    st.status = Some("Загрузка завершена".to_string());
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -316,14 +490,12 @@ impl Session {
             terminal,
             kind: SessionKind::Ssh {
                 profile,
-                ssh_session: shared_ssh,
+                tx_sftp,
             },
             tx_cmd: tx,
             paste_delay_ms: paste_delay,
             sftp_open: false,
-            remote_cwd: "/".to_string(),
-            remote_files: Vec::new(),
-            status_message: None,
+            sftp_state,
         })
     }
 
@@ -361,32 +533,21 @@ impl Session {
         });
     }
 
-    pub fn refresh_sftp_files(&mut self) {
-        if let SessionKind::Ssh { ssh_session, .. } = &self.kind {
-            let guard = ssh_session.lock().unwrap();
-            if let Some(sess) = guard.as_ref() {
-                if let Ok(sftp) = sess.sftp() {
-                    if let Ok(dir) = sftp.readdir(Path::new(&self.remote_cwd)) {
-                        let mut entries: Vec<RemoteFileEntry> = dir
-                            .into_iter()
-                            .map(|(p, stat)| {
-                                let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
-                                RemoteFileEntry {
-                                    name,
-                                    is_dir: stat.is_dir(),
-                                    size: stat.size.unwrap_or(0),
-                                }
-                            })
-                            .collect();
-                        entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then(a.name.cmp(&b.name)));
-                        self.remote_files = entries;
-                        self.status_message = Some(format!("Файлов: {}", self.remote_files.len()));
-                        return;
-                    }
-                }
+    pub fn request_sftp_list(&self, path: &str) {
+        if let SessionKind::Ssh { tx_sftp, .. } = &self.kind {
+            if let Ok(mut st) = self.sftp_state.lock() {
+                st.loading = true;
             }
+            let _ = tx_sftp.send(SftpCommand::ListDir(path.to_string()));
+        } else if let Ok(mut st) = self.sftp_state.lock() {
+            st.status = Some("SFTP доступен только для SSH-сессий".to_string());
         }
-        self.status_message = Some("SFTP не доступен для этой сессии".to_string());
+    }
+
+    pub fn request_sftp_download(&self, remote_path: &str, local_dest: PathBuf) {
+        if let SessionKind::Ssh { tx_sftp, .. } = &self.kind {
+            let _ = tx_sftp.send(SftpCommand::Download(remote_path.to_string(), local_dest));
+        }
     }
 }
-// === END: [2026-11-27] Обновлённый движок сессий: UTF-8 локаль, динамический ресайз PTY/SSH, DNS резолв и fallback ключи ===
+// === END: [2026-11-27] Потокобезопасный SSH (non-blocking single-thread loop) и фоновый SFTP без зависаний ===
