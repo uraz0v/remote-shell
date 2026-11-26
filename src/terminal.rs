@@ -1,241 +1,154 @@
-// === START: [2026-11-27] Модуль терминальной эмуляции VT100/ANSI с поддержкой Paste Pacing ===
-use std::collections::VecDeque;
+// === START: [2026-11-27] Полноценный эмулятор терминала на базе vt100 с палитрой Termius Pro ===
+use egui::Color32;
 use std::sync::{Arc, Mutex};
-use vte::Parser;
+use vt100::{Color as VtColor, Parser};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TermColor {
-    pub r: u8,
-    pub g: u8,
-    pub b: u8,
-}
+/// Базовый цвет фона и текста в стиле Termius Pro
+pub const TERM_BG_COLOR: Color32 = Color32::from_rgb(10, 12, 16);
+pub const TERM_FG_COLOR: Color32 = Color32::from_rgb(230, 237, 243);
+pub const TERM_CURSOR_COLOR: Color32 = Color32::from_rgb(220, 225, 235);
+pub const TERM_SELECTION_BG: Color32 = Color32::from_rgba_premultiplied(59, 130, 246, 100);
 
-impl Default for TermColor {
-    fn default() -> Self {
-        Self { r: 210, g: 215, b: 220 }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct TermCell {
-    pub ch: char,
-    pub fg: TermColor,
-    pub bg: Option<TermColor>,
-    pub bold: bool,
-}
-
-impl Default for TermCell {
-    fn default() -> Self {
-        Self {
-            ch: ' ',
-            fg: TermColor::default(),
-            bg: None,
-            bold: false,
-        }
-    }
-}
-
-pub struct TerminalState {
-    pub cols: usize,
-    pub rows: usize,
-    pub cursor_x: usize,
-    pub cursor_y: usize,
-    pub lines: VecDeque<Vec<TermCell>>,
-    pub max_scrollback: usize,
-    pub title: String,
-    current_fg: TermColor,
-    current_bg: Option<TermColor>,
-    current_bold: bool,
-}
-
-impl TerminalState {
-    pub fn new(cols: usize, rows: usize) -> Self {
-        let mut lines = VecDeque::with_capacity(rows);
-        for _ in 0..rows {
-            lines.push_back(vec![TermCell::default(); cols]);
-        }
-        Self {
-            cols,
-            rows,
-            cursor_x: 0,
-            cursor_y: 0,
-            lines,
-            max_scrollback: 5000,
-            title: "Терминал".to_string(),
-            current_fg: TermColor::default(),
-            current_bg: None,
-            current_bold: false,
-        }
-    }
-
-    pub fn resize(&mut self, new_cols: usize, new_rows: usize) {
-        if new_cols == 0 || new_rows == 0 {
-            return;
-        }
-        self.cols = new_cols;
-        self.rows = new_rows;
-        while self.lines.len() < new_rows {
-            self.lines.push_back(vec![TermCell::default(); new_cols]);
-        }
-        for line in self.lines.iter_mut() {
-            line.resize(new_cols, TermCell::default());
-        }
-        if self.cursor_x >= new_cols {
-            self.cursor_x = new_cols.saturating_sub(1);
-        }
-        if self.cursor_y >= new_rows {
-            self.cursor_y = new_rows.saturating_sub(1);
-        }
-    }
-
-    fn ensure_cursor_in_bounds(&mut self) {
-        if self.cursor_y >= self.lines.len() {
-            self.lines.push_back(vec![TermCell::default(); self.cols]);
-        }
-        if self.lines.len() > self.max_scrollback {
-            self.lines.pop_front();
-            if self.cursor_y > 0 {
-                self.cursor_y -= 1;
+/// Конвертация цвета vt100 в сочный RGB цвет
+pub fn vt_color_to_egui(color: VtColor, is_fg: bool, is_bold: bool) -> Color32 {
+    match color {
+        VtColor::Default => {
+            if is_fg {
+                TERM_FG_COLOR
+            } else {
+                TERM_BG_COLOR
             }
         }
-        let line = &mut self.lines[self.cursor_y];
-        if line.len() < self.cols {
-            line.resize(self.cols, TermCell::default());
-        }
-    }
-
-    pub fn newline(&mut self) {
-        self.cursor_y += 1;
-        self.ensure_cursor_in_bounds();
-    }
-
-    pub fn carriage_return(&mut self) {
-        self.cursor_x = 0;
-    }
-
-    pub fn backspace(&mut self) {
-        if self.cursor_x > 0 {
-            self.cursor_x -= 1;
-        }
-    }
-
-    pub fn print_char(&mut self, c: char) {
-        self.ensure_cursor_in_bounds();
-        if self.cursor_x >= self.cols {
-            self.cursor_x = 0;
-            self.newline();
-        }
-        if self.cursor_y < self.lines.len() && self.cursor_x < self.cols {
-            self.lines[self.cursor_y][self.cursor_x] = TermCell {
-                ch: c,
-                fg: self.current_fg,
-                bg: self.current_bg,
-                bold: self.current_bold,
+        VtColor::Idx(idx) => {
+            // Если bold и стандартный цвет (0..7), делаем яркий вариант (8..15)
+            let effective_idx = if is_fg && is_bold && idx < 8 {
+                idx + 8
+            } else {
+                idx
             };
-            self.cursor_x += 1;
+            ansi_256_to_rgb(effective_idx)
         }
-    }
-
-    pub fn clear_screen(&mut self) {
-        self.lines.clear();
-        for _ in 0..self.rows {
-            self.lines.push_back(vec![TermCell::default(); self.cols]);
-        }
-        self.cursor_x = 0;
-        self.cursor_y = 0;
+        VtColor::Rgb(r, g, b) => Color32::from_rgb(r, g, b),
     }
 }
 
-struct VteHandler<'a> {
-    state: &'a mut TerminalState,
-}
+/// Палитра ANSI 256 цветов с яркой базовой 16-цветной схемой (Termius Pro / Dark)
+fn ansi_256_to_rgb(idx: u8) -> Color32 {
+    match idx {
+        // Стандартные 8 цветов (насыщенные, читаемые)
+        0 => Color32::from_rgb(18, 20, 26),     // Black
+        1 => Color32::from_rgb(239, 68, 68),    // Red
+        2 => Color32::from_rgb(34, 197, 94),    // Green
+        3 => Color32::from_rgb(234, 179, 8),    // Yellow
+        4 => Color32::from_rgb(59, 130, 246),   // Blue (папки в mc и ls)
+        5 => Color32::from_rgb(192, 132, 252),  // Magenta
+        6 => Color32::from_rgb(6, 182, 212),    // Cyan
+        7 => Color32::from_rgb(226, 232, 240),  // White
 
-impl<'a> vte::Perform for VteHandler<'a> {
-    fn print(&mut self, c: char) {
-        self.state.print_char(c);
-    }
+        // Яркие 8 цветов
+        8 => Color32::from_rgb(100, 116, 139),  // Bright Black (Gray)
+        9 => Color32::from_rgb(248, 113, 113),  // Bright Red
+        10 => Color32::from_rgb(74, 222, 128),  // Bright Green
+        11 => Color32::from_rgb(250, 204, 21),  // Bright Yellow
+        12 => Color32::from_rgb(96, 165, 250),  // Bright Blue
+        13 => Color32::from_rgb(216, 180, 254), // Bright Magenta
+        14 => Color32::from_rgb(34, 211, 238),  // Bright Cyan
+        15 => Color32::from_rgb(255, 255, 255), // Bright White
 
-    fn execute(&mut self, byte: u8) {
-        match byte {
-            b'\n' => self.state.newline(),
-            b'\r' => self.state.carriage_return(),
-            b'\x08' => self.state.backspace(),
-            b'\t' => {
-                let next_tab = (self.state.cursor_x / 8 + 1) * 8;
-                while self.state.cursor_x < next_tab && self.state.cursor_x < self.state.cols {
-                    self.state.print_char(' ');
-                }
-            }
-            _ => {}
+        // 216-цветной куб (16..231)
+        16..=231 => {
+            let n = idx - 16;
+            let r = (n / 36) % 6;
+            let g = (n / 6) % 6;
+            let b = n % 6;
+            let conv = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
+            Color32::from_rgb(conv(r), conv(g), conv(b))
         }
-    }
 
-    fn csi_dispatch(&mut self, params: &vte::Params, _intermediates: &[u8], _ignore: bool, action: char) {
-        match action {
-            'J' => {
-                // Clear screen / scrollback
-                let param = params.iter().next().and_then(|p| p.first()).copied().unwrap_or(0);
-                if param == 2 || param == 3 {
-                    self.state.clear_screen();
-                }
-            }
-            'H' | 'f' => {
-                // Move cursor
-                let mut iter = params.iter();
-                let row = iter.next().and_then(|p| p.first()).copied().unwrap_or(1).saturating_sub(1);
-                let col = iter.next().and_then(|p| p.first()).copied().unwrap_or(1).saturating_sub(1);
-                self.state.cursor_y = (row as usize).min(self.state.rows.saturating_sub(1));
-                self.state.cursor_x = (col as usize).min(self.state.cols.saturating_sub(1));
-            }
-            'm' => {
-                // SGR color attributes
-                for p in params.iter() {
-                    for val in p.iter() {
-                        match val {
-                            0 => {
-                                self.state.current_fg = TermColor::default();
-                                self.state.current_bg = None;
-                                self.state.current_bold = false;
-                            }
-                            1 => self.state.current_bold = true,
-                            31 => self.state.current_fg = TermColor { r: 240, g: 80, b: 80 },
-                            32 => self.state.current_fg = TermColor { r: 80, g: 200, b: 120 },
-                            33 => self.state.current_fg = TermColor { r: 240, g: 200, b: 80 },
-                            34 => self.state.current_fg = TermColor { r: 80, g: 150, b: 240 },
-                            35 => self.state.current_fg = TermColor { r: 200, g: 100, b: 240 },
-                            36 => self.state.current_fg = TermColor { r: 80, g: 220, b: 220 },
-                            37 => self.state.current_fg = TermColor { r: 230, g: 230, b: 230 },
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            _ => {}
+        // Оттенки серого (232..255)
+        232..=255 => {
+            let v = 8 + (idx - 232) * 10;
+            Color32::from_rgb(v, v, v)
         }
     }
 }
 
 #[derive(Clone)]
 pub struct SharedTerminal {
-    pub state: Arc<Mutex<TerminalState>>,
-    parser: Arc<Mutex<Parser>>,
+    pub parser: Arc<Mutex<Parser>>,
 }
 
 impl SharedTerminal {
-    pub fn new(cols: usize, rows: usize) -> Self {
+    pub fn new(cols: u16, rows: u16) -> Self {
         Self {
-            state: Arc::new(Mutex::new(TerminalState::new(cols, rows))),
-            parser: Arc::new(Mutex::new(Parser::new())),
+            parser: Arc::new(Mutex::new(Parser::new(rows, cols, 5000))),
         }
     }
 
     pub fn write_bytes(&self, bytes: &[u8]) {
-        let mut state = self.state.lock().unwrap();
-        let mut parser = self.parser.lock().unwrap();
-        let mut handler = VteHandler { state: &mut *state };
-        for &byte in bytes {
-            parser.advance(&mut handler, byte);
+        if let Ok(mut parser) = self.parser.lock() {
+            parser.process(bytes);
         }
     }
+
+    pub fn resize(&self, rows: u16, cols: u16) {
+        if rows == 0 || cols == 0 {
+            return;
+        }
+        if let Ok(mut parser) = self.parser.lock() {
+            let (cur_rows, cur_cols) = parser.screen().size();
+            if cur_rows != rows || cur_cols != cols {
+                parser.set_size(rows, cols);
+            }
+        }
+    }
+
+    pub fn size(&self) -> (u16, u16) {
+        if let Ok(parser) = self.parser.lock() {
+            parser.screen().size()
+        } else {
+            (30, 100)
+        }
+    }
+
+    /// Извлечение выделенного текста (координаты: (row, col))
+    pub fn get_selected_text(&self, start: (usize, usize), end: (usize, usize)) -> String {
+        let Ok(parser) = self.parser.lock() else {
+            return String::new();
+        };
+        let screen = parser.screen();
+        let (rows, cols) = screen.size();
+
+        let (s_pos, e_pos) = if start <= end { (start, end) } else { (end, start) };
+        let mut out = String::new();
+
+        for r in s_pos.0..=e_pos.0.min(rows as usize - 1) {
+            let col_start = if r == s_pos.0 { s_pos.1 } else { 0 };
+            let col_end = if r == e_pos.0 {
+                e_pos.1.min(cols as usize - 1)
+            } else {
+                cols as usize - 1
+            };
+
+            let mut line_str = String::new();
+            for c in col_start..=col_end {
+                if let Some(cell) = screen.cell(r as u16, c as u16) {
+                    let text = cell.contents();
+                    if text.is_empty() {
+                        line_str.push(' ');
+                    } else {
+// === START: [2026-11-27] Исправление заимствования &text в get_selected_text ===
+                    line_str.push_str(&text);
+// === END: [2026-11-27] Исправление заимствования &text в get_selected_text ===
+                    }
+                }
+            }
+            out.push_str(line_str.trim_end());
+            if r < e_pos.0 {
+                out.push('\n');
+            }
+        }
+        out
+    }
 }
-// === END: [2026-11-27] Модуль терминальной эмуляции VT100/ANSI с поддержкой Paste Pacing ===
+// === END: [2026-11-27] Полноценный эмулятор терминала на базе vt100 с палитрой Termius Pro ===
