@@ -104,12 +104,56 @@ impl WindowState {
     }
 }
 
+// === START: [2026-11-27] Добавление тем оформления, масштаба UI и выбора шрифта в ProfileStore ===
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TerminalTheme {
+    PureBlack,
+    DarkPro,
+    Dracula,
+    SolarizedDark,
+    GruvboxDark,
+}
+
+impl Default for TerminalTheme {
+    fn default() -> Self {
+        Self::PureBlack
+    }
+}
+
+impl TerminalTheme {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::PureBlack => "Pure Black (Чёрный контрастный)",
+            Self::DarkPro => "Termius Pro (Тёмный графит)",
+            Self::Dracula => "Dracula",
+            Self::SolarizedDark => "Solarized Dark",
+            Self::GruvboxDark => "Gruvbox Dark",
+        }
+    }
+
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::PureBlack,
+            Self::DarkPro,
+            Self::Dracula,
+            Self::SolarizedDark,
+            Self::GruvboxDark,
+        ]
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfileStore {
     pub profiles: Vec<Profile>,
     pub recent_hosts: Vec<String>,
     #[serde(default = "default_font_size")]
     pub font_size: f32,
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: f32,
+    #[serde(default = "default_font_family")]
+    pub font_family: String,
+    #[serde(default)]
+    pub theme: TerminalTheme,
     #[serde(default = "whoami")]
     pub default_username: String,
     #[serde(default)]
@@ -120,17 +164,29 @@ fn default_font_size() -> f32 {
     14.5
 }
 
+fn default_ui_scale() -> f32 {
+    1.15
+}
+
+fn default_font_family() -> String {
+    "Menlo".to_string()
+}
+
 impl Default for ProfileStore {
     fn default() -> Self {
         Self {
             profiles: Vec::new(),
             recent_hosts: Vec::new(),
             font_size: default_font_size(),
+            ui_scale: default_ui_scale(),
+            font_family: default_font_family(),
+            theme: TerminalTheme::PureBlack,
             default_username: whoami(),
             window_state: WindowState::default(),
         }
     }
 }
+// === END: [2026-11-27] Добавление тем оформления, масштаба UI и выбора шрифта в ProfileStore ===
 
 impl ProfileStore {
     pub fn config_path() -> PathBuf {
@@ -145,6 +201,10 @@ impl ProfileStore {
                 if store.default_username.trim().is_empty() {
                     store.default_username = whoami();
                 }
+// === START: [2026-11-27] Обновление инициализации полей ProfileStore::load ===
+                if store.ui_scale < 0.7 || store.ui_scale > 2.5 {
+                    store.ui_scale = default_ui_scale();
+                }
                 store.window_state = store.window_state.sanitized();
                 return store;
             }
@@ -155,9 +215,13 @@ impl ProfileStore {
             profiles: vec![default_cisco],
             recent_hosts: vec!["192.168.1.1".to_string()],
             font_size: default_font_size(),
+            ui_scale: default_ui_scale(),
+            font_family: default_font_family(),
+            theme: TerminalTheme::PureBlack,
             default_username: whoami(),
             window_state: WindowState::default(),
         };
+// === END: [2026-11-27] Обновление инициализации полей ProfileStore::load ===
         let _ = store.save();
         store
     }

@@ -423,36 +423,53 @@ impl Session {
                             }
                         }
                     }
+// === START: [2026-11-27] Улучшение SFTP Download/Upload с обработкой ошибок и автообновлением ===
                     SftpCommand::Download(remote_file, local_dest) => {
                         if let Ok(mut st) = sftp_state_bg.lock() {
                             st.loading = true;
                             st.status = Some(format!("Скачивание {}...", remote_file));
                         }
-                        if let Ok(sftp) = sess.sftp() {
-                            match sftp.open(Path::new(&remote_file)) {
-                                Ok(mut rf) => {
-                                    match File::create(&local_dest) {
-                                        Ok(mut lf) => {
-                                            if std::io::copy(&mut rf, &mut lf).is_ok() {
-                                                if let Ok(mut st) = sftp_state_bg.lock() {
-                                                    st.loading = false;
-                                                    st.status = Some(format!("Скачано в {}", local_dest.display()));
-                                                }
+                        match sess.sftp() {
+                            Ok(sftp) => match sftp.open(Path::new(&remote_file)) {
+                                Ok(mut rf) => match File::create(&local_dest) {
+                                    Ok(mut lf) => match std::io::copy(&mut rf, &mut lf) {
+                                        Ok(bytes) => {
+                                            let _ = lf.flush();
+                                            if let Ok(mut st) = sftp_state_bg.lock() {
+                                                st.loading = false;
+                                                st.status = Some(format!(
+                                                    "Скачано ({} B) -> {}",
+                                                    bytes,
+                                                    local_dest.display()
+                                                ));
                                             }
                                         }
                                         Err(e) => {
                                             if let Ok(mut st) = sftp_state_bg.lock() {
                                                 st.loading = false;
-                                                st.status = Some(format!("Ошибка создания файла: {}", e));
+                                                st.status = Some(format!("Ошибка чтения/записи: {}", e));
                                             }
                                         }
+                                    },
+                                    Err(e) => {
+                                        if let Ok(mut st) = sftp_state_bg.lock() {
+                                            st.loading = false;
+                                            st.status = Some(format!("Ошибка создания файла: {}", e));
+                                        }
                                     }
-                                }
+                                },
                                 Err(e) => {
                                     if let Ok(mut st) = sftp_state_bg.lock() {
                                         st.loading = false;
-                                        st.status = Some(format!("Ошибка скачивания: {}", e));
+                                        st.status = Some(format!("Ошибка открытия на сервере: {}", e));
                                     }
+                                }
+                            },
+                            Err(e) => {
+                                cached_sess = None;
+                                if let Ok(mut st) = sftp_state_bg.lock() {
+                                    st.loading = false;
+                                    st.status = Some(format!("SFTP ошибка: {}", e));
                                 }
                             }
                         }
@@ -460,20 +477,76 @@ impl Session {
                     SftpCommand::Upload(local_src, remote_dest) => {
                         if let Ok(mut st) = sftp_state_bg.lock() {
                             st.loading = true;
-                            st.status = Some(format!("Загрузка {}...", remote_dest));
+                            st.status = Some(format!("Загрузка {}...", local_src.display()));
                         }
-                        if let Ok(sftp) = sess.sftp() {
-                            if let (Ok(mut lf), Ok(mut rf)) =
-                                (File::open(&local_src), sftp.create(Path::new(&remote_dest)))
-                            {
-                                let _ = std::io::copy(&mut lf, &mut rf);
+                        match sess.sftp() {
+                            Ok(sftp) => match (File::open(&local_src), sftp.create(Path::new(&remote_dest))) {
+                                (Ok(mut lf), Ok(mut rf)) => match std::io::copy(&mut lf, &mut rf) {
+                                    Ok(bytes) => {
+                                        let _ = rf.flush();
+                                        // Обновляем список файлов в текущей директории после загрузки
+                                        let cur_cwd = sftp_state_bg
+                                            .lock()
+                                            .map(|s| s.cwd.clone())
+                                            .unwrap_or_else(|_| "/".to_string());
+                                        if let Ok(dir) = sftp.readdir(Path::new(&cur_cwd)) {
+                                            let mut entries: Vec<RemoteFileEntry> = dir
+                                                .into_iter()
+                                                .map(|(p, stat)| {
+                                                    let name = p
+                                                        .file_name()
+                                                        .unwrap_or_default()
+                                                        .to_string_lossy()
+                                                        .to_string();
+                                                    RemoteFileEntry {
+                                                        name,
+                                                        is_dir: stat.is_dir(),
+                                                        size: stat.size.unwrap_or(0),
+                                                    }
+                                                })
+                                                .collect();
+                                            entries.sort_by(|a, b| {
+                                                b.is_dir.cmp(&a.is_dir).then(a.name.cmp(&b.name))
+                                            });
+                                            if let Ok(mut st) = sftp_state_bg.lock() {
+                                                st.files = entries;
+                                            }
+                                        }
+                                        if let Ok(mut st) = sftp_state_bg.lock() {
+                                            st.loading = false;
+                                            st.status = Some(format!("Загружено ({} B): {}", bytes, remote_dest));
+                                        }
+                                    }
+                                    Err(e) => {
+                                        if let Ok(mut st) = sftp_state_bg.lock() {
+                                            st.loading = false;
+                                            st.status = Some(format!("Ошибка передачи: {}", e));
+                                        }
+                                    }
+                                },
+                                (Err(e), _) => {
+                                    if let Ok(mut st) = sftp_state_bg.lock() {
+                                        st.loading = false;
+                                        st.status = Some(format!("Ошибка чтения локального файла: {}", e));
+                                    }
+                                }
+                                (_, Err(e)) => {
+                                    if let Ok(mut st) = sftp_state_bg.lock() {
+                                        st.loading = false;
+                                        st.status = Some(format!("Ошибка создания на сервере: {}", e));
+                                    }
+                                }
+                            },
+                            Err(e) => {
+                                cached_sess = None;
                                 if let Ok(mut st) = sftp_state_bg.lock() {
                                     st.loading = false;
-                                    st.status = Some("Загрузка завершена".to_string());
+                                    st.status = Some(format!("SFTP ошибка: {}", e));
                                 }
                             }
                         }
                     }
+// === END: [2026-11-27] Улучшение SFTP Download/Upload с обработкой ошибок и автообновлением ===
                 }
             }
         });
@@ -544,10 +617,22 @@ impl Session {
         }
     }
 
+// === START: [2026-11-27] Добавление request_sftp_upload и is_ssh ===
+    pub fn is_ssh(&self) -> bool {
+        matches!(self.kind, SessionKind::Ssh { .. })
+    }
+
     pub fn request_sftp_download(&self, remote_path: &str, local_dest: PathBuf) {
         if let SessionKind::Ssh { tx_sftp, .. } = &self.kind {
             let _ = tx_sftp.send(SftpCommand::Download(remote_path.to_string(), local_dest));
         }
     }
+
+    pub fn request_sftp_upload(&self, local_src: PathBuf, remote_dest: String) {
+        if let SessionKind::Ssh { tx_sftp, .. } = &self.kind {
+            let _ = tx_sftp.send(SftpCommand::Upload(local_src, remote_dest));
+        }
+    }
+// === END: [2026-11-27] Добавление request_sftp_upload и is_ssh ===
 }
 // === END: [2026-11-27] Потокобезопасный SSH (non-blocking single-thread loop) и фоновый SFTP без зависаний ===

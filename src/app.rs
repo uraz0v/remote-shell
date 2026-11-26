@@ -1,20 +1,29 @@
-// === START: [2026-11-27] Обновлённый GUI: память окна, фокус и Application Cursor для mc, редактор профилей по Cmd+Enter, выделение при Tab и асинхронный SFTP ===
-use crate::profile::{resolve_from_ssh_config, uuid_simple, AuthType, Profile, ProfileStore};
+// === START: [2026-11-27] Обновлённый UI: единая верхняя панель, PureBlack тема, масштаб UI, настройки тем/шрифтов, без сетки в mc, Finder/DragDrop SFTP ===
+use crate::profile::{resolve_from_ssh_config, uuid_simple, AuthType, Profile, ProfileStore, TerminalTheme};
 use crate::session::Session;
-use crate::terminal::{
-    vt_color_to_egui, TERM_BG_COLOR, TERM_CURSOR_COLOR, TERM_SELECTION_BG,
-};
+use crate::terminal::{get_theme_palette, vt_color_to_egui};
 use eframe::egui::{
     self,
     text::{CCursor, CCursorRange},
-    Color32, FontData, FontDefinitions, FontFamily, FontId, Key, Pos2, Rect, RichText, Sense,
-    Stroke, Vec2,
+    Color32, EventFilter, FontData, FontDefinitions, FontFamily, FontId, Id, Key, Pos2, Rect,
+    RichText, Sense, Stroke, Vec2,
 };
+
+#[derive(PartialEq, Eq)]
+pub enum SettingsTab {
+    Appearance,
+    Profiles,
+}
 
 pub struct SshApp {
     pub profile_store: ProfileStore,
     pub sessions: Vec<Session>,
     pub active_tab_index: usize,
+
+    // Переименование вкладки по двойному клику
+    pub renaming_tab_index: Option<usize>,
+    pub renaming_tab_buf: String,
+    pub renaming_just_started: bool,
 
     // Quick Connect (Cmd+E)
     pub show_quick_connect: bool,
@@ -26,8 +35,11 @@ pub struct SshApp {
     pub quick_connect_cisco: bool,
     pub quick_connect_save: bool,
 
-    // Профили и редактор профилей
-    pub show_profiles_modal: bool,
+    // Окно Настроек и Профилей
+    pub show_settings_modal: bool,
+    pub settings_tab: SettingsTab,
+
+    // Редактор профиля
     pub editing_profile: Option<Profile>,
     pub editing_key_path: String,
     pub editing_port_str: String,
@@ -36,6 +48,7 @@ pub struct SshApp {
     // Защита от утечки Enter/Esc после закрытия модалки
     pub suppress_terminal_input_frames: u8,
     pub checked_monitor_bounds: bool,
+    pub loaded_font_family: String,
 
     // Выделение текста мышью в терминале: (row, col)
     pub selection_start: Option<(usize, usize)>,
@@ -45,14 +58,19 @@ pub struct SshApp {
 
 impl SshApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        Self::setup_fonts(&cc.egui_ctx);
         let store = ProfileStore::load();
         let default_user = store.default_username.clone();
+        let font_family = store.font_family.clone();
+        Self::setup_fonts(&cc.egui_ctx, &font_family);
+        cc.egui_ctx.set_pixels_per_point(store.ui_scale);
 
         let mut app = Self {
             profile_store: store,
             sessions: Vec::new(),
             active_tab_index: 0,
+            renaming_tab_index: None,
+            renaming_tab_buf: String::new(),
+            renaming_just_started: false,
             show_quick_connect: false,
             quick_connect_just_opened: false,
             quick_connect_query: String::new(),
@@ -61,13 +79,15 @@ impl SshApp {
             quick_connect_password: String::new(),
             quick_connect_cisco: false,
             quick_connect_save: true,
-            show_profiles_modal: false,
+            show_settings_modal: false,
+            settings_tab: SettingsTab::Appearance,
             editing_profile: None,
             editing_key_path: String::new(),
             editing_port_str: "22".to_string(),
             editing_delay_str: "0".to_string(),
             suppress_terminal_input_frames: 0,
             checked_monitor_bounds: false,
+            loaded_font_family: font_family,
             selection_start: None,
             selection_end: None,
             is_selecting: false,
@@ -80,17 +100,23 @@ impl SshApp {
         app
     }
 
-    fn setup_fonts(ctx: &egui::Context) {
+    fn setup_fonts(ctx: &egui::Context, preferred: &str) {
         let mut fonts = FontDefinitions::default();
-        let font_candidates = [
+        let mut candidates: Vec<&str> = Vec::new();
+        match preferred {
+            "SF Mono" => candidates.push("/System/Library/Fonts/SFNSMono.ttf"),
+            "Monaco" => candidates.push("/System/Library/Fonts/Monaco.ttf"),
+            _ => candidates.push("/System/Library/Fonts/Menlo.ttc"),
+        }
+        candidates.extend_from_slice(&[
             "/System/Library/Fonts/Menlo.ttc",
             "/System/Library/Fonts/SFNSMono.ttf",
             "/System/Library/Fonts/Monaco.ttf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
             "C:\\Windows\\Fonts\\consola.ttf",
-        ];
+        ]);
 
-        for path in font_candidates {
+        for path in candidates {
             if let Ok(bytes) = std::fs::read(path) {
                 fonts
                     .font_data
@@ -107,14 +133,36 @@ impl SshApp {
         ctx.set_fonts(fonts);
     }
 
-    /// Отслеживание и сохранение позиции/размера окна + защита от невидимой зоны
+    fn apply_ui_visuals(&self, ctx: &egui::Context) {
+        let palette = get_theme_palette(self.profile_store.theme);
+        let mut visuals = egui::Visuals::dark();
+
+        visuals.panel_fill = palette.ui_panel_bg;
+        visuals.window_fill = palette.ui_bar_bg;
+        visuals.extreme_bg_color = palette.bg;
+        visuals.faint_bg_color = Color32::from_rgb(24, 27, 34);
+
+        visuals.widgets.noninteractive.bg_fill = palette.ui_panel_bg;
+        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(241, 245, 249));
+        visuals.widgets.inactive.bg_fill = Color32::from_rgb(26, 29, 38);
+        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(226, 232, 240));
+        visuals.widgets.hovered.bg_fill = Color32::from_rgb(42, 48, 62);
+        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+        visuals.widgets.active.bg_fill = Color32::from_rgb(59, 130, 246);
+        visuals.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+        visuals.selection.bg_fill = Color32::from_rgb(37, 99, 235);
+        visuals.selection.stroke = Stroke::new(1.0, Color32::from_rgb(96, 165, 250));
+        visuals.window_stroke = Stroke::new(1.0, Color32::from_rgb(45, 52, 68));
+
+        ctx.set_visuals(visuals);
+    }
+
     fn sync_window_state(&mut self, ctx: &egui::Context) {
         let (outer_rect, inner_rect, maximized, monitor_size) = ctx.input(|i| {
             let vp = i.viewport();
             (vp.outer_rect, vp.inner_rect, vp.maximized.unwrap_or(false), vp.monitor_size)
         });
 
-        // При старте проверяем, не вылезло ли окно за пределы текущего монитора
         if !self.checked_monitor_bounds {
             if let (Some(mon), Some(rect)) = (monitor_size, outer_rect) {
                 self.checked_monitor_bounds = true;
@@ -193,31 +241,26 @@ impl SshApp {
                 }
             }
 
-            // Cmd+T — новая вкладка
             if input.key_pressed(Key::T) {
                 self.open_local_tab();
             }
 
-            // Cmd+E — быстрое подключение
             if input.key_pressed(Key::E) {
                 self.show_quick_connect = true;
                 self.quick_connect_just_opened = true;
                 self.quick_connect_username = self.profile_store.default_username.clone();
             }
 
-            // Cmd+W — закрыть текущую вкладку
             if input.key_pressed(Key::W) && !self.sessions.is_empty() {
                 self.close_current_tab();
             }
 
-            // Cmd+C — копировать выделенный текст
             if input.key_pressed(Key::C) {
                 self.copy_selection_to_clipboard();
             }
 
-            // Cmd++ / Cmd+- — шрифт
             if input.key_pressed(Key::Equals) || input.key_pressed(Key::Plus) {
-                self.profile_store.font_size = (self.profile_store.font_size + 1.0).min(26.0);
+                self.profile_store.font_size = (self.profile_store.font_size + 1.0).min(28.0);
                 let _ = self.profile_store.save();
             }
             if input.key_pressed(Key::Minus) {
@@ -228,7 +271,8 @@ impl SshApp {
     }
 
     fn open_local_tab(&mut self) {
-        if let Ok(s) = Session::new_local(120, 36) {
+        if let Ok(mut s) = Session::new_local(120, 36) {
+            s.title = "local".to_string();
             self.sessions.push(s);
             self.active_tab_index = self.sessions.len().saturating_sub(1);
             self.clear_selection();
@@ -351,13 +395,20 @@ impl SshApp {
 }
 
 impl eframe::App for SshApp {
-// === START: [2026-11-27] Исправление сигнатуры on_exit для wgpu ===
     fn on_exit(&mut self) {
-// === END: [2026-11-27] Исправление сигнатуры on_exit для wgpu ===
         let _ = self.profile_store.save();
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.apply_ui_visuals(ctx);
+        if (ctx.pixels_per_point() - self.profile_store.ui_scale).abs() > 0.01 {
+            ctx.set_pixels_per_point(self.profile_store.ui_scale);
+        }
+        if self.loaded_font_family != self.profile_store.font_family {
+            self.loaded_font_family = self.profile_store.font_family.clone();
+            Self::setup_fonts(ctx, &self.loaded_font_family);
+        }
+
         self.sync_window_state(ctx);
         self.handle_global_shortcuts(ctx);
 
@@ -365,71 +416,157 @@ impl eframe::App for SshApp {
             self.suppress_terminal_input_frames -= 1;
         }
 
-        // Верхняя панель вкладок
-        egui::TopBottomPanel::top("top_tabs_bar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading(
-                    RichText::new("⚡ Antigravity SSH")
-                        .color(Color32::from_rgb(59, 130, 246))
-                        .strong(),
+        let palette = get_theme_palette(self.profile_store.theme);
+        let term_id = Id::new("terminal_canvas");
+        let modal_open = self.show_quick_connect
+            || self.show_settings_modal
+            || self.editing_profile.is_some()
+            || self.renaming_tab_index.is_some();
+
+        // Блокируем фокус-навигацию egui по кнопкам стрелками/Tab, когда открыт терминал!
+        if !modal_open && !self.sessions.is_empty() {
+            ctx.memory_mut(|m| {
+                m.request_focus(term_id);
+                m.set_focus_lock_filter(
+                    term_id,
+                    EventFilter {
+                        tab: true,
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        escape: true,
+                    },
                 );
-                ui.separator();
+            });
+        }
 
-                let mut tab_to_close: Option<usize> = None;
-                for i in 0..self.sessions.len() {
-                    let is_active = i == self.active_tab_index;
-                    let title = format!("{}: {} [Cmd+{}]", i + 1, self.sessions[i].title, i + 1);
-                    let tab_btn = if is_active {
-                        RichText::new(title).color(Color32::WHITE).strong()
-                    } else {
-                        RichText::new(title).color(Color32::from_rgb(160, 170, 185))
-                    };
+        // ЕДИНАЯ ВЕРХНЯЯ ПАНЕЛЬ: вкладки слева, кнопки справа
+        egui::TopBottomPanel::top("top_unified_bar")
+            .frame(
+                egui::Frame::none()
+                    .fill(palette.ui_bar_bg)
+                    .inner_margin(egui::Margin::symmetric(8.0, 5.0))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(32, 36, 46))),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    // --- ЛЕВАЯ ЧАСТЬ: Вкладки (только цифра + имя, двойной клик для переименования) ---
+                    let mut tab_to_close: Option<usize> = None;
+                    for i in 0..self.sessions.len() {
+                        let is_active = i == self.active_tab_index;
 
-                    if ui.selectable_label(is_active, tab_btn).clicked() {
-                        self.active_tab_index = i;
-                        self.clear_selection();
-                    }
-                    if is_active && ui.small_button("×").clicked() {
-                        tab_to_close = Some(i);
-                    }
-                }
-                if let Some(idx) = tab_to_close {
-                    self.active_tab_index = idx;
-                    self.close_current_tab();
-                }
+                        if self.renaming_tab_index == Some(i) {
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.renaming_tab_buf)
+                                    .desired_width(110.0),
+                            );
+                            if self.renaming_just_started {
+                                resp.request_focus();
+                                self.renaming_just_started = false;
+                            }
+                            let enter = ui.input(|inp| inp.key_pressed(Key::Enter));
+                            let esc = ui.input(|inp| inp.key_pressed(Key::Escape));
+                            if enter || resp.lost_focus() {
+                                let new_name = self.renaming_tab_buf.trim().to_string();
+                                if !new_name.is_empty() {
+                                    self.sessions[i].title = new_name;
+                                }
+                                self.renaming_tab_index = None;
+                                self.suppress_terminal_input_frames = 2;
+                            } else if esc {
+                                self.renaming_tab_index = None;
+                                self.suppress_terminal_input_frames = 2;
+                            }
+                        } else {
+                            let label_text = format!("{}  {}", i + 1, self.sessions[i].title);
+                            let rich = if is_active {
+                                RichText::new(label_text).color(Color32::WHITE).strong()
+                            } else {
+                                RichText::new(label_text).color(Color32::from_rgb(155, 165, 180))
+                            };
 
-                ui.separator();
-                if ui.button("➕ Вкладка (Cmd+T)").clicked() {
-                    self.open_local_tab();
-                }
-                if ui
-                    .button(
-                        RichText::new("🔌 Подключиться (Cmd+E)")
-                            .color(Color32::from_rgb(74, 222, 128)),
-                    )
-                    .clicked()
-                {
-                    self.show_quick_connect = true;
-                    self.quick_connect_just_opened = true;
-                    self.quick_connect_username = self.profile_store.default_username.clone();
-                }
+                            let tab_resp = ui.selectable_label(is_active, rich);
+                            if tab_resp.clicked() {
+                                self.active_tab_index = i;
+                                self.clear_selection();
+                            }
+                            if tab_resp.double_clicked() {
+                                self.renaming_tab_index = Some(i);
+                                self.renaming_tab_buf = self.sessions[i].title.clone();
+                                self.renaming_just_started = true;
+                            }
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("⚙ Профили").clicked() {
-                        self.show_profiles_modal = true;
+                            if is_active && ui.small_button("×").clicked() {
+                                tab_to_close = Some(i);
+                            }
+                        }
                     }
-                    if ui.button("A+").clicked() {
-                        self.profile_store.font_size = (self.profile_store.font_size + 1.0).min(26.0);
-                        let _ = self.profile_store.save();
+
+                    if let Some(idx) = tab_to_close {
+                        self.active_tab_index = idx;
+                        self.close_current_tab();
                     }
-                    ui.label(format!("{:.0}px", self.profile_store.font_size));
-                    if ui.button("A-").clicked() {
-                        self.profile_store.font_size = (self.profile_store.font_size - 1.0).max(10.0);
-                        let _ = self.profile_store.save();
-                    }
+
+                    // --- ПРАВАЯ ЧАСТЬ: Все управляющие кнопки в одну строку справа ---
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("⚙").on_hover_text("Настройки и профили").clicked() {
+                            self.show_settings_modal = true;
+                        }
+
+                        if ui.button("A+").on_hover_text("Увеличить шрифт").clicked() {
+                            self.profile_store.font_size = (self.profile_store.font_size + 1.0).min(28.0);
+                            let _ = self.profile_store.save();
+                        }
+                        ui.label(
+                            RichText::new(format!("{:.0}px", self.profile_store.font_size))
+                                .color(Color32::from_rgb(180, 190, 205)),
+                        );
+                        if ui.button("A-").on_hover_text("Уменьшить шрифт").clicked() {
+                            self.profile_store.font_size = (self.profile_store.font_size - 1.0).max(10.0);
+                            let _ = self.profile_store.save();
+                        }
+
+                        ui.separator();
+
+                        // Кнопка SFTP Файлы для текущей SSH-сессии
+                        if let Some(sess) = self.sessions.get_mut(self.active_tab_index) {
+                            if sess.is_ssh() {
+                                let btn = if sess.sftp_open {
+                                    RichText::new("📁 Файлы").color(Color32::from_rgb(96, 165, 250)).strong()
+                                } else {
+                                    RichText::new("📁 Файлы").color(Color32::from_rgb(226, 232, 240))
+                                };
+                                if ui.button(btn).clicked() {
+                                    sess.sftp_open = !sess.sftp_open;
+                                    if sess.sftp_open {
+                                        sess.request_sftp_list("");
+                                    }
+                                }
+                            }
+                        }
+
+                        if ui
+                            .button(
+                                RichText::new("🔌 Подключиться")
+                                    .color(Color32::from_rgb(74, 222, 128)),
+                            )
+                            .on_hover_text("Быстрое подключение (Cmd+E)")
+                            .clicked()
+                        {
+                            self.show_quick_connect = true;
+                            self.quick_connect_just_opened = true;
+                            self.quick_connect_username = self.profile_store.default_username.clone();
+                        }
+
+                        if ui
+                            .button("➕ Вкладка")
+                            .on_hover_text("Новая локальная консоль (Cmd+T)")
+                            .clicked()
+                        {
+                            self.open_local_tab();
+                        }
+                    });
                 });
             });
-        });
 
         // Модальное окно Quick Connect (Cmd+E)
         if self.show_quick_connect {
@@ -457,7 +594,6 @@ impl eframe::App for SshApp {
                             egui::TextEdit::singleline(&mut self.quick_connect_username)
                                 .desired_width(140.0),
                         );
-                        // При переходе в поле Пользователь по Tab сразу выделяем текст
                         if user_edit.gained_focus() {
                             if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), user_edit.id) {
                                 let len = self.quick_connect_username.chars().count();
@@ -580,69 +716,179 @@ impl eframe::App for SshApp {
                 });
         }
 
-        // Окно управления профилями (закрывается по Esc!)
-        if self.show_profiles_modal {
+        // Окно Настроек и Профилей (закрывается по Esc)
+        if self.show_settings_modal {
             let esc_pressed = ctx.input(|i| i.key_pressed(Key::Escape));
             if esc_pressed && self.editing_profile.is_none() {
-                self.show_profiles_modal = false;
+                self.show_settings_modal = false;
                 self.suppress_terminal_input_frames = 2;
             } else {
-                let mut open_flag = self.show_profiles_modal;
+                let mut open_flag = self.show_settings_modal;
                 let mut connect_prof: Option<Profile> = None;
                 let mut edit_prof: Option<Profile> = None;
                 let mut delete_id: Option<String> = None;
 
-                egui::Window::new("⚙ Профили и настройки по умолчанию")
+                egui::Window::new("⚙ Настройки и профили")
                     .open(&mut open_flag)
                     .resizable(true)
-                    .default_width(520.0)
+                    .default_width(540.0)
                     .show(ctx, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label("Пользователь по умолчанию:");
                             if ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut self.profile_store.default_username)
-                                        .desired_width(150.0),
+                                .selectable_label(
+                                    self.settings_tab == SettingsTab::Appearance,
+                                    "🎨 Внешний вид, масштаб и шрифты",
                                 )
-                                .changed()
+                                .clicked()
                             {
-                                let _ = self.profile_store.save();
+                                self.settings_tab = SettingsTab::Appearance;
                             }
-                            if ui.button("➕ Новый профиль").clicked() {
-                                let mut np = Profile::default();
-                                np.username = self.profile_store.default_username.clone();
-                                edit_prof = Some(np);
+                            if ui
+                                .selectable_label(
+                                    self.settings_tab == SettingsTab::Profiles,
+                                    "🌐 Профили подключений",
+                                )
+                                .clicked()
+                            {
+                                self.settings_tab = SettingsTab::Profiles;
                             }
                         });
                         ui.separator();
 
-                        egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
-                            for p in &self.profile_store.profiles {
-                                ui.horizontal(|ui| {
-                                    let mode_badge = if p.cisco_mode { " [Cisco VT100]" } else { "" };
-                                    ui.label(format!(
-                                        "• {} — {}@{}:{}{}",
-                                        p.name, p.username, p.host, p.port, mode_badge
-                                    ));
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if ui.small_button("🗑").clicked() {
-                                            delete_id = Some(p.id.clone());
+                        match self.settings_tab {
+                            SettingsTab::Appearance => {
+                                egui::Grid::new("appearance_grid")
+                                    .num_columns(2)
+                                    .spacing([12.0, 10.0])
+                                    .show(ui, |ui| {
+                                        ui.label("Масштаб интерфейса:");
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .add(
+                                                    egui::Slider::new(
+                                                        &mut self.profile_store.ui_scale,
+                                                        0.85..=2.0,
+                                                    )
+                                                    .step_by(0.05),
+                                                )
+                                                .changed()
+                                            {
+                                                let _ = self.profile_store.save();
+                                            }
+                                            if ui.button("Сброс").clicked() {
+                                                self.profile_store.ui_scale = 1.15;
+                                                let _ = self.profile_store.save();
+                                            }
+                                        });
+                                        ui.end_row();
+
+                                        ui.label("Размер шрифта терминала:");
+                                        if ui
+                                            .add(
+                                                egui::Slider::new(
+                                                    &mut self.profile_store.font_size,
+                                                    10.0..=28.0,
+                                                )
+                                                .step_by(0.5)
+                                                .suffix(" px"),
+                                            )
+                                            .changed()
+                                        {
+                                            let _ = self.profile_store.save();
                                         }
-                                        if ui.small_button("✏").clicked() {
-                                            edit_prof = Some(p.clone());
-                                        }
-                                        if ui.small_button("🔌").clicked() {
-                                            connect_prof = Some(p.clone());
-                                        }
+                                        ui.end_row();
+
+                                        ui.label("Шрифт терминала:");
+                                        ui.horizontal(|ui| {
+                                            for fam in ["Menlo", "SF Mono", "Monaco"] {
+                                                if ui
+                                                    .selectable_label(
+                                                        self.profile_store.font_family == fam,
+                                                        fam,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.profile_store.font_family = fam.to_string();
+                                                    let _ = self.profile_store.save();
+                                                }
+                                            }
+                                        });
+                                        ui.end_row();
+
+                                        ui.label("Цветовая тема:");
+                                        ui.vertical(|ui| {
+                                            for &th in TerminalTheme::all() {
+                                                if ui
+                                                    .selectable_label(
+                                                        self.profile_store.theme == th,
+                                                        th.label(),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.profile_store.theme = th;
+                                                    let _ = self.profile_store.save();
+                                                }
+                                            }
+                                        });
+                                        ui.end_row();
                                     });
+                            }
+                            SettingsTab::Profiles => {
+                                ui.horizontal(|ui| {
+                                    ui.label("Пользователь по умолчанию:");
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(
+                                                &mut self.profile_store.default_username,
+                                            )
+                                            .desired_width(150.0),
+                                        )
+                                        .changed()
+                                    {
+                                        let _ = self.profile_store.save();
+                                    }
+                                    if ui.button("➕ Новый профиль").clicked() {
+                                        let mut np = Profile::default();
+                                        np.username = self.profile_store.default_username.clone();
+                                        edit_prof = Some(np);
+                                    }
+                                });
+                                ui.separator();
+
+                                egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                                    for p in &self.profile_store.profiles {
+                                        ui.horizontal(|ui| {
+                                            let mode_badge =
+                                                if p.cisco_mode { " [Cisco VT100]" } else { "" };
+                                            ui.label(format!(
+                                                "• {} — {}@{}:{}{}",
+                                                p.name, p.username, p.host, p.port, mode_badge
+                                            ));
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if ui.small_button("🗑").clicked() {
+                                                        delete_id = Some(p.id.clone());
+                                                    }
+                                                    if ui.small_button("✏").clicked() {
+                                                        edit_prof = Some(p.clone());
+                                                    }
+                                                    if ui.small_button("🔌").clicked() {
+                                                        connect_prof = Some(p.clone());
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    }
                                 });
                             }
-                        });
+                        }
+
                         ui.separator();
-                        ui.label(RichText::new("Нажмите Esc чтобы закрыть окно").italics().weak());
+                        ui.label(RichText::new("Нажмите Esc чтобы закрыть").italics().weak());
                     });
 
-                self.show_profiles_modal = open_flag;
+                self.show_settings_modal = open_flag;
                 if let Some(id) = delete_id {
                     self.profile_store.delete_profile(&id);
                 }
@@ -650,13 +896,13 @@ impl eframe::App for SshApp {
                     self.open_profile_editor(p);
                 }
                 if let Some(p) = connect_prof {
-                    self.show_profiles_modal = false;
+                    self.show_settings_modal = false;
                     self.connect_with_profile(p);
                 }
             }
         }
 
-        // Модальное окно редактирования конкретного профиля
+        // Редактор профиля
         if let Some(mut prof) = self.editing_profile.take() {
             let esc_pressed = ctx.input(|i| i.key_pressed(Key::Escape));
             let mut keep_open = !esc_pressed;
@@ -668,51 +914,72 @@ impl eframe::App for SshApp {
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
                     ui.set_min_width(400.0);
-                    egui::Grid::new("prof_edit_grid").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
-                        ui.label("Название:");
-                        ui.text_edit_singleline(&mut prof.name);
-                        ui.end_row();
-
-                        ui.label("Хост / IP:");
-                        ui.text_edit_singleline(&mut prof.host);
-                        ui.end_row();
-
-                        ui.label("Порт:");
-                        ui.text_edit_singleline(&mut self.editing_port_str);
-                        ui.end_row();
-
-                        ui.label("Пользователь:");
-                        ui.text_edit_singleline(&mut prof.username);
-                        ui.end_row();
-
-                        ui.label("Авторизация:");
-                        ui.horizontal(|ui| {
-                            if ui.selectable_label(matches!(prof.auth_type, AuthType::Agent), "SSH Agent").clicked() {
-                                prof.auth_type = AuthType::Agent;
-                            }
-                            if ui.selectable_label(matches!(prof.auth_type, AuthType::Password), "Пароль").clicked() {
-                                prof.auth_type = AuthType::Password;
-                            }
-                            if ui.selectable_label(matches!(prof.auth_type, AuthType::KeyFile(_)), "Ключ").clicked() {
-                                prof.auth_type = AuthType::KeyFile(self.editing_key_path.clone());
-                            }
-                        });
-                        ui.end_row();
-
-                        if matches!(prof.auth_type, AuthType::KeyFile(_)) {
-                            ui.label("Путь к ключу:");
-                            ui.text_edit_singleline(&mut self.editing_key_path);
+                    egui::Grid::new("prof_edit_grid")
+                        .num_columns(2)
+                        .spacing([8.0, 6.0])
+                        .show(ui, |ui| {
+                            ui.label("Название:");
+                            ui.text_edit_singleline(&mut prof.name);
                             ui.end_row();
-                        }
 
-                        ui.label("Тип терминала:");
-                        ui.text_edit_singleline(&mut prof.term_type);
-                        ui.end_row();
+                            ui.label("Хост / IP:");
+                            ui.text_edit_singleline(&mut prof.host);
+                            ui.end_row();
 
-                        ui.label("Задержка вставки (мс):");
-                        ui.text_edit_singleline(&mut self.editing_delay_str);
-                        ui.end_row();
-                    });
+                            ui.label("Порт:");
+                            ui.text_edit_singleline(&mut self.editing_port_str);
+                            ui.end_row();
+
+                            ui.label("Пользователь:");
+                            ui.text_edit_singleline(&mut prof.username);
+                            ui.end_row();
+
+                            ui.label("Авторизация:");
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .selectable_label(
+                                        matches!(prof.auth_type, AuthType::Agent),
+                                        "SSH Agent",
+                                    )
+                                    .clicked()
+                                {
+                                    prof.auth_type = AuthType::Agent;
+                                }
+                                if ui
+                                    .selectable_label(
+                                        matches!(prof.auth_type, AuthType::Password),
+                                        "Пароль",
+                                    )
+                                    .clicked()
+                                {
+                                    prof.auth_type = AuthType::Password;
+                                }
+                                if ui
+                                    .selectable_label(
+                                        matches!(prof.auth_type, AuthType::KeyFile(_)),
+                                        "Ключ",
+                                    )
+                                    .clicked()
+                                {
+                                    prof.auth_type = AuthType::KeyFile(self.editing_key_path.clone());
+                                }
+                            });
+                            ui.end_row();
+
+                            if matches!(prof.auth_type, AuthType::KeyFile(_)) {
+                                ui.label("Путь к ключу:");
+                                ui.text_edit_singleline(&mut self.editing_key_path);
+                                ui.end_row();
+                            }
+
+                            ui.label("Тип терминала:");
+                            ui.text_edit_singleline(&mut prof.term_type);
+                            ui.end_row();
+
+                            ui.label("Задержка вставки (мс):");
+                            ui.text_edit_singleline(&mut self.editing_delay_str);
+                            ui.end_row();
+                        });
 
                     ui.checkbox(&mut prof.cisco_mode, "🛡 Режим Cisco ASA / Hardware (VT100)");
                     ui.separator();
@@ -747,8 +1014,36 @@ impl eframe::App for SshApp {
             }
         }
 
-        let modal_open =
-            self.show_quick_connect || self.show_profiles_modal || self.editing_profile.is_some();
+        // Обработка Drag & Drop файлов из Finder прямо в окно SSH-сессии
+        let dropped_files = ctx.input(|i| i.raw.dropped_files.clone());
+        if !dropped_files.is_empty() {
+            if let Some(session) = self.sessions.get_mut(self.active_tab_index) {
+                if session.is_ssh() {
+                    if !session.sftp_open {
+                        session.sftp_open = true;
+                        session.request_sftp_list("");
+                    }
+                    let cwd = session
+                        .sftp_state
+                        .lock()
+                        .map(|s| s.cwd.clone())
+                        .unwrap_or_else(|_| "/".to_string());
+                    for df in dropped_files {
+                        if let Some(path) = df.path {
+                            if let Some(fname) = path.file_name().and_then(|n| n.to_str()) {
+                                let remote = if cwd.ends_with('/') {
+                                    format!("{}{}", cwd, fname)
+                                } else {
+                                    format!("{}/{}", cwd, fname)
+                                };
+                                session.request_sftp_upload(path, remote);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let font_size = self.profile_store.font_size;
         let mut sel_start = self.selection_start;
         let mut sel_end = self.selection_end;
@@ -756,42 +1051,19 @@ impl eframe::App for SshApp {
         let suppress_input = self.suppress_terminal_input_frames > 0;
 
         if let Some(session) = self.sessions.get_mut(self.active_tab_index) {
-            // Панель инструментов активной вкладки
-            egui::TopBottomPanel::top("session_sub_bar").show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(&session.title).strong());
-                    let sftp_btn_text = if session.sftp_open {
-                        "📂 Скрыть SFTP"
-                    } else {
-                        "📁 Файлы (SFTP прямо в сессии)"
-                    };
-                    if ui.button(sftp_btn_text).clicked() {
-                        session.sftp_open = !session.sftp_open;
-                        if session.sftp_open {
-                            session.request_sftp_list("");
-                        }
-                    }
-
-                    if let Ok(st) = session.sftp_state.lock() {
-                        if let Some(msg) = &st.status {
-                            ui.label(RichText::new(msg).italics().color(Color32::YELLOW));
-                        }
-                    }
-                });
-            });
-
-            // Асинхронная боковая SFTP-панель
+            // Боковая SFTP-панель
             if session.sftp_open {
                 let mut navigate_to: Option<String> = None;
                 let mut download_file: Option<(String, String)> = None;
+                let mut trigger_upload_picker = false;
 
                 egui::SidePanel::right("session_sftp_drawer")
                     .resizable(true)
-                    .default_width(340.0)
+                    .default_width(350.0)
                     .show(ctx, |ui| {
-                        let (cwd, files, loading) = {
+                        let (cwd, files, loading, status) = {
                             let st = session.sftp_state.lock().unwrap();
-                            (st.cwd.clone(), st.files.clone(), st.loading)
+                            (st.cwd.clone(), st.files.clone(), st.loading, st.status.clone())
                         };
 
                         ui.horizontal(|ui| {
@@ -801,6 +1073,9 @@ impl eframe::App for SshApp {
                             }
                         });
                         ui.label(RichText::new(&cwd).monospace().small());
+                        if let Some(st_msg) = status {
+                            ui.label(RichText::new(st_msg).small().color(Color32::from_rgb(250, 204, 21)));
+                        }
 
                         ui.horizontal(|ui| {
                             if ui.button("⬆ Вверх").clicked() {
@@ -813,9 +1088,14 @@ impl eframe::App for SshApp {
                             if ui.button("🔄 Обновить").clicked() {
                                 navigate_to = Some(cwd.clone());
                             }
+                            if ui.button(RichText::new("⬆ Загрузить (Finder)").color(Color32::from_rgb(74, 222, 128))).clicked() {
+                                trigger_upload_picker = true;
+                            }
                         });
 
+                        ui.label(RichText::new("Можно также перетащить файлы из Finder прямо в окно").weak().small());
                         ui.separator();
+
                         egui::ScrollArea::vertical().show(ui, |ui| {
                             for f in &files {
                                 if f.name == "." || f.name == ".." {
@@ -833,7 +1113,7 @@ impl eframe::App for SshApp {
                                         }
                                     } else {
                                         ui.label(format!("📄 {} ({} B)", f.name, f.size));
-                                        if ui.small_button("⬇").clicked() {
+                                        if ui.small_button("⬇").on_hover_text("Скачать с сервера").clicked() {
                                             let remote = if cwd.ends_with('/') {
                                                 format!("{}{}", cwd, f.name)
                                             } else {
@@ -845,19 +1125,35 @@ impl eframe::App for SshApp {
                                 });
                             }
                         });
+
+                        if trigger_upload_picker {
+                            if let Some(paths) = rfd::FileDialog::new().pick_files() {
+                                for path in paths {
+                                    if let Some(fname) = path.file_name().and_then(|n| n.to_str()) {
+                                        let remote = if cwd.ends_with('/') {
+                                            format!("{}{}", cwd, fname)
+                                        } else {
+                                            format!("{}/{}", cwd, fname)
+                                        };
+                                        session.request_sftp_upload(path, remote);
+                                    }
+                                }
+                            }
+                        }
                     });
 
                 if let Some(path) = navigate_to {
                     session.request_sftp_list(&path);
                 }
                 if let Some((remote, name)) = download_file {
-                    let dl_dir = dirs::download_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
-                    session.request_sftp_download(&remote, dl_dir.join(name));
+                    if let Some(dest) = rfd::FileDialog::new().set_file_name(&name).save_file() {
+                        session.request_sftp_download(&remote, dest);
+                    }
                 }
             }
 
             // Центральная область терминала
-            let frame = egui::Frame::none().fill(TERM_BG_COLOR).inner_margin(6.0);
+            let frame = egui::Frame::none().fill(palette.bg).inner_margin(6.0);
 
             egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
                 let avail = ui.available_size();
@@ -874,20 +1170,13 @@ impl eframe::App for SshApp {
 
                 session.resize(cols, rows);
 
-                let term_id = ui.make_persistent_id("terminal_canvas");
                 let rect = ui.available_rect_before_wrap();
                 let response = ui.interact(rect, term_id, Sense::click_and_drag());
 
-                // Удерживаем фокус на терминале, чтобы egui не уводил стрелки и Enter на кнопки тулбара!
-                if !modal_open {
-                    if response.clicked() || !response.has_focus() {
-                        response.request_focus();
-                    }
-                    // Сбрасываем фокус с любых других виджетов, если модалки закрыты
-                    ui.memory_mut(|m| m.request_focus(term_id));
+                if !modal_open && response.clicked() {
+                    response.request_focus();
                 }
 
-                // Выделение мышью
                 if let Some(pointer_pos) = response.interact_pointer_pos() {
                     let rel_x = (pointer_pos.x - rect.min.x).max(0.0);
                     let rel_y = (pointer_pos.y - rect.min.y).max(0.0);
@@ -910,7 +1199,6 @@ impl eframe::App for SshApp {
                     is_selecting = false;
                 }
 
-                // Читаем флаг Application Cursor (критично для работы стрелок в mc/vim!)
                 let app_cursor = session
                     .terminal
                     .parser
@@ -1015,7 +1303,7 @@ impl eframe::App for SshApp {
                     }
                 }
 
-                // Отрисовка сетки терминала на Painter
+                // Отрисовка сетки терминала на Painter без субпиксельной сетки
                 let painter = ui.painter_at(rect);
                 if let Ok(parser) = session.terminal.parser.lock() {
                     let screen = parser.screen();
@@ -1031,17 +1319,24 @@ impl eframe::App for SshApp {
                         let y = rect.min.y + (r as f32) * line_h;
                         for c in 0..cols as usize {
                             let x = rect.min.x + (c as f32) * char_w;
-                            let cell_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(char_w, line_h));
+                            // Перекрытие на 0.5px и округление убирает субпиксельную сетку в mc!
+                            let bg_rect = Rect::from_min_max(
+                                Pos2::new(x.floor(), y.floor()),
+                                Pos2::new((x + char_w).ceil() + 0.5, (y + line_h).ceil() + 0.5),
+                            );
+                            let cell_rect =
+                                Rect::from_min_size(Pos2::new(x, y), Vec2::new(char_w, line_h));
 
                             if let Some(cell) = screen.cell(r as u16, c as u16) {
-                                let mut fg = vt_color_to_egui(cell.fgcolor(), true, cell.bold());
-                                let mut bg = vt_color_to_egui(cell.bgcolor(), false, false);
+                                let mut fg = vt_color_to_egui(cell.fgcolor(), true, cell.bold(), &palette);
+                                let mut bg = vt_color_to_egui(cell.bgcolor(), false, false, &palette);
 
                                 if cell.inverse() {
                                     std::mem::swap(&mut fg, &mut bg);
                                 }
 
-                                let is_cursor = !hide_cursor && r == cur_row as usize && c == cur_col as usize;
+                                let is_cursor =
+                                    !hide_cursor && r == cur_row as usize && c == cur_col as usize;
                                 let is_selected = if let Some((s, e)) = sel_range {
                                     (r, c) >= s && (r, c) <= e
                                 } else {
@@ -1049,12 +1344,12 @@ impl eframe::App for SshApp {
                                 };
 
                                 if is_cursor {
-                                    painter.rect_filled(cell_rect, 1.0, TERM_CURSOR_COLOR);
-                                    fg = TERM_BG_COLOR;
+                                    painter.rect_filled(cell_rect, 1.0, palette.cursor);
+                                    fg = palette.bg;
                                 } else if is_selected {
-                                    painter.rect_filled(cell_rect, 0.0, TERM_SELECTION_BG);
-                                } else if bg != TERM_BG_COLOR {
-                                    painter.rect_filled(cell_rect, 0.0, bg);
+                                    painter.rect_filled(bg_rect, 0.0, palette.selection);
+                                } else if bg != palette.bg {
+                                    painter.rect_filled(bg_rect, 0.0, bg);
                                 }
 
                                 let text = cell.contents();
@@ -1087,7 +1382,7 @@ impl eframe::App for SshApp {
             self.is_selecting = is_selecting;
         } else {
             egui::CentralPanel::default()
-                .frame(egui::Frame::none().fill(TERM_BG_COLOR))
+                .frame(egui::Frame::none().fill(palette.bg))
                 .show(ctx, |ui| {
                     ui.vertical_centered(|ui| {
                         ui.add_space(120.0);
@@ -1132,4 +1427,4 @@ fn key_to_ctrl_byte(key: Key) -> Option<u8> {
         _ => None,
     }
 }
-// === END: [2026-11-27] Обновлённый GUI: память окна, фокус и Application Cursor для mc, редактор профилей по Cmd+Enter, выделение при Tab и асинхронный SFTP ===
+// === END: [2026-11-27] Обновлённый UI: единая верхняя панель, PureBlack тема, масштаб UI, настройки тем/шрифтов, без сетки в mc, Finder/DragDrop SFTP ===

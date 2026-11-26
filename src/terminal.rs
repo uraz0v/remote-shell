@@ -1,26 +1,75 @@
-// === START: [2026-11-27] Полноценный эмулятор терминала на базе vt100 с палитрой Termius Pro ===
+// === START: [2026-11-27] Эмулятор vt100 с поддержкой тем оформления (PureBlack, DarkPro, Dracula, Solarized, Gruvbox) ===
+use crate::profile::TerminalTheme;
 use egui::Color32;
 use std::sync::{Arc, Mutex};
 use vt100::{Color as VtColor, Parser};
 
-/// Базовый цвет фона и текста в стиле Termius Pro
-pub const TERM_BG_COLOR: Color32 = Color32::from_rgb(10, 12, 16);
-pub const TERM_FG_COLOR: Color32 = Color32::from_rgb(230, 237, 243);
-pub const TERM_CURSOR_COLOR: Color32 = Color32::from_rgb(220, 225, 235);
-pub const TERM_SELECTION_BG: Color32 = Color32::from_rgba_premultiplied(59, 130, 246, 100);
+#[derive(Clone, Copy)]
+pub struct ThemePalette {
+    pub bg: Color32,
+    pub fg: Color32,
+    pub cursor: Color32,
+    pub selection: Color32,
+    pub ui_panel_bg: Color32,
+    pub ui_bar_bg: Color32,
+}
+
+pub fn get_theme_palette(theme: TerminalTheme) -> ThemePalette {
+    match theme {
+        TerminalTheme::PureBlack => ThemePalette {
+            bg: Color32::from_rgb(0, 0, 0),
+            fg: Color32::from_rgb(245, 248, 250),
+            cursor: Color32::from_rgb(240, 244, 248),
+            selection: Color32::from_rgba_premultiplied(59, 130, 246, 110),
+            ui_panel_bg: Color32::from_rgb(10, 11, 14),
+            ui_bar_bg: Color32::from_rgb(14, 16, 20),
+        },
+        TerminalTheme::DarkPro => ThemePalette {
+            bg: Color32::from_rgb(10, 12, 16),
+            fg: Color32::from_rgb(230, 237, 243),
+            cursor: Color32::from_rgb(220, 225, 235),
+            selection: Color32::from_rgba_premultiplied(59, 130, 246, 100),
+            ui_panel_bg: Color32::from_rgb(18, 21, 28),
+            ui_bar_bg: Color32::from_rgb(22, 26, 35),
+        },
+        TerminalTheme::Dracula => ThemePalette {
+            bg: Color32::from_rgb(40, 42, 54),
+            fg: Color32::from_rgb(248, 248, 242),
+            cursor: Color32::from_rgb(248, 248, 242),
+            selection: Color32::from_rgba_premultiplied(68, 71, 90, 180),
+            ui_panel_bg: Color32::from_rgb(33, 34, 44),
+            ui_bar_bg: Color32::from_rgb(28, 29, 38),
+        },
+        TerminalTheme::SolarizedDark => ThemePalette {
+            bg: Color32::from_rgb(0, 43, 54),
+            fg: Color32::from_rgb(238, 232, 213),
+            cursor: Color32::from_rgb(147, 161, 161),
+            selection: Color32::from_rgba_premultiplied(7, 54, 66, 180),
+            ui_panel_bg: Color32::from_rgb(0, 35, 44),
+            ui_bar_bg: Color32::from_rgb(0, 30, 38),
+        },
+        TerminalTheme::GruvboxDark => ThemePalette {
+            bg: Color32::from_rgb(29, 32, 33),
+            fg: Color32::from_rgb(235, 219, 178),
+            cursor: Color32::from_rgb(235, 219, 178),
+            selection: Color32::from_rgba_premultiplied(80, 73, 69, 180),
+            ui_panel_bg: Color32::from_rgb(24, 26, 27),
+            ui_bar_bg: Color32::from_rgb(20, 22, 23),
+        },
+    }
+}
 
 /// Конвертация цвета vt100 в сочный RGB цвет
-pub fn vt_color_to_egui(color: VtColor, is_fg: bool, is_bold: bool) -> Color32 {
+pub fn vt_color_to_egui(color: VtColor, is_fg: bool, is_bold: bool, palette: &ThemePalette) -> Color32 {
     match color {
         VtColor::Default => {
             if is_fg {
-                TERM_FG_COLOR
+                palette.fg
             } else {
-                TERM_BG_COLOR
+                palette.bg
             }
         }
         VtColor::Idx(idx) => {
-            // Если bold и стандартный цвет (0..7), делаем яркий вариант (8..15)
             let effective_idx = if is_fg && is_bold && idx < 8 {
                 idx + 8
             } else {
@@ -32,10 +81,9 @@ pub fn vt_color_to_egui(color: VtColor, is_fg: bool, is_bold: bool) -> Color32 {
     }
 }
 
-/// Палитра ANSI 256 цветов с яркой базовой 16-цветной схемой (Termius Pro / Dark)
+/// Палитра ANSI 256 цветов с яркой базовой 16-цветной схемой
 fn ansi_256_to_rgb(idx: u8) -> Color32 {
     match idx {
-        // Стандартные 8 цветов (насыщенные, читаемые)
         0 => Color32::from_rgb(18, 20, 26),     // Black
         1 => Color32::from_rgb(239, 68, 68),    // Red
         2 => Color32::from_rgb(34, 197, 94),    // Green
@@ -43,10 +91,9 @@ fn ansi_256_to_rgb(idx: u8) -> Color32 {
         4 => Color32::from_rgb(59, 130, 246),   // Blue (папки в mc и ls)
         5 => Color32::from_rgb(192, 132, 252),  // Magenta
         6 => Color32::from_rgb(6, 182, 212),    // Cyan
-        7 => Color32::from_rgb(226, 232, 240),  // White
+        7 => Color32::from_rgb(238, 242, 246),  // White
 
-        // Яркие 8 цветов
-        8 => Color32::from_rgb(100, 116, 139),  // Bright Black (Gray)
+        8 => Color32::from_rgb(100, 116, 139),  // Bright Black
         9 => Color32::from_rgb(248, 113, 113),  // Bright Red
         10 => Color32::from_rgb(74, 222, 128),  // Bright Green
         11 => Color32::from_rgb(250, 204, 21),  // Bright Yellow
@@ -55,7 +102,6 @@ fn ansi_256_to_rgb(idx: u8) -> Color32 {
         14 => Color32::from_rgb(34, 211, 238),  // Bright Cyan
         15 => Color32::from_rgb(255, 255, 255), // Bright White
 
-        // 216-цветной куб (16..231)
         16..=231 => {
             let n = idx - 16;
             let r = (n / 36) % 6;
@@ -65,7 +111,6 @@ fn ansi_256_to_rgb(idx: u8) -> Color32 {
             Color32::from_rgb(conv(r), conv(g), conv(b))
         }
 
-        // Оттенки серого (232..255)
         232..=255 => {
             let v = 8 + (idx - 232) * 10;
             Color32::from_rgb(v, v, v)
@@ -111,7 +156,6 @@ impl SharedTerminal {
         }
     }
 
-    /// Извлечение выделенного текста (координаты: (row, col))
     pub fn get_selected_text(&self, start: (usize, usize), end: (usize, usize)) -> String {
         let Ok(parser) = self.parser.lock() else {
             return String::new();
@@ -137,9 +181,7 @@ impl SharedTerminal {
                     if text.is_empty() {
                         line_str.push(' ');
                     } else {
-// === START: [2026-11-27] Исправление заимствования &text в get_selected_text ===
-                    line_str.push_str(&text);
-// === END: [2026-11-27] Исправление заимствования &text в get_selected_text ===
+                        line_str.push_str(&text);
                     }
                 }
             }
@@ -151,4 +193,4 @@ impl SharedTerminal {
         out
     }
 }
-// === END: [2026-11-27] Полноценный эмулятор терминала на базе vt100 с палитрой Termius Pro ===
+// === END: [2026-11-27] Эмулятор vt100 с поддержкой тем оформления (PureBlack, DarkPro, Dracula, Solarized, Gruvbox) ===
