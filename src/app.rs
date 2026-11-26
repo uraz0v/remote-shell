@@ -19,10 +19,217 @@ pub enum SettingsTab {
     Profiles,
 }
 
+// === START: [2026-11-27] Поддержка Split Panes (SplitNode, Tab) и рассылки команд (BroadcastMode) ===
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BroadcastMode {
+    Off,
+    All,
+    Selected,
+}
+
+#[derive(Clone)]
+pub enum SplitNode {
+    Leaf(usize),
+    Split {
+        horizontal: bool,
+        ratio: f32,
+        first: Box<SplitNode>,
+        second: Box<SplitNode>,
+    },
+}
+
+impl SplitNode {
+    fn split_leaf(&mut self, target: usize, new_idx: usize, horizontal: bool) -> bool {
+        match self {
+            SplitNode::Leaf(idx) if *idx == target => {
+                *self = SplitNode::Split {
+                    horizontal,
+                    ratio: 0.5,
+                    first: Box::new(SplitNode::Leaf(target)),
+                    second: Box::new(SplitNode::Leaf(new_idx)),
+                };
+                true
+            }
+            SplitNode::Leaf(_) => false,
+            SplitNode::Split { first, second, .. } => {
+                first.split_leaf(target, new_idx, horizontal)
+                    || second.split_leaf(target, new_idx, horizontal)
+            }
+        }
+    }
+
+    fn remove_leaf(self, target: usize) -> Option<SplitNode> {
+        match self {
+            SplitNode::Leaf(idx) => {
+                if idx == target {
+                    None
+                } else if idx > target {
+                    Some(SplitNode::Leaf(idx - 1))
+                } else {
+                    Some(SplitNode::Leaf(idx))
+                }
+            }
+            SplitNode::Split {
+                horizontal,
+                ratio,
+                first,
+                second,
+            } => {
+                let f = first.remove_leaf(target);
+                let s = second.remove_leaf(target);
+                match (f, s) {
+                    (None, None) => None,
+                    (Some(node), None) | (None, Some(node)) => Some(node),
+                    (Some(nf), Some(ns)) => Some(SplitNode::Split {
+                        horizontal,
+                        ratio,
+                        first: Box::new(nf),
+                        second: Box::new(ns),
+                    }),
+                }
+            }
+        }
+    }
+}
+
+pub struct Tab {
+    pub title: String,
+    pub panes: Vec<Session>,
+    pub layout: SplitNode,
+    pub active_pane: usize,
+    pub broadcast_mode: BroadcastMode,
+    pub broadcast_targets: HashSet<usize>,
+}
+
+impl Tab {
+    pub fn from_session(s: Session) -> Self {
+        let title = s.title.clone();
+        Self {
+            title,
+            panes: vec![s],
+            layout: SplitNode::Leaf(0),
+            active_pane: 0,
+            broadcast_mode: BroadcastMode::Off,
+            broadcast_targets: HashSet::new(),
+        }
+    }
+
+    pub fn active_session(&self) -> Option<&Session> {
+        self.panes.get(self.active_pane)
+    }
+
+    pub fn active_session_mut(&mut self) -> Option<&mut Session> {
+        self.panes.get_mut(self.active_pane)
+    }
+
+    pub fn split_active(&mut self, horizontal: bool, new_s: Session) {
+        let new_idx = self.panes.len();
+        self.panes.push(new_s);
+        if !self.layout.split_leaf(self.active_pane, new_idx, horizontal) {
+            self.layout = SplitNode::Leaf(0);
+        }
+        self.active_pane = new_idx;
+    }
+
+    pub fn close_pane(&mut self, idx: usize) -> bool {
+        if idx >= self.panes.len() {
+            return self.panes.is_empty();
+        }
+        self.panes.remove(idx);
+        if self.panes.is_empty() {
+            return true;
+        }
+        let old_layout = std::mem::replace(&mut self.layout, SplitNode::Leaf(0));
+        self.layout = old_layout.remove_leaf(idx).unwrap_or(SplitNode::Leaf(0));
+
+        let mut new_targets = HashSet::new();
+        for &t in &self.broadcast_targets {
+            if t < idx {
+                new_targets.insert(t);
+            } else if t > idx {
+                new_targets.insert(t - 1);
+            }
+        }
+        self.broadcast_targets = new_targets;
+
+        if self.active_pane >= self.panes.len() {
+            self.active_pane = self.panes.len() - 1;
+        } else if self.active_pane > idx {
+            self.active_pane -= 1;
+        }
+        false
+    }
+
+    pub fn target_pane_indices(&self) -> Vec<usize> {
+        match self.broadcast_mode {
+            BroadcastMode::Off => vec![self.active_pane],
+            BroadcastMode::All => (0..self.panes.len()).collect(),
+            BroadcastMode::Selected => {
+                let mut v: Vec<usize> = self
+                    .broadcast_targets
+                    .iter()
+                    .copied()
+                    .filter(|&i| i < self.panes.len())
+                    .collect();
+                if !v.contains(&self.active_pane) && self.active_pane < self.panes.len() {
+                    v.push(self.active_pane);
+                }
+                v.sort_unstable();
+                v
+            }
+        }
+    }
+
+    pub fn send_input_targets(&mut self, data: &[u8]) {
+        for idx in self.target_pane_indices() {
+            if let Some(p) = self.panes.get_mut(idx) {
+                p.send_input(data);
+            }
+        }
+    }
+
+    pub fn send_paste_targets(&mut self, text: &str) {
+        for idx in self.target_pane_indices() {
+            if let Some(p) = self.panes.get(idx) {
+                p.send_paste_safe(text);
+            }
+        }
+    }
+
+    pub fn has_unread(&self) -> bool {
+        self.panes.iter().any(|p| p.has_unread)
+    }
+
+    pub fn max_progress(&self) -> Option<f32> {
+        self.panes
+            .iter()
+            .filter_map(|p| p.terminal.current_progress())
+            .reduce(f32::max)
+    }
+
+    pub fn any_notify(&self) -> bool {
+        self.panes.iter().any(|p| p.notify_on_finish)
+    }
+
+    pub fn set_all_notify(&mut self, val: bool) {
+        for p in &mut self.panes {
+            p.notify_on_finish = val;
+        }
+    }
+
+    pub fn poll_all(&mut self, is_tab_active: bool, notify_output_lines: usize) {
+        for (idx, p) in self.panes.iter_mut().enumerate() {
+            p.poll_activity_and_notify(is_tab_active && idx == self.active_pane, notify_output_lines);
+        }
+    }
+}
+// === END: [2026-11-27] Поддержка Split Panes (SplitNode, Tab) и рассылки команд (BroadcastMode) ===
+
 pub struct SshApp {
     pub profile_store: ProfileStore,
-    pub sessions: Vec<Session>,
+    pub tabs: Vec<Tab>,
     pub active_tab_index: usize,
+    pub pending_split: Option<bool>,
 
 // === START: [2026-11-27] Поле dragging_tab_index для плавного перетаскивания вкладок ===
     // Переименование и перетаскивание вкладок
@@ -85,8 +292,9 @@ impl SshApp {
 
         let mut app = Self {
             profile_store: store,
-            sessions: Vec::new(),
+            tabs: Vec::new(),
             active_tab_index: 0,
+            pending_split: None,
             renaming_tab_index: None,
             renaming_tab_buf: String::new(),
             renaming_just_started: false,
@@ -143,17 +351,17 @@ impl SshApp {
                         preview.push_str("--- [Новая сессия] ---\x1b[0m\r\n");
                         sess.terminal.write_bytes(preview.as_bytes());
                     }
-                    app.sessions.push(sess);
+                    app.tabs.push(Tab::from_session(sess));
                 }
             }
-            if !app.sessions.is_empty() {
-                app.active_tab_index = saved_active.min(app.sessions.len() - 1);
+            if !app.tabs.is_empty() {
+                app.active_tab_index = saved_active.min(app.tabs.len() - 1);
             }
         }
 
-        if app.sessions.is_empty() {
+        if app.tabs.is_empty() {
             if let Ok(sess) = Session::new_local(120, 36) {
-                app.sessions.push(sess);
+                app.tabs.push(Tab::from_session(sess));
             }
         }
 
@@ -310,7 +518,7 @@ impl SshApp {
                 Key::Num6, Key::Num7, Key::Num8, Key::Num9,
             ];
             for (idx, &k) in digit_keys.iter().enumerate() {
-                if input.key_pressed(k) && idx < self.sessions.len() {
+                if input.key_pressed(k) && idx < self.tabs.len() {
                     self.active_tab_index = idx;
                     self.clear_selection();
                 }
@@ -320,15 +528,48 @@ impl SshApp {
                 self.open_local_tab();
             }
 
+// === START: [2026-11-27] Горячие клавиши сплита (Cmd+D / Cmd+Shift+D) и переключения панелей (Cmd+]/[) ===
+            if input.key_pressed(Key::D) {
+                if self.tabs.is_empty() {
+                    self.pending_split = None;
+                } else {
+                    self.pending_split = Some(!input.modifiers.shift);
+                }
+                self.open_quick_connect();
+            }
+
+            if input.key_pressed(Key::CloseBracket) {
+                if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
+                    if tab.panes.len() > 1 {
+                        tab.active_pane = (tab.active_pane + 1) % tab.panes.len();
+                        self.clear_selection();
+                    }
+                }
+            }
+            if input.key_pressed(Key::OpenBracket) {
+                if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
+                    if tab.panes.len() > 1 {
+                        tab.active_pane = if tab.active_pane == 0 {
+                            tab.panes.len() - 1
+                        } else {
+                            tab.active_pane - 1
+                        };
+                        self.clear_selection();
+                    }
+                }
+            }
+// === END: [2026-11-27] Горячие клавиши сплита (Cmd+D / Cmd+Shift+D) и переключения панелей (Cmd+]/[) ===
+
 // === START: [2026-11-27] Вызов open_quick_connect по Cmd+E ===
             if input.key_pressed(Key::E) {
+                self.pending_split = None;
                 self.open_quick_connect();
             }
 // === END: [2026-11-27] Вызов open_quick_connect по Cmd+E ===
 
 // === START: [2026-11-27] Поддержка Event::Copy, Cmd+Shift+Arrows (порядок вкладок) и copy_text ===
-            if input.key_pressed(Key::W) && !self.sessions.is_empty() {
-                self.close_current_tab();
+            if input.key_pressed(Key::W) && !self.tabs.is_empty() {
+                self.close_active_pane_or_tab();
             }
 
             if input.key_pressed(Key::C) {
@@ -336,15 +577,15 @@ impl SshApp {
             }
 
             if input.modifiers.shift && input.key_pressed(Key::ArrowLeft) && self.active_tab_index > 0 {
-                self.sessions.swap(self.active_tab_index, self.active_tab_index - 1);
+                self.tabs.swap(self.active_tab_index, self.active_tab_index - 1);
                 self.active_tab_index -= 1;
                 self.save_tabs_state();
             }
             if input.modifiers.shift
                 && input.key_pressed(Key::ArrowRight)
-                && self.active_tab_index + 1 < self.sessions.len()
+                && self.active_tab_index + 1 < self.tabs.len()
             {
-                self.sessions.swap(self.active_tab_index, self.active_tab_index + 1);
+                self.tabs.swap(self.active_tab_index, self.active_tab_index + 1);
                 self.active_tab_index += 1;
                 self.save_tabs_state();
             }
@@ -365,29 +606,56 @@ impl SshApp {
     }
 // === END: [2026-11-27] Поддержка Event::Copy, Cmd+Shift+Arrows (порядок вкладок) и copy_text ===
 
-// === START: [2026-11-27] Автосохранение списка вкладок при открытии и закрытии ===
+// === START: [2026-11-27] Автосохранение списка вкладок и операции сплита/закрытия панелей ===
     fn open_local_tab(&mut self) {
         if let Ok(mut s) = Session::new_local(120, 36) {
             s.title = "local".to_string();
-            self.sessions.push(s);
-            self.active_tab_index = self.sessions.len().saturating_sub(1);
+            self.tabs.push(Tab::from_session(s));
+            self.active_tab_index = self.tabs.len().saturating_sub(1);
             self.clear_selection();
             self.save_tabs_state();
         }
     }
 
-    fn close_current_tab(&mut self) {
-        if self.sessions.is_empty() {
+    fn split_active_with_local(&mut self, horizontal: bool) {
+        if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
+            if let Ok(mut s) = Session::new_local(120, 36) {
+                s.title = "local".to_string();
+                tab.split_active(horizontal, s);
+                self.clear_selection();
+            }
+        }
+    }
+
+    fn close_active_pane_or_tab(&mut self) {
+        if self.tabs.is_empty() {
             return;
         }
-        self.sessions.remove(self.active_tab_index);
-        if self.active_tab_index >= self.sessions.len() && !self.sessions.is_empty() {
-            self.active_tab_index = self.sessions.len() - 1;
+        let close_tab = if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
+            let idx = tab.active_pane;
+            tab.close_pane(idx)
+        } else {
+            false
+        };
+        if close_tab {
+            self.close_current_tab();
+        } else {
+            self.clear_selection();
+        }
+    }
+
+    fn close_current_tab(&mut self) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        self.tabs.remove(self.active_tab_index);
+        if self.active_tab_index >= self.tabs.len() && !self.tabs.is_empty() {
+            self.active_tab_index = self.tabs.len() - 1;
         }
         self.clear_selection();
         self.save_tabs_state();
     }
-// === END: [2026-11-27] Автосохранение списка вкладок при открытии и закрытии ===
+// === END: [2026-11-27] Автосохранение списка вкладок и операции сплита/закрытия панелей ===
 
     fn clear_selection(&mut self) {
         self.selection_start = None;
@@ -398,12 +666,14 @@ impl SshApp {
 // === START: [2026-11-27] Надёжное копирование выделения через ctx.copy_text и arboard ===
     fn copy_selection_to_clipboard(&self, ctx: &egui::Context) {
         if let (Some(start), Some(end)) = (self.selection_start, self.selection_end) {
-            if let Some(session) = self.sessions.get(self.active_tab_index) {
-                let text = session.terminal.get_selected_text(start, end);
-                if !text.is_empty() {
-                    ctx.copy_text(text.clone());
-                    if let Ok(mut cb) = arboard::Clipboard::new() {
-                        let _ = cb.set_text(text);
+            if let Some(tab) = self.tabs.get(self.active_tab_index) {
+                if let Some(session) = tab.active_session() {
+                    let text = session.terminal.get_selected_text(start, end);
+                    if !text.is_empty() {
+                        ctx.copy_text(text.clone());
+                        if let Ok(mut cb) = arboard::Clipboard::new() {
+                            let _ = cb.set_text(text);
+                        }
                     }
                 }
             }
@@ -415,9 +685,19 @@ impl SshApp {
         if !self.quick_connect_password.is_empty() {
             profile.session_password = Some(self.quick_connect_password.clone());
         }
+        let split_dir = self.pending_split.take();
         if let Ok(s) = Session::new_ssh(profile, 120, 36) {
-            self.sessions.push(s);
-            self.active_tab_index = self.sessions.len().saturating_sub(1);
+            if let Some(horizontal) = split_dir {
+                if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
+                    tab.split_active(horizontal, s);
+                } else {
+                    self.tabs.push(Tab::from_session(s));
+                    self.active_tab_index = self.tabs.len().saturating_sub(1);
+                }
+            } else {
+                self.tabs.push(Tab::from_session(s));
+                self.active_tab_index = self.tabs.len().saturating_sub(1);
+            }
             self.clear_selection();
         }
 // === START: [2026-11-27] Автосохранение списка вкладок при SSH подключении ===
@@ -569,7 +849,17 @@ impl SshApp {
     }
 // === START: [2026-11-27] Сохранение открытых вкладок и их истории при выходе и в работе ===
     fn save_tabs_state(&mut self) {
-        self.profile_store.saved_tabs = self.sessions.iter().map(|s| s.to_saved_tab()).collect();
+        self.profile_store.saved_tabs = self
+            .tabs
+            .iter()
+            .filter_map(|t| {
+                t.active_session().map(|s| {
+                    let mut st = s.to_saved_tab();
+                    st.title = t.title.clone();
+                    st
+                })
+            })
+            .collect();
         self.profile_store.saved_active_tab = self.active_tab_index;
         let _ = self.profile_store.save();
     }
@@ -584,12 +874,12 @@ impl eframe::App for SshApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.apply_ui_visuals(ctx);
 // === START: [2026-11-27] Масштаб интерфейса относительно нативного Retina DPI ===
-// === START: [2026-11-27] Опрос активности и уведомлений для всех вкладок ===
-        for i in 0..self.sessions.len() {
+// === START: [2026-11-27] Опрос активности и уведомлений для всех вкладок и панелей ===
+        for i in 0..self.tabs.len() {
             let is_active = i == self.active_tab_index;
-            self.sessions[i].poll_activity_and_notify(is_active, self.profile_store.notify_output_lines);
+            self.tabs[i].poll_all(is_active, self.profile_store.notify_output_lines);
         }
-// === END: [2026-11-27] Опрос активности и уведомлений для всех вкладок ===
+// === END: [2026-11-27] Опрос активности и уведомлений для всех вкладок и панелей ===
 
         let native_ppp = ctx.native_pixels_per_point().unwrap_or(1.0);
         let target_ppp = native_ppp * self.profile_store.ui_scale;
@@ -621,7 +911,7 @@ impl eframe::App for SshApp {
         let wants_kb_elsewhere = ctx.wants_keyboard_input()
             && ctx.memory(|m| m.focused()) != Some(term_id);
 
-        if !modal_open && !wants_kb_elsewhere && !self.sessions.is_empty() {
+        if !modal_open && !wants_kb_elsewhere && !self.tabs.is_empty() {
             ctx.memory_mut(|m| {
                 m.request_focus(term_id);
                 m.set_focus_lock_filter(
@@ -653,7 +943,7 @@ impl eframe::App for SshApp {
                     let mut start_rename: Option<usize> = None;
                     let mut save_after_rename = false;
                     let mut tab_rects: Vec<(usize, Rect)> = Vec::new();
-                    let num_tabs = self.sessions.len();
+                    let num_tabs = self.tabs.len();
 
                     for i in 0..num_tabs {
                         let is_active = i == self.active_tab_index;
@@ -680,7 +970,7 @@ impl eframe::App for SshApp {
                             if enter || resp.lost_focus() {
                                 let new_name = self.renaming_tab_buf.trim().to_string();
                                 if !new_name.is_empty() {
-                                    self.sessions[i].title = new_name;
+                                    self.tabs[i].title = new_name;
                                     save_after_rename = true;
                                 }
                                 self.renaming_tab_index = None;
@@ -691,11 +981,17 @@ impl eframe::App for SshApp {
                             }
                         } else {
 // === START: [2026-11-27] Полоса прогресса сверху, подчёркивание активности снизу и настройка 🔔 в контекстном меню вкладки ===
-                            let notify_icon = if self.sessions[i].notify_on_finish { "🔔 " } else { "" };
-                            let label_text = format!("{}  {}{}", i + 1, notify_icon, self.sessions[i].title);
+                            let notify_icon = if self.tabs[i].any_notify() { "🔔 " } else { "" };
+                            let pane_badge = if self.tabs[i].panes.len() > 1 {
+                                format!(" [{}]", self.tabs[i].panes.len())
+                            } else {
+                                String::new()
+                            };
+                            let label_text = format!("{}  {}{}{}", i + 1, notify_icon, self.tabs[i].title, pane_badge);
+                            let unread = self.tabs[i].has_unread();
                             let rich = if is_active {
                                 RichText::new(label_text).color(Color32::WHITE).strong()
-                            } else if self.sessions[i].has_unread {
+                            } else if unread {
                                 RichText::new(label_text).color(Color32::from_rgb(226, 232, 240))
                             } else {
                                 RichText::new(label_text).color(Color32::from_rgb(155, 165, 180))
@@ -708,7 +1004,7 @@ impl eframe::App for SshApp {
                             tab_rects.push((i, t_rect));
 
                             // Полоса прогресса сверху над заголовком вкладки (как в Tabby)
-                            if let Some(pct) = self.sessions[i].terminal.current_progress() {
+                            if let Some(pct) = self.tabs[i].max_progress() {
                                 let p_rect = Rect::from_min_max(
                                     t_rect.min,
                                     Pos2::new(t_rect.min.x + t_rect.width() * pct.clamp(0.05, 1.0), t_rect.min.y + 2.5),
@@ -717,7 +1013,7 @@ impl eframe::App for SshApp {
                             }
 
                             // Подчёркивание снизу для новой активности в неактивной вкладке
-                            if self.sessions[i].has_unread && !is_active {
+                            if unread && !is_active {
                                 let u_rect = Rect::from_min_max(
                                     Pos2::new(t_rect.min.x, t_rect.max.y - 2.0),
                                     t_rect.max,
@@ -742,12 +1038,12 @@ impl eframe::App for SshApp {
                                     start_rename = Some(i);
                                     ui.close_menu();
                                 }
-                                let mut notify_val = self.sessions[i].notify_on_finish;
+                                let mut notify_val = self.tabs[i].any_notify();
                                 if ui
                                     .checkbox(&mut notify_val, "🔔 Уведомить о завершении команды")
                                     .changed()
                                 {
-                                    self.sessions[i].notify_on_finish = notify_val;
+                                    self.tabs[i].set_all_notify(notify_val);
                                 }
                                 ui.separator();
                                 if i > 0 && ui.button("◀ Сдвинуть влево (Cmd+Shift+←)").clicked() {
@@ -804,11 +1100,11 @@ impl eframe::App for SshApp {
 
                     if let Some(i) = start_rename {
                         self.renaming_tab_index = Some(i);
-                        self.renaming_tab_buf = self.sessions[i].title.clone();
+                        self.renaming_tab_buf = self.tabs[i].title.clone();
                         self.renaming_just_started = true;
                     }
                     if let Some((a, b)) = swap_tabs {
-                        self.sessions.swap(a, b);
+                        self.tabs.swap(a, b);
                         if self.active_tab_index == a {
                             self.active_tab_index = b;
                         } else if self.active_tab_index == b {
@@ -847,24 +1143,101 @@ impl eframe::App for SshApp {
 
                         ui.separator();
 
-                        // Кнопка SFTP Файлы для текущей SSH-сессии
-                        if let Some(sess) = self.sessions.get_mut(self.active_tab_index) {
-                            if sess.is_ssh() {
-                                let btn = if sess.sftp_open {
-                                    RichText::new("📁 Файлы").color(Color32::from_rgb(96, 165, 250)).strong()
-                                } else {
-                                    RichText::new("📁 Файлы").color(Color32::from_rgb(226, 232, 240))
-                                };
-// === START: [2026-11-27] Обновление кнопок Файлы (sftp_panel_gen) и Подключиться (open_quick_connect) ===
-                                if ui.button(btn).clicked() {
-                                    sess.sftp_open = !sess.sftp_open;
-                                    if sess.sftp_open {
-                                        self.sftp_panel_gen = self.sftp_panel_gen.wrapping_add(1);
-                                        sess.request_sftp_list("");
+                        // Кнопка SFTP Файлы для текущей активной панели
+                        if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
+                            if let Some(sess) = tab.active_session_mut() {
+                                if sess.is_ssh() {
+                                    let btn = if sess.sftp_open {
+                                        RichText::new("📁 Файлы").color(Color32::from_rgb(96, 165, 250)).strong()
+                                    } else {
+                                        RichText::new("📁 Файлы").color(Color32::from_rgb(226, 232, 240))
+                                    };
+                                    if ui.button(btn).clicked() {
+                                        sess.sftp_open = !sess.sftp_open;
+                                        if sess.sftp_open {
+                                            self.sftp_panel_gen = self.sftp_panel_gen.wrapping_add(1);
+                                            sess.request_sftp_list("");
+                                        }
                                     }
                                 }
                             }
                         }
+
+// === START: [2026-11-27] Кнопки Broadcast и Split в верхней панели ===
+                        if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
+                            if tab.panes.len() > 1 {
+                                let b_text = match tab.broadcast_mode {
+                                    BroadcastMode::Off => RichText::new("📡 Выкл")
+                                        .color(Color32::from_rgb(155, 165, 180)),
+                                    BroadcastMode::All => RichText::new(format!("📡 Все ({})", tab.panes.len()))
+                                        .color(Color32::from_rgb(251, 146, 60))
+                                        .strong(),
+                                    BroadcastMode::Selected => {
+                                        let cnt = tab.target_pane_indices().len();
+                                        RichText::new(format!("📡 Выбр ({}/{})", cnt, tab.panes.len()))
+                                            .color(Color32::from_rgb(250, 204, 21))
+                                            .strong()
+                                    }
+                                };
+                                ui.menu_button(b_text, |ui| {
+                                    if ui
+                                        .selectable_label(tab.broadcast_mode == BroadcastMode::Off, "Выкл (только активная)")
+                                        .clicked()
+                                    {
+                                        tab.broadcast_mode = BroadcastMode::Off;
+                                        ui.close_menu();
+                                    }
+                                    if ui
+                                        .selectable_label(tab.broadcast_mode == BroadcastMode::All, "📡 Во все панели вкладки")
+                                        .clicked()
+                                    {
+                                        tab.broadcast_mode = BroadcastMode::All;
+                                        ui.close_menu();
+                                    }
+                                    if ui
+                                        .selectable_label(tab.broadcast_mode == BroadcastMode::Selected, "📡 В выбранные панели:")
+                                        .clicked()
+                                    {
+                                        tab.broadcast_mode = BroadcastMode::Selected;
+                                    }
+                                    ui.separator();
+                                    for idx in 0..tab.panes.len() {
+                                        let mut checked = tab.broadcast_mode == BroadcastMode::All
+                                            || (tab.broadcast_mode == BroadcastMode::Selected
+                                                && (tab.broadcast_targets.contains(&idx) || idx == tab.active_pane));
+                                        let label = format!("[{}] {}", idx + 1, tab.panes[idx].title);
+                                        if ui.checkbox(&mut checked, label).changed() {
+                                            tab.broadcast_mode = BroadcastMode::Selected;
+                                            if checked {
+                                                tab.broadcast_targets.insert(idx);
+                                            } else {
+                                                tab.broadcast_targets.remove(&idx);
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                        }
+
+                        if !self.tabs.is_empty() {
+                            if ui
+                                .button("⬓")
+                                .on_hover_text("Разделить вниз (Cmd+Shift+D)")
+                                .clicked()
+                            {
+                                self.pending_split = Some(false);
+                                self.open_quick_connect();
+                            }
+                            if ui
+                                .button("◫")
+                                .on_hover_text("Разделить вправо (Cmd+D)")
+                                .clicked()
+                            {
+                                self.pending_split = Some(true);
+                                self.open_quick_connect();
+                            }
+                        }
+// === END: [2026-11-27] Кнопки Broadcast и Split в верхней панели ===
 
                         if ui
                             .button(
@@ -874,6 +1247,7 @@ impl eframe::App for SshApp {
                             .on_hover_text("Быстрое подключение (Cmd+E)")
                             .clicked()
                         {
+                            self.pending_split = None;
                             self.open_quick_connect();
                         }
 // === END: [2026-11-27] Обновление кнопок Файлы (sftp_panel_gen) и Подключиться (open_quick_connect) ===
@@ -1117,6 +1491,7 @@ impl eframe::App for SshApp {
 
                         if ui.button("Отмена (Esc)").clicked() || esc_pressed {
                             self.show_quick_connect = false;
+                            self.pending_split = None;
                             self.suppress_terminal_input_frames = 2;
                         }
                     });
@@ -1496,20 +1871,22 @@ impl eframe::App for SshApp {
         // Обработка Drag & Drop файлов и папок из Finder прямо в окно SSH-сессии
         let dropped_files = ctx.input(|i| i.raw.dropped_files.clone());
         if !dropped_files.is_empty() {
-            if let Some(session) = self.sessions.get_mut(self.active_tab_index) {
-                if session.is_ssh() {
-                    if !session.sftp_open {
-                        session.sftp_open = true;
-                        session.request_sftp_list("");
-                    }
-                    let cwd = session
-                        .sftp_state
-                        .lock()
-                        .map(|s| s.cwd.clone())
-                        .unwrap_or_else(|_| "/".to_string());
-                    let paths: Vec<_> = dropped_files.into_iter().filter_map(|df| df.path).collect();
-                    if !paths.is_empty() {
-                        session.request_sftp_upload_items(paths, cwd);
+            if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
+                if let Some(session) = tab.active_session_mut() {
+                    if session.is_ssh() {
+                        if !session.sftp_open {
+                            session.sftp_open = true;
+                            session.request_sftp_list("");
+                        }
+                        let cwd = session
+                            .sftp_state
+                            .lock()
+                            .map(|s| s.cwd.clone())
+                            .unwrap_or_else(|_| "/".to_string());
+                        let paths: Vec<_> = dropped_files.into_iter().filter_map(|df| df.path).collect();
+                        if !paths.is_empty() {
+                            session.request_sftp_upload_items(paths, cwd);
+                        }
                     }
                 }
             }
@@ -1521,9 +1898,14 @@ impl eframe::App for SshApp {
         let mut is_selecting = self.is_selecting;
         let suppress_input = self.suppress_terminal_input_frames > 0;
 
-        if let Some(session) = self.sessions.get_mut(self.active_tab_index) {
-            // Боковая SFTP-панель в стиле Tabby (столбцы: чекбокс, иконка+имя, размер, время, права, скачивание)
-// === START: [2026-11-27] Автоширина SFTP-панели по содержимому с разумным пределом и сбросом через sftp_panel_gen ===
+        let mut close_tab_after = false;
+        let mut split_local_after: Option<bool> = None;
+        let mut split_ssh_after: Option<bool> = None;
+        let mut dup_ssh_after: Option<(Profile, bool)> = None;
+
+        if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
+            // Боковая SFTP-панель для активной панели вкладки
+            if let Some(session) = tab.active_session_mut() {
             if session.sftp_open {
                 let mut navigate_to: Option<String> = None;
                 let mut download_items: Vec<(String, String, bool)> = Vec::new();
@@ -1825,306 +2207,98 @@ impl eframe::App for SshApp {
                     }
                 }
             }
+            } // end active_session_mut (SFTP)
 // === END: [2026-11-27] Обновлённый Drag & Drop (файлы и папки) и SFTP-менеджер в стиле Tabby с прогрессом и таблицей ===
 
-            // Центральная область терминала
-            let frame = egui::Frame::none().fill(palette.bg).inner_margin(6.0);
-
+// === START: [2026-11-27] Отрисовка Split-дерева панелей терминала и рассылка ввода (Broadcast) ===
+            let frame = egui::Frame::none().fill(palette.bg).inner_margin(4.0);
             egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-                let avail = ui.available_size();
-                let font_id = FontId::monospace(font_size);
+                let full_rect = ui.available_rect_before_wrap();
+                let mut focus_pane: Option<usize> = None;
+                let mut close_pane_idx: Option<usize> = None;
+                let mut toggle_bcast_idx: Option<usize> = None;
+                let mut pending_input: Vec<u8> = Vec::new();
+                let mut pending_paste: Option<String> = None;
 
-                let (char_w, line_h) = ui.fonts(|f| {
-                    let glyph_w = f.glyph_width(&font_id, 'W');
-                    let row_h = f.row_height(&font_id);
-                    (glyph_w.max(6.0), (row_h * 1.15).max(12.0))
-                });
+                let mut ctx_bundle = PaneRenderCtx {
+                    ctx,
+                    font_size,
+                    palette: &palette,
+                    modal_open,
+                    wants_kb_elsewhere,
+                    suppress_input,
+                    term_id,
+                    sel_start: &mut sel_start,
+                    sel_end: &mut sel_end,
+                    is_selecting: &mut is_selecting,
+                    focus_pane: &mut focus_pane,
+                    close_pane_idx: &mut close_pane_idx,
+                    toggle_bcast_idx: &mut toggle_bcast_idx,
+                    split_local_req: &mut split_local_after,
+                    split_ssh_req: &mut split_ssh_after,
+                    dup_ssh_req: &mut dup_ssh_after,
+                    pending_input: &mut pending_input,
+                    pending_paste: &mut pending_paste,
+                };
 
-                let cols = ((avail.x / char_w).floor() as u16).max(20);
-                let rows = ((avail.y / line_h).floor() as u16).max(5);
+                render_split_node(
+                    ui,
+                    &mut tab.layout,
+                    &mut tab.panes,
+                    tab.active_pane,
+                    tab.broadcast_mode,
+                    &tab.broadcast_targets,
+                    full_rect,
+                    "split_root",
+                    &mut ctx_bundle,
+                );
 
-                session.resize(cols, rows);
-
-// === START: [2026-11-27] Контекстное меню копирования/вставки в терминале и безопасный сброс выделения ===
-                let rect = ui.available_rect_before_wrap();
-                let response = ui.interact(rect, term_id, Sense::click_and_drag());
-
-                if !modal_open && response.clicked() {
-                    response.request_focus();
+                if !pending_input.is_empty() {
+                    tab.send_input_targets(&pending_input);
                 }
-
-                if let Some(pointer_pos) = response.interact_pointer_pos() {
-                    let rel_x = (pointer_pos.x - rect.min.x).max(0.0);
-                    let rel_y = (pointer_pos.y - rect.min.y).max(0.0);
-                    let c = ((rel_x / char_w).floor() as usize).min(cols as usize - 1);
-                    let r = ((rel_y / line_h).floor() as usize).min(rows as usize - 1);
-
-                    if response.drag_started() {
-                        sel_start = Some((r, c));
-                        sel_end = Some((r, c));
-                        is_selecting = true;
-                    } else if response.dragged() && is_selecting {
-                        sel_end = Some((r, c));
-                    } else if response.clicked() {
+                if let Some(text) = pending_paste {
+                    tab.send_paste_targets(&text);
+                }
+                if let Some(idx) = focus_pane {
+                    if idx != tab.active_pane && idx < tab.panes.len() {
+                        tab.active_pane = idx;
                         sel_start = None;
                         sel_end = None;
                         is_selecting = false;
                     }
                 }
-                if response.drag_stopped() {
-                    is_selecting = false;
-                }
-
-                let mut ctx_copy = false;
-                let mut ctx_paste = false;
-                response.context_menu(|ui| {
-                    if ui
-                        .add_enabled(sel_start.is_some(), egui::Button::new("📋 Копировать (Cmd+C)"))
-                        .clicked()
-                    {
-                        ctx_copy = true;
-                        ui.close_menu();
-                    }
-                    if ui.button("📥 Вставить (Cmd+V)").clicked() {
-                        ctx_paste = true;
-                        ui.close_menu();
-                    }
-                });
-                if ctx_copy {
-                    if let (Some(s), Some(e)) = (sel_start, sel_end) {
-                        let text = session.terminal.get_selected_text(s, e);
-                        if !text.is_empty() {
-                            ctx.copy_text(text.clone());
-                            if let Ok(mut cb) = arboard::Clipboard::new() {
-                                let _ = cb.set_text(text);
+                if let Some(idx) = toggle_bcast_idx {
+                    match tab.broadcast_mode {
+                        BroadcastMode::Off => {
+                            tab.broadcast_mode = BroadcastMode::Selected;
+                            tab.broadcast_targets.insert(idx);
+                        }
+                        BroadcastMode::All => {
+                            tab.broadcast_mode = BroadcastMode::Selected;
+                            tab.broadcast_targets.clear();
+                            for i in 0..tab.panes.len() {
+                                if i != idx {
+                                    tab.broadcast_targets.insert(i);
+                                }
                             }
                         }
-                    }
-                }
-                if ctx_paste {
-                    if let Ok(mut cb) = arboard::Clipboard::new() {
-                        if let Ok(text) = cb.get_text() {
-                            session.send_paste_safe(&text);
-                        }
-                    }
-                }
-// === END: [2026-11-27] Контекстное меню копирования/вставки в терминале и безопасный сброс выделения ===
-
-                let app_cursor = session
-                    .terminal
-                    .parser
-                    .lock()
-                    .map(|p| p.screen().application_cursor())
-                    .unwrap_or(false);
-
-// === START: [2026-11-27] Проверка wants_kb_elsewhere перед перехватом ввода терминала ===
-                if !modal_open && !wants_kb_elsewhere && !suppress_input {
-// === END: [2026-11-27] Проверка wants_kb_elsewhere перед перехватом ввода терминала ===
-                    let mut input_bytes = Vec::new();
-                    ctx.input(|i| {
-                        for event in &i.events {
-                            match event {
-                                egui::Event::Paste(text) => {
-                                    session.send_paste_safe(text);
-                                }
-                                egui::Event::Text(text) => {
-                                    if !i.modifiers.command && !i.modifiers.ctrl && !i.modifiers.mac_cmd {
-                                        input_bytes.extend_from_slice(text.as_bytes());
-                                    }
-                                }
-                                egui::Event::Key {
-                                    key,
-                                    pressed: true,
-                                    modifiers,
-                                    ..
-                                } => {
-                                    if modifiers.ctrl && !modifiers.mac_cmd {
-                                        if let Some(ctrl_byte) = key_to_ctrl_byte(*key) {
-                                            input_bytes.push(ctrl_byte);
-                                            continue;
-                                        }
-                                    }
-                                    if modifiers.mac_cmd || modifiers.command {
-                                        continue;
-                                    }
-
-                                    let is_alt = modifiers.alt;
-                                    match key {
-                                        Key::Enter => input_bytes.push(b'\r'),
-                                        Key::Backspace => input_bytes.push(0x7f),
-                                        Key::Tab => input_bytes.push(b'\t'),
-                                        Key::Escape => input_bytes.push(0x1b),
-                                        Key::ArrowUp => input_bytes.extend_from_slice(if app_cursor {
-                                            b"\x1bOA"
-                                        } else {
-                                            b"\x1b[A"
-                                        }),
-                                        Key::ArrowDown => input_bytes.extend_from_slice(if app_cursor {
-                                            b"\x1bOB"
-                                        } else {
-                                            b"\x1b[B"
-                                        }),
-                                        Key::ArrowRight => {
-                                            if is_alt {
-                                                input_bytes.extend_from_slice(b"\x1bf");
-                                            } else {
-                                                input_bytes.extend_from_slice(if app_cursor {
-                                                    b"\x1bOC"
-                                                } else {
-                                                    b"\x1b[C"
-                                                });
-                                            }
-                                        }
-                                        Key::ArrowLeft => {
-                                            if is_alt {
-                                                input_bytes.extend_from_slice(b"\x1bb");
-                                            } else {
-                                                input_bytes.extend_from_slice(if app_cursor {
-                                                    b"\x1bOD"
-                                                } else {
-                                                    b"\x1b[D"
-                                                });
-                                            }
-                                        }
-                                        Key::Home => input_bytes.extend_from_slice(b"\x1b[H"),
-                                        Key::End => input_bytes.extend_from_slice(b"\x1b[F"),
-                                        Key::PageUp => input_bytes.extend_from_slice(b"\x1b[5~"),
-                                        Key::PageDown => input_bytes.extend_from_slice(b"\x1b[6~"),
-                                        Key::Delete => input_bytes.extend_from_slice(b"\x1b[3~"),
-                                        Key::F1 => input_bytes.extend_from_slice(b"\x1bOP"),
-                                        Key::F2 => input_bytes.extend_from_slice(b"\x1bOQ"),
-                                        Key::F3 => input_bytes.extend_from_slice(b"\x1bOR"),
-                                        Key::F4 => input_bytes.extend_from_slice(b"\x1bOS"),
-                                        Key::F5 => input_bytes.extend_from_slice(b"\x1b[15~"),
-                                        Key::F6 => input_bytes.extend_from_slice(b"\x1b[17~"),
-                                        Key::F7 => input_bytes.extend_from_slice(b"\x1b[18~"),
-                                        Key::F8 => input_bytes.extend_from_slice(b"\x1b[19~"),
-                                        Key::F9 => input_bytes.extend_from_slice(b"\x1b[20~"),
-                                        Key::F10 => input_bytes.extend_from_slice(b"\x1b[21~"),
-                                        Key::F11 => input_bytes.extend_from_slice(b"\x1b[23~"),
-                                        Key::F12 => input_bytes.extend_from_slice(b"\x1b[24~"),
-                                        _ => {}
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    });
-
-                    if !input_bytes.is_empty() {
-                        session.send_input(&input_bytes);
-                    }
-                }
-
-                // Отрисовка сетки терминала на Painter без субпиксельной сетки
-                let painter = ui.painter_at(rect);
-                if let Ok(parser) = session.terminal.parser.lock() {
-                    let screen = parser.screen();
-                    let (cur_row, cur_col) = screen.cursor_position();
-                    let hide_cursor = screen.hide_cursor();
-
-                    let sel_range = match (sel_start, sel_end) {
-                        (Some(s), Some(e)) => Some(if s <= e { (s, e) } else { (e, s) }),
-                        _ => None,
-                    };
-
-// === START: [2026-11-27] Сплошная отрисовка фона строками (run-length merging) для 100% устранения сетки ===
-                    for r in 0..rows as usize {
-                        let y = rect.min.y + (r as f32) * line_h;
-                        let y_min = y.floor();
-                        let y_max = (y + line_h).ceil();
-
-                        // 1. Сначала рисуем сплошные полосы фона в строке (объединяя смежные ячейки одного цвета!)
-                        let mut run_color: Option<Color32> = None;
-                        let mut run_start_col: usize = 0;
-
-                        for c in 0..=cols as usize {
-                            let cell_bg = if c < cols as usize {
-                                let is_cursor =
-                                    !hide_cursor && r == cur_row as usize && c == cur_col as usize;
-                                let is_selected = if let Some((s, e)) = sel_range {
-                                    (r, c) >= s && (r, c) <= e
-                                } else {
-                                    false
-                                };
-                                if is_cursor {
-                                    Some(palette.cursor)
-                                } else if is_selected {
-                                    Some(palette.selection)
-                                } else if let Some(cell) = screen.cell(r as u16, c as u16) {
-                                    let mut fg = vt_color_to_egui(cell.fgcolor(), true, cell.bold(), &palette);
-                                    let mut bg = vt_color_to_egui(cell.bgcolor(), false, false, &palette);
-                                    if cell.inverse() {
-                                        std::mem::swap(&mut fg, &mut bg);
-                                    }
-                                    if bg != palette.bg {
-                                        Some(bg)
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                }
+                        BroadcastMode::Selected => {
+                            if tab.broadcast_targets.contains(&idx) {
+                                tab.broadcast_targets.remove(&idx);
                             } else {
-                                None
-                            };
-
-                            if cell_bg != run_color {
-                                if let Some(col_val) = run_color {
-                                    let x_min = (rect.min.x + (run_start_col as f32) * char_w).floor();
-                                    let x_max = (rect.min.x + (c as f32) * char_w).ceil();
-                                    painter.rect_filled(
-                                        Rect::from_min_max(Pos2::new(x_min, y_min), Pos2::new(x_max, y_max)),
-                                        0.0,
-                                        col_val,
-                                    );
-                                }
-                                run_color = cell_bg;
-                                run_start_col = c;
-                            }
-                        }
-
-                        // 2. Затем рисуем текст и подчёркивание поверх сплошного фона
-                        for c in 0..cols as usize {
-                            let x = rect.min.x + (c as f32) * char_w;
-                            if let Some(cell) = screen.cell(r as u16, c as u16) {
-                                let mut fg = vt_color_to_egui(cell.fgcolor(), true, cell.bold(), &palette);
-                                let mut bg = vt_color_to_egui(cell.bgcolor(), false, false, &palette);
-
-                                if cell.inverse() {
-                                    std::mem::swap(&mut fg, &mut bg);
-                                }
-
-                                let is_cursor =
-                                    !hide_cursor && r == cur_row as usize && c == cur_col as usize;
-                                if is_cursor {
-                                    fg = palette.bg;
-                                }
-
-                                let text = cell.contents();
-                                if !text.is_empty() && text != " " {
-                                    painter.text(
-                                        Pos2::new(x, y + line_h * 0.05),
-                                        egui::Align2::LEFT_TOP,
-                                        text,
-                                        font_id.clone(),
-                                        fg,
-                                    );
-                                }
-
-                                if cell.underline() {
-                                    painter.line_segment(
-                                        [
-                                            Pos2::new(x, y + line_h - 1.5),
-                                            Pos2::new(x + char_w, y + line_h - 1.5),
-                                        ],
-                                        Stroke::new(1.0_f32, fg),
-                                    );
-                                }
+                                tab.broadcast_targets.insert(idx);
                             }
                         }
                     }
-// === END: [2026-11-27] Сплошная отрисовка фона строками (run-length merging) для 100% устранения сетки ===
+                }
+                if let Some(idx) = close_pane_idx {
+                    if tab.close_pane(idx) {
+                        close_tab_after = true;
+                    } else {
+                        sel_start = None;
+                        sel_end = None;
+                        is_selecting = false;
+                    }
                 }
             });
             self.selection_start = sel_start;
@@ -2142,9 +2316,614 @@ impl eframe::App for SshApp {
                 });
         }
 
+        if close_tab_after {
+            self.close_current_tab();
+        }
+        if let Some(horiz) = split_local_after {
+            self.split_active_with_local(horiz);
+        }
+        if let Some(horiz) = split_ssh_after {
+            self.pending_split = Some(horiz);
+            self.open_quick_connect();
+        }
+        if let Some((prof, horiz)) = dup_ssh_after {
+            self.pending_split = Some(horiz);
+            self.connect_with_profile(prof);
+        }
+// === END: [2026-11-27] Отрисовка Split-дерева панелей терминала и рассылка ввода (Broadcast) ===
+
         ctx.request_repaint_after(std::time::Duration::from_millis(25));
     }
 }
+
+// === START: [2026-11-27] Рекурсивный рендер SplitNode и отдельной панели терминала ===
+struct PaneRenderCtx<'a> {
+    ctx: &'a egui::Context,
+    font_size: f32,
+    palette: &'a crate::terminal::ThemePalette,
+    modal_open: bool,
+    wants_kb_elsewhere: bool,
+    suppress_input: bool,
+    term_id: Id,
+    sel_start: &'a mut Option<(usize, usize)>,
+    sel_end: &'a mut Option<(usize, usize)>,
+    is_selecting: &'a mut bool,
+    focus_pane: &'a mut Option<usize>,
+    close_pane_idx: &'a mut Option<usize>,
+    toggle_bcast_idx: &'a mut Option<usize>,
+    split_local_req: &'a mut Option<bool>,
+    split_ssh_req: &'a mut Option<bool>,
+    dup_ssh_req: &'a mut Option<(Profile, bool)>,
+    pending_input: &'a mut Vec<u8>,
+    pending_paste: &'a mut Option<String>,
+}
+
+fn render_split_node(
+    ui: &mut egui::Ui,
+    node: &mut SplitNode,
+    panes: &mut [Session],
+    active_pane: usize,
+    broadcast_mode: BroadcastMode,
+    broadcast_targets: &HashSet<usize>,
+    rect: Rect,
+    id_prefix: &str,
+    rcx: &mut PaneRenderCtx<'_>,
+) {
+    match node {
+        SplitNode::Leaf(idx) => {
+            let pane_idx = *idx;
+            let total_panes = panes.len();
+            if pane_idx < total_panes {
+                render_single_pane(
+                    ui,
+                    &mut panes[pane_idx],
+                    pane_idx,
+                    total_panes,
+                    active_pane,
+                    broadcast_mode,
+                    broadcast_targets,
+                    rect,
+                    rcx,
+                );
+            }
+        }
+        SplitNode::Split {
+            horizontal,
+            ratio,
+            first,
+            second,
+        } => {
+            let splitter_thickness = 4.0f32;
+            let (first_rect, splitter_rect, second_rect) = if *horizontal {
+                let w = (rect.width() - splitter_thickness).max(40.0);
+                let w1 = (w * *ratio).clamp(80.0, (w - 80.0).max(80.0));
+                let r1 = Rect::from_min_max(rect.min, Pos2::new(rect.min.x + w1, rect.max.y));
+                let sr = Rect::from_min_max(
+                    Pos2::new(rect.min.x + w1, rect.min.y),
+                    Pos2::new(rect.min.x + w1 + splitter_thickness, rect.max.y),
+                );
+                let r2 = Rect::from_min_max(Pos2::new(sr.max.x, rect.min.y), rect.max);
+                (r1, sr, r2)
+            } else {
+                let h = (rect.height() - splitter_thickness).max(40.0);
+                let h1 = (h * *ratio).clamp(60.0, (h - 60.0).max(60.0));
+                let r1 = Rect::from_min_max(rect.min, Pos2::new(rect.max.x, rect.min.y + h1));
+                let sr = Rect::from_min_max(
+                    Pos2::new(rect.min.x, rect.min.y + h1),
+                    Pos2::new(rect.max.x, rect.min.y + h1 + splitter_thickness),
+                );
+                let r2 = Rect::from_min_max(Pos2::new(rect.min.x, sr.max.y), rect.max);
+                (r1, sr, r2)
+            };
+
+            let split_id = Id::new(format!("{}_split", id_prefix));
+            let resp = ui.interact(splitter_rect, split_id, Sense::drag());
+            if resp.hovered() || resp.dragged() {
+                rcx.ctx.set_cursor_icon(if *horizontal {
+                    egui::CursorIcon::ResizeHorizontal
+                } else {
+                    egui::CursorIcon::ResizeVertical
+                });
+            }
+            if resp.dragged() {
+                let delta = resp.drag_delta();
+                if *horizontal && rect.width() > 40.0 {
+                    *ratio = (*ratio + delta.x / rect.width()).clamp(0.15, 0.85);
+                } else if !*horizontal && rect.height() > 40.0 {
+                    *ratio = (*ratio + delta.y / rect.height()).clamp(0.15, 0.85);
+                }
+            }
+
+            let split_color = if resp.hovered() || resp.dragged() {
+                Color32::from_rgb(56, 189, 248)
+            } else {
+                Color32::from_rgb(42, 48, 60)
+            };
+            ui.painter().rect_filled(splitter_rect, 0.0, split_color);
+
+            let id1 = format!("{}_0", id_prefix);
+            let id2 = format!("{}_1", id_prefix);
+            render_split_node(
+                ui,
+                first,
+                panes,
+                active_pane,
+                broadcast_mode,
+                broadcast_targets,
+                first_rect,
+                &id1,
+                rcx,
+            );
+            render_split_node(
+                ui,
+                second,
+                panes,
+                active_pane,
+                broadcast_mode,
+                broadcast_targets,
+                second_rect,
+                &id2,
+                rcx,
+            );
+        }
+    }
+}
+
+fn render_single_pane(
+    ui: &mut egui::Ui,
+    session: &mut Session,
+    pane_idx: usize,
+    total_panes: usize,
+    active_pane: usize,
+    broadcast_mode: BroadcastMode,
+    broadcast_targets: &HashSet<usize>,
+    pane_rect: Rect,
+    rcx: &mut PaneRenderCtx<'_>,
+) {
+    let is_active = pane_idx == active_pane;
+    let is_bcast_target = match broadcast_mode {
+        BroadcastMode::Off => false,
+        BroadcastMode::All => true,
+        BroadcastMode::Selected => broadcast_targets.contains(&pane_idx) || is_active,
+    };
+
+    let mut term_rect = pane_rect;
+    if total_panes > 1 {
+        let header_h = 22.0f32;
+        let header_rect = Rect::from_min_max(
+            pane_rect.min,
+            Pos2::new(pane_rect.max.x, (pane_rect.min.y + header_h).min(pane_rect.max.y)),
+        );
+        term_rect = Rect::from_min_max(
+            Pos2::new(pane_rect.min.x + 2.0, header_rect.max.y + 1.0),
+            Pos2::new(pane_rect.max.x - 2.0, pane_rect.max.y - 2.0),
+        );
+
+        let header_bg = if is_active {
+            Color32::from_rgb(24, 34, 48)
+        } else {
+            Color32::from_rgb(16, 20, 28)
+        };
+        ui.painter().rect_filled(header_rect, 0.0, header_bg);
+
+        let border_col = if is_bcast_target && broadcast_mode != BroadcastMode::Off {
+            if is_active {
+                Color32::from_rgb(251, 146, 60)
+            } else {
+                Color32::from_rgb(217, 119, 6)
+            }
+        } else if is_active {
+            Color32::from_rgb(56, 189, 248)
+        } else {
+            Color32::from_rgb(38, 44, 56)
+        };
+        ui.painter()
+            .rect_stroke(pane_rect, 0.0, Stroke::new(1.2, border_col));
+
+        ui.allocate_new_ui(
+            egui::UiBuilder::new().max_rect(header_rect.shrink2(Vec2::new(6.0, 2.0))),
+            |ui| {
+                ui.horizontal(|ui| {
+                    let title_col = if is_active {
+                        Color32::WHITE
+                    } else {
+                        Color32::from_rgb(160, 170, 185)
+                    };
+                    let lbl = ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("[{}] {}", pane_idx + 1, session.title))
+                                .size(12.0)
+                                .color(title_col)
+                                .strong(),
+                        )
+                        .sense(Sense::click()),
+                    );
+                    if lbl.clicked() {
+                        *rcx.focus_pane = Some(pane_idx);
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("×").on_hover_text("Закрыть панель").clicked() {
+                            *rcx.close_pane_idx = Some(pane_idx);
+                        }
+                        let bcast_btn = if is_bcast_target && broadcast_mode != BroadcastMode::Off {
+                            RichText::new("📡").color(Color32::from_rgb(251, 146, 60))
+                        } else {
+                            RichText::new("📡").color(Color32::from_rgb(110, 120, 135))
+                        };
+                        if ui
+                            .small_button(bcast_btn)
+                            .on_hover_text("Включить/исключить панель из рассылки ввода")
+                            .clicked()
+                        {
+                            *rcx.toggle_bcast_idx = Some(pane_idx);
+                        }
+                    });
+                });
+            },
+        );
+    } else {
+        term_rect = pane_rect.shrink(2.0);
+    }
+
+    let font_id = FontId::monospace(rcx.font_size);
+    let (char_w, line_h) = ui.fonts(|f| {
+        let glyph_w = f.glyph_width(&font_id, 'W');
+        let row_h = f.row_height(&font_id);
+        (glyph_w.max(6.0), (row_h * 1.15).max(12.0))
+    });
+
+    let cols = ((term_rect.width() / char_w).floor() as u16).max(20);
+    let rows = ((term_rect.height() / line_h).floor() as u16).max(5);
+    session.resize(cols, rows);
+
+    let interact_id = if is_active {
+        rcx.term_id
+    } else {
+        Id::new(("pane_canvas", pane_idx))
+    };
+    let response = ui.interact(term_rect, interact_id, Sense::click_and_drag());
+
+    if !rcx.modal_open && (response.clicked() || response.drag_started()) {
+        *rcx.focus_pane = Some(pane_idx);
+        rcx.ctx.memory_mut(|m| m.request_focus(rcx.term_id));
+    }
+
+    if is_active {
+        if let Some(pointer_pos) = response.interact_pointer_pos() {
+            let rel_x = (pointer_pos.x - term_rect.min.x).max(0.0);
+            let rel_y = (pointer_pos.y - term_rect.min.y).max(0.0);
+            let c = ((rel_x / char_w).floor() as usize).min(cols as usize - 1);
+            let r = ((rel_y / line_h).floor() as usize).min(rows as usize - 1);
+
+            if response.drag_started() {
+                *rcx.sel_start = Some((r, c));
+                *rcx.sel_end = Some((r, c));
+                *rcx.is_selecting = true;
+            } else if response.dragged() && *rcx.is_selecting {
+                *rcx.sel_end = Some((r, c));
+            } else if response.clicked() {
+                *rcx.sel_start = None;
+                *rcx.sel_end = None;
+                *rcx.is_selecting = false;
+            }
+        }
+        if response.drag_stopped() {
+            *rcx.is_selecting = false;
+        }
+    }
+
+    let mut ctx_copy = false;
+    let mut ctx_paste = false;
+    let mut ctx_split_ssh_h = false;
+    let mut ctx_split_ssh_v = false;
+    let mut ctx_split_loc_h = false;
+    let mut ctx_split_loc_v = false;
+    let mut ctx_dup_h = false;
+    let mut ctx_close = false;
+    let has_prof = session.is_ssh();
+
+    response.context_menu(|ui| {
+        if ui
+            .add_enabled(
+                is_active && rcx.sel_start.is_some(),
+                egui::Button::new("📋 Копировать (Cmd+C)"),
+            )
+            .clicked()
+        {
+            ctx_copy = true;
+            ui.close_menu();
+        }
+        if ui.button("📥 Вставить (Cmd+V)").clicked() {
+            ctx_paste = true;
+            ui.close_menu();
+        }
+        ui.separator();
+        if ui.button("◫ Разделить вправо (SSH / Quick Connect)").clicked() {
+            ctx_split_ssh_h = true;
+            ui.close_menu();
+        }
+        if ui.button("⬓ Разделить вниз (SSH / Quick Connect)").clicked() {
+            ctx_split_ssh_v = true;
+            ui.close_menu();
+        }
+        if ui.button("◫ Локальный терминал вправо").clicked() {
+            ctx_split_loc_h = true;
+            ui.close_menu();
+        }
+        if ui.button("⬓ Локальный терминал вниз").clicked() {
+            ctx_split_loc_v = true;
+            ui.close_menu();
+        }
+        if has_prof && ui.button("📄 Дублировать SSH вправо").clicked() {
+            ctx_dup_h = true;
+            ui.close_menu();
+        }
+        if total_panes > 1 {
+            ui.separator();
+            if ui.button("❌ Закрыть панель").clicked() {
+                ctx_close = true;
+                ui.close_menu();
+            }
+        }
+    });
+
+    if ctx_copy {
+        if let (Some(s), Some(e)) = (*rcx.sel_start, *rcx.sel_end) {
+            let text = session.terminal.get_selected_text(s, e);
+            if !text.is_empty() {
+                rcx.ctx.copy_text(text.clone());
+                if let Ok(mut cb) = arboard::Clipboard::new() {
+                    let _ = cb.set_text(text);
+                }
+            }
+        }
+    }
+    if ctx_paste {
+        *rcx.focus_pane = Some(pane_idx);
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            if let Ok(text) = cb.get_text() {
+                *rcx.pending_paste = Some(text);
+            }
+        }
+    }
+    if ctx_split_ssh_h {
+        *rcx.focus_pane = Some(pane_idx);
+        *rcx.split_ssh_req = Some(true);
+    }
+    if ctx_split_ssh_v {
+        *rcx.focus_pane = Some(pane_idx);
+        *rcx.split_ssh_req = Some(false);
+    }
+    if ctx_split_loc_h {
+        *rcx.focus_pane = Some(pane_idx);
+        *rcx.split_local_req = Some(true);
+    }
+    if ctx_split_loc_v {
+        *rcx.focus_pane = Some(pane_idx);
+        *rcx.split_local_req = Some(false);
+    }
+    if ctx_dup_h {
+        if let Some(p) = session.to_saved_tab().profile {
+            *rcx.focus_pane = Some(pane_idx);
+            *rcx.dup_ssh_req = Some((p, true));
+        }
+    }
+    if ctx_close {
+        *rcx.close_pane_idx = Some(pane_idx);
+    }
+
+    if is_active && !rcx.modal_open && !rcx.wants_kb_elsewhere && !rcx.suppress_input {
+        let app_cursor = session
+            .terminal
+            .parser
+            .lock()
+            .map(|p| p.screen().application_cursor())
+            .unwrap_or(false);
+
+        rcx.ctx.input(|i| {
+            for event in &i.events {
+                match event {
+                    egui::Event::Paste(text) => {
+                        *rcx.pending_paste = Some(text.clone());
+                    }
+                    egui::Event::Text(text) => {
+                        if !i.modifiers.command && !i.modifiers.ctrl && !i.modifiers.mac_cmd {
+                            rcx.pending_input.extend_from_slice(text.as_bytes());
+                        }
+                    }
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } => {
+                        if modifiers.ctrl && !modifiers.mac_cmd {
+                            if let Some(ctrl_byte) = key_to_ctrl_byte(*key) {
+                                rcx.pending_input.push(ctrl_byte);
+                                continue;
+                            }
+                        }
+                        if modifiers.mac_cmd || modifiers.command {
+                            continue;
+                        }
+
+                        let is_alt = modifiers.alt;
+                        match key {
+                            Key::Enter => rcx.pending_input.push(b'\r'),
+                            Key::Backspace => rcx.pending_input.push(0x7f),
+                            Key::Tab => rcx.pending_input.push(b'\t'),
+                            Key::Escape => rcx.pending_input.push(0x1b),
+                            Key::ArrowUp => rcx.pending_input.extend_from_slice(if app_cursor {
+                                b"\x1bOA"
+                            } else {
+                                b"\x1b[A"
+                            }),
+                            Key::ArrowDown => rcx.pending_input.extend_from_slice(if app_cursor {
+                                b"\x1bOB"
+                            } else {
+                                b"\x1b[B"
+                            }),
+                            Key::ArrowRight => {
+                                if is_alt {
+                                    rcx.pending_input.extend_from_slice(b"\x1bf");
+                                } else {
+                                    rcx.pending_input.extend_from_slice(if app_cursor {
+                                        b"\x1bOC"
+                                    } else {
+                                        b"\x1b[C"
+                                    });
+                                }
+                            }
+                            Key::ArrowLeft => {
+                                if is_alt {
+                                    rcx.pending_input.extend_from_slice(b"\x1bb");
+                                } else {
+                                    rcx.pending_input.extend_from_slice(if app_cursor {
+                                        b"\x1bOD"
+                                    } else {
+                                        b"\x1b[D"
+                                    });
+                                }
+                            }
+                            Key::Home => rcx.pending_input.extend_from_slice(b"\x1b[H"),
+                            Key::End => rcx.pending_input.extend_from_slice(b"\x1b[F"),
+                            Key::PageUp => rcx.pending_input.extend_from_slice(b"\x1b[5~"),
+                            Key::PageDown => rcx.pending_input.extend_from_slice(b"\x1b[6~"),
+                            Key::Delete => rcx.pending_input.extend_from_slice(b"\x1b[3~"),
+                            Key::F1 => rcx.pending_input.extend_from_slice(b"\x1bOP"),
+                            Key::F2 => rcx.pending_input.extend_from_slice(b"\x1bOQ"),
+                            Key::F3 => rcx.pending_input.extend_from_slice(b"\x1bOR"),
+                            Key::F4 => rcx.pending_input.extend_from_slice(b"\x1bOS"),
+                            Key::F5 => rcx.pending_input.extend_from_slice(b"\x1b[15~"),
+                            Key::F6 => rcx.pending_input.extend_from_slice(b"\x1b[17~"),
+                            Key::F7 => rcx.pending_input.extend_from_slice(b"\x1b[18~"),
+                            Key::F8 => rcx.pending_input.extend_from_slice(b"\x1b[19~"),
+                            Key::F9 => rcx.pending_input.extend_from_slice(b"\x1b[20~"),
+                            Key::F10 => rcx.pending_input.extend_from_slice(b"\x1b[21~"),
+                            Key::F11 => rcx.pending_input.extend_from_slice(b"\x1b[23~"),
+                            Key::F12 => rcx.pending_input.extend_from_slice(b"\x1b[24~"),
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+
+    let palette = rcx.palette;
+    let painter = ui.painter_at(term_rect);
+    if let Ok(parser) = session.terminal.parser.lock() {
+        let screen = parser.screen();
+        let (cur_row, cur_col) = screen.cursor_position();
+        let hide_cursor = screen.hide_cursor();
+
+        let sel_range = if is_active {
+            match (*rcx.sel_start, *rcx.sel_end) {
+                (Some(s), Some(e)) => Some(if s <= e { (s, e) } else { (e, s) }),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        for r in 0..rows as usize {
+            let y = term_rect.min.y + (r as f32) * line_h;
+            let y_min = y.floor();
+            let y_max = (y + line_h).ceil();
+
+            let mut run_color: Option<Color32> = None;
+            let mut run_start_col: usize = 0;
+
+            for c in 0..=cols as usize {
+                let cell_bg = if c < cols as usize {
+                    let is_cursor =
+                        is_active && !hide_cursor && r == cur_row as usize && c == cur_col as usize;
+                    let is_selected = if let Some((s, e)) = sel_range {
+                        (r, c) >= s && (r, c) <= e
+                    } else {
+                        false
+                    };
+                    if is_cursor {
+                        Some(palette.cursor)
+                    } else if is_selected {
+                        Some(palette.selection)
+                    } else if let Some(cell) = screen.cell(r as u16, c as u16) {
+                        let mut fg = vt_color_to_egui(cell.fgcolor(), true, cell.bold(), palette);
+                        let mut bg = vt_color_to_egui(cell.bgcolor(), false, false, palette);
+                        if cell.inverse() {
+                            std::mem::swap(&mut fg, &mut bg);
+                        }
+                        if bg != palette.bg {
+                            Some(bg)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                if cell_bg != run_color {
+                    if let Some(col_val) = run_color {
+                        let x_min = (term_rect.min.x + (run_start_col as f32) * char_w).floor();
+                        let x_max = (term_rect.min.x + (c as f32) * char_w).ceil();
+                        painter.rect_filled(
+                            Rect::from_min_max(Pos2::new(x_min, y_min), Pos2::new(x_max, y_max)),
+                            0.0,
+                            col_val,
+                        );
+                    }
+                    run_color = cell_bg;
+                    run_start_col = c;
+                }
+            }
+
+            for c in 0..cols as usize {
+                let x = term_rect.min.x + (c as f32) * char_w;
+                if let Some(cell) = screen.cell(r as u16, c as u16) {
+                    let mut fg = vt_color_to_egui(cell.fgcolor(), true, cell.bold(), palette);
+                    let mut bg = vt_color_to_egui(cell.bgcolor(), false, false, palette);
+
+                    if cell.inverse() {
+                        std::mem::swap(&mut fg, &mut bg);
+                    }
+
+                    let is_cursor =
+                        is_active && !hide_cursor && r == cur_row as usize && c == cur_col as usize;
+                    if is_cursor {
+                        fg = palette.bg;
+                    }
+
+                    let text = cell.contents();
+                    if !text.is_empty() && text != " " {
+                        painter.text(
+                            Pos2::new(x, y + line_h * 0.05),
+                            egui::Align2::LEFT_TOP,
+                            text,
+                            font_id.clone(),
+                            fg,
+                        );
+                    }
+
+                    if cell.underline() {
+                        painter.line_segment(
+                            [
+                                Pos2::new(x, y + line_h - 1.5),
+                                Pos2::new(x + char_w, y + line_h - 1.5),
+                            ],
+                            Stroke::new(1.0_f32, fg),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+// === END: [2026-11-27] Рекурсивный рендер SplitNode и отдельной панели терминала ===
 
 // === START: [2026-11-27] Вспомогательные функции форматирования SFTP (размер, дата, права, иконки по расширению) ===
 fn join_remote_path(base: &str, name: &str) -> String {
