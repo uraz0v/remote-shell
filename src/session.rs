@@ -495,6 +495,15 @@ impl Session {
         });
 
         let mut cmd = CommandBuilder::new(&shell);
+// === START: [2026-11-27] Запуск локального шелла как login shell (-l) с рабочей папкой $HOME ===
+        #[cfg(not(target_os = "windows"))]
+        {
+            cmd.arg("-l");
+            if let Some(home) = dirs::home_dir() {
+                cmd.cwd(home);
+            }
+        }
+// === END: [2026-11-27] Запуск локального шелла как login shell (-l) с рабочей папкой $HOME ===
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         cmd.env("LANG", "en_US.UTF-8");
@@ -921,23 +930,21 @@ impl Session {
 // === START: [2026-11-27] Умный трекинг имени запущенной команды и краткого вывода для уведомления ===
     pub fn send_input(&mut self, data: &[u8]) {
         if data.contains(&b'\r') {
-            let typed = self.input_line_buf.trim().to_string();
-            let cmd_name = if !typed.is_empty() {
-                Some(typed)
-            } else {
-                // Если команда вызвана из истории (↑) или Tab-дополнением, берём её из строки промпта
-                self.terminal.last_non_empty_line().and_then(|line| {
-                    for sep in ["# ", "$ ", "> ", "% "] {
-                        if let Some(pos) = line.rfind(sep) {
-                            let after = line[pos + sep.len()..].trim().to_string();
-                            if !after.is_empty() {
-                                return Some(after);
-                            }
+// === START: [2026-11-27] Приоритет чтения итоговой команды из строки промпта терминала (учёт правок стрелками/истории) ===
+            let prompt_cmd = self.terminal.last_non_empty_line().and_then(|line| {
+                for sep in ["# ", "$ ", "> ", "% "] {
+                    if let Some(pos) = line.find(sep) {
+                        let after = line[pos + sep.len()..].trim().to_string();
+                        if !after.is_empty() {
+                            return Some(after);
                         }
                     }
-                    None
-                })
-            };
+                }
+                None
+            });
+            let typed = self.input_line_buf.trim().to_string();
+            let cmd_name = prompt_cmd.or_else(|| if !typed.is_empty() { Some(typed) } else { None });
+// === END: [2026-11-27] Приоритет чтения итоговой команды из строки промпта терминала (учёт правок стрелками/истории) ===
             self.last_command = cmd_name;
             self.input_line_buf.clear();
             self.command_started_at = Some(Instant::now());
