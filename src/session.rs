@@ -74,6 +74,7 @@ pub enum SessionKind {
     },
 }
 
+// === START: [2026-11-27] Поля активности, прогресса и уведомлений в Session ===
 pub struct Session {
     pub id: String,
     pub title: String,
@@ -83,7 +84,13 @@ pub struct Session {
     paste_delay_ms: u64,
     pub sftp_open: bool,
     pub sftp_state: Arc<Mutex<SftpState>>,
+    pub last_seen_seq: u64,
+    pub has_unread: bool,
+    pub notify_on_finish: bool,
+    pub command_started_at: Option<Instant>,
+    pub command_start_seq: u64,
 }
+// === END: [2026-11-27] Поля активности, прогресса и уведомлений в Session ===
 
 // === START: [2026-11-27] Настройка legacy-алгоритмов (Cisco ASA) и keyboard-interactive ===
 struct PasswordPrompt(String);
@@ -535,6 +542,11 @@ impl Session {
             paste_delay_ms: 0,
             sftp_open: false,
             sftp_state: Arc::new(Mutex::new(SftpState::default())),
+            last_seen_seq: 0,
+            has_unread: false,
+            notify_on_finish: false,
+            command_started_at: None,
+            command_start_seq: 0,
         })
     }
 
@@ -871,6 +883,11 @@ impl Session {
             paste_delay_ms: paste_delay,
             sftp_open: false,
             sftp_state,
+            last_seen_seq: 0,
+            has_unread: false,
+            notify_on_finish: false,
+            command_started_at: None,
+            command_start_seq: 0,
         })
     }
 
@@ -878,9 +895,56 @@ impl Session {
         matches!(self.kind, SessionKind::Ssh { .. })
     }
 
-    pub fn send_input(&self, data: &[u8]) {
+// === START: [2026-11-27] Трекинг запуска команды (Enter), непрочитанной активности и системных уведомлений ===
+    pub fn send_input(&mut self, data: &[u8]) {
+        if data.contains(&b'\r') {
+            self.command_started_at = Some(Instant::now());
+            self.command_start_seq = self.terminal.output_seq();
+            self.terminal.clear_progress();
+        }
         let _ = self.tx_cmd.send(SessionCommand::Input(data.to_vec()));
     }
+
+    pub fn poll_activity_and_notify(&mut self, is_active: bool) {
+        let seq = self.terminal.output_seq();
+        if is_active {
+            self.last_seen_seq = seq;
+            self.has_unread = false;
+        } else if seq > self.last_seen_seq {
+            self.has_unread = true;
+        }
+
+        if self.notify_on_finish {
+            if let Some(started) = self.command_started_at {
+                // Проверяем: команда работала >= 3 сек, был вывод, и поток затих минимум на 2.2 сек
+                if seq > self.command_start_seq
+                    && started.elapsed().as_secs() >= 3
+                    && self.terminal.last_output_elapsed_ms() >= 2200
+                {
+                    if let Some(last_line) = self.terminal.last_non_empty_line() {
+                        let t = last_line.trim_end();
+                        let is_prompt_or_closed = t.ends_with('#')
+                            || t.ends_with('$')
+                            || t.ends_with('>')
+                            || t.ends_with('%')
+                            || t.contains("[Соединение закрыто")
+                            || t.contains("Connection to ") && t.contains("closed");
+                        if is_prompt_or_closed {
+                            self.command_started_at = None;
+                            self.terminal.clear_progress();
+                            let msg = if t.contains("закрыто") || t.contains("closed") {
+                                "Соединение завершено / оборвалось"
+                            } else {
+                                "Запущенная команда завершилась"
+                            };
+                            send_system_notification(&self.title, msg);
+                        }
+                    }
+                }
+            }
+        }
+    }
+// === END: [2026-11-27] Трекинг запуска команды (Enter), непрочитанной активности и системных уведомлений ===
 
     pub fn resize(&self, cols: u16, rows: u16) {
         let (cur_rows, cur_cols) = self.terminal.size();
@@ -961,4 +1025,28 @@ impl Session {
         }
     }
 }
+// === START: [2026-11-27] Кроссплатформенное системное всплывающее уведомление ===
+fn send_system_notification(title: &str, body: &str) {
+    let title = title.replace('"', "\\\"").replace('\'', "");
+    let body = body.replace('"', "\\\"").replace('\'', "");
+    thread::spawn(move || {
+        #[cfg(target_os = "macos")]
+        {
+            let script = format!(
+                "display notification \"{}\" with title \"Antigravity SSH: {}\" sound name \"Glass\"",
+                body, title
+            );
+            let _ = std::process::Command::new("osascript")
+                .args(["-e", &script])
+                .output();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = std::process::Command::new("notify-send")
+                .args([&format!("SSH: {}", title), &body])
+                .output();
+        }
+    });
+}
+// === END: [2026-11-27] Кроссплатформенное системное всплывающее уведомление ===
 // === END: [2026-11-27] Высокоскоростной SFTP (буфер 1 МБ, pipelining, tcp_nodelay), прогресс, папки и мультивыбор ===

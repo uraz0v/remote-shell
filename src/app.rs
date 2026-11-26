@@ -582,6 +582,13 @@ impl eframe::App for SshApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.apply_ui_visuals(ctx);
 // === START: [2026-11-27] Масштаб интерфейса относительно нативного Retina DPI ===
+// === START: [2026-11-27] Опрос активности и уведомлений для всех вкладок ===
+        for i in 0..self.sessions.len() {
+            let is_active = i == self.active_tab_index;
+            self.sessions[i].poll_activity_and_notify(is_active);
+        }
+// === END: [2026-11-27] Опрос активности и уведомлений для всех вкладок ===
+
         let native_ppp = ctx.native_pixels_per_point().unwrap_or(1.0);
         let target_ppp = native_ppp * self.profile_store.ui_scale;
         if (ctx.pixels_per_point() - target_ppp).abs() > 0.01 {
@@ -681,9 +688,13 @@ impl eframe::App for SshApp {
                                 self.suppress_terminal_input_frames = 2;
                             }
                         } else {
-                            let label_text = format!("{}  {}", i + 1, self.sessions[i].title);
+// === START: [2026-11-27] Полоса прогресса сверху, подчёркивание активности снизу и настройка 🔔 в контекстном меню вкладки ===
+                            let notify_icon = if self.sessions[i].notify_on_finish { "🔔 " } else { "" };
+                            let label_text = format!("{}  {}{}", i + 1, notify_icon, self.sessions[i].title);
                             let rich = if is_active {
                                 RichText::new(label_text).color(Color32::WHITE).strong()
+                            } else if self.sessions[i].has_unread {
+                                RichText::new(label_text).color(Color32::from_rgb(226, 232, 240))
                             } else {
                                 RichText::new(label_text).color(Color32::from_rgb(155, 165, 180))
                             };
@@ -691,7 +702,26 @@ impl eframe::App for SshApp {
                             let tab_resp = ui
                                 .add(egui::SelectableLabel::new(is_active, rich))
                                 .interact(Sense::click_and_drag());
-                            tab_rects.push((i, tab_resp.rect));
+                            let t_rect = tab_resp.rect;
+                            tab_rects.push((i, t_rect));
+
+                            // Полоса прогресса сверху над заголовком вкладки (как в Tabby)
+                            if let Some(pct) = self.sessions[i].terminal.current_progress() {
+                                let p_rect = Rect::from_min_max(
+                                    t_rect.min,
+                                    Pos2::new(t_rect.min.x + t_rect.width() * pct.clamp(0.05, 1.0), t_rect.min.y + 2.5),
+                                );
+                                ui.painter().rect_filled(p_rect, 0.0, Color32::from_rgb(56, 189, 248));
+                            }
+
+                            // Подчёркивание снизу для новой активности в неактивной вкладке
+                            if self.sessions[i].has_unread && !is_active {
+                                let u_rect = Rect::from_min_max(
+                                    Pos2::new(t_rect.min.x, t_rect.max.y - 2.0),
+                                    t_rect.max,
+                                );
+                                ui.painter().rect_filled(u_rect, 0.0, Color32::from_rgb(59, 130, 246));
+                            }
 
                             if tab_resp.clicked() {
                                 self.active_tab_index = i;
@@ -710,6 +740,14 @@ impl eframe::App for SshApp {
                                     start_rename = Some(i);
                                     ui.close_menu();
                                 }
+                                let mut notify_val = self.sessions[i].notify_on_finish;
+                                if ui
+                                    .checkbox(&mut notify_val, "🔔 Уведомить о завершении команды")
+                                    .changed()
+                                {
+                                    self.sessions[i].notify_on_finish = notify_val;
+                                }
+                                ui.separator();
                                 if i > 0 && ui.button("◀ Сдвинуть влево (Cmd+Shift+←)").clicked() {
                                     swap_tabs = Some((i, i - 1));
                                     ui.close_menu();
@@ -724,6 +762,7 @@ impl eframe::App for SshApp {
                                     ui.close_menu();
                                 }
                             });
+// === END: [2026-11-27] Полоса прогресса сверху, подчёркивание активности снизу и настройка 🔔 в контекстном меню вкладки ===
 
                             if is_active && ui.small_button("×").clicked() {
                                 tab_to_close = Some(i);
@@ -1379,7 +1418,20 @@ impl eframe::App for SshApp {
                             ui.end_row();
                         });
 
-                    ui.checkbox(&mut prof.cisco_mode, "🛡 Режим Cisco ASA / Hardware (VT100)");
+// === START: [2026-11-27] Автопереключение term_type и задержки при установке/снятии cisco_mode ===
+                    if ui
+                        .checkbox(&mut prof.cisco_mode, "🛡 Режим Cisco ASA / Hardware (VT100)")
+                        .changed()
+                    {
+                        if prof.cisco_mode {
+                            prof.term_type = "vt100".to_string();
+                            self.editing_delay_str = "15".to_string();
+                        } else {
+                            prof.term_type = "xterm-256color".to_string();
+                            self.editing_delay_str = "0".to_string();
+                        }
+                    }
+// === END: [2026-11-27] Автопереключение term_type и задержки при установке/снятии cisco_mode ===
                     ui.separator();
 
                     ui.horizontal(|ui| {

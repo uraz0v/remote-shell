@@ -1,10 +1,13 @@
 // === START: [2026-11-27] Эмулятор vt100 с поддержкой тем оформления (PureBlack, DarkPro, Dracula, Solarized, Gruvbox) ===
-// === START: [2026-11-27] Поддержка Reflow (raw_history до 512КБ) и извлечения истории экрана в SharedTerminal ===
+// === START: [2026-11-27] Импорты AtomicU64 и Instant для отслеживания активности и прогресса ===
 use crate::profile::TerminalTheme;
 use egui::Color32;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use vt100::{Color as VtColor, Parser};
+// === END: [2026-11-27] Импорты AtomicU64 и Instant для отслеживания активности и прогресса ===
 
 const MAX_RAW_HISTORY_BYTES: usize = 512 * 1024;
 // === END: [2026-11-27] Поддержка Reflow (raw_history до 512КБ) и извлечения истории экрана в SharedTerminal ===
@@ -126,10 +129,21 @@ fn ansi_256_to_rgb(idx: u8) -> Color32 {
 }
 
 // === START: [2026-11-27] Реализация Reflow при изменении ширины и сохранения истории экрана ===
+// === START: [2026-11-27] Трекинг активности (output_seq), времени вывода и прогресса команд в SharedTerminal ===
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 #[derive(Clone)]
 pub struct SharedTerminal {
     pub parser: Arc<Mutex<Parser>>,
     raw_history: Arc<Mutex<VecDeque<u8>>>,
+    output_seq: Arc<AtomicU64>,
+    last_output_ms: Arc<AtomicU64>,
+    progress: Arc<Mutex<Option<(f32, Instant)>>>,
 }
 
 impl SharedTerminal {
@@ -137,6 +151,9 @@ impl SharedTerminal {
         Self {
             parser: Arc::new(Mutex::new(Parser::new(rows, cols, 5000))),
             raw_history: Arc::new(Mutex::new(VecDeque::with_capacity(64 * 1024))),
+            output_seq: Arc::new(AtomicU64::new(0)),
+            last_output_ms: Arc::new(AtomicU64::new(now_millis())),
+            progress: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -151,7 +168,48 @@ impl SharedTerminal {
         if let Ok(mut parser) = self.parser.lock() {
             parser.process(bytes);
         }
+        self.output_seq.fetch_add(1, Ordering::Relaxed);
+        self.last_output_ms.store(now_millis(), Ordering::Relaxed);
+
+        if let Some(p_update) = parse_terminal_progress(bytes) {
+            if let Ok(mut pr) = self.progress.lock() {
+                *pr = p_update.map(|v| (v, Instant::now()));
+            }
+        }
     }
+
+    pub fn output_seq(&self) -> u64 {
+        self.output_seq.load(Ordering::Relaxed)
+    }
+
+    pub fn last_output_elapsed_ms(&self) -> u64 {
+        now_millis().saturating_sub(self.last_output_ms.load(Ordering::Relaxed))
+    }
+
+    pub fn current_progress(&self) -> Option<f32> {
+        let mut pr = self.progress.lock().ok()?;
+        if let Some((val, ts)) = *pr {
+            // Сбрасываем прогресс-бар через 4 секунды после 100% или через 12 секунд тишины
+            let ttl = if val >= 0.999 { 3 } else { 12 };
+            if ts.elapsed().as_secs() >= ttl {
+                *pr = None;
+                return None;
+            }
+            return Some(val);
+        }
+        None
+    }
+
+    pub fn clear_progress(&self) {
+        if let Ok(mut pr) = self.progress.lock() {
+            *pr = None;
+        }
+    }
+
+    pub fn last_non_empty_line(&self) -> Option<String> {
+        self.get_recent_lines(1).into_iter().last()
+    }
+// === END: [2026-11-27] Трекинг активности (output_seq), времени вывода и прогресса команд в SharedTerminal ===
 
     pub fn resize(&self, rows: u16, cols: u16) {
         if rows == 0 || cols == 0 {
@@ -258,4 +316,61 @@ impl SharedTerminal {
         out
     }
 }
+// === START: [2026-11-27] Парсер OSC 9;4 и процентов (dnf/apt/curl/rsync) для прогресса на вкладке ===
+fn parse_terminal_progress(bytes: &[u8]) -> Option<Option<f32>> {
+    let s = std::str::from_utf8(bytes).ok()?;
+
+    // 1. Стандарт OSC 9;4;<state>;<pct>
+    if let Some(pos) = s.rfind("\x1b]9;4;") {
+        let rest = &s[pos + 6..];
+        let end = rest.find('\x07').or_else(|| rest.find("\x1b\\")).unwrap_or(rest.len());
+        let payload = &rest[..end];
+        let mut parts = payload.split(';');
+        if let Some(state) = parts.next() {
+            match state {
+                "0" => return Some(None),
+                "1" | "2" | "4" => {
+                    if let Some(pct_str) = parts.next() {
+                        if let Ok(pct) = pct_str.trim().parse::<u32>() {
+                            return Some(Some((pct.min(100) as f32) / 100.0));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 2. Эвристика для вывода команд вроде dnf, apt, yum, curl, wget, rsync (ищем последнее "<N>%")
+    if let Some(pct_idx) = s.rfind('%') {
+        let prefix = &s[..pct_idx];
+        let digits: String = prefix
+            .chars()
+            .rev()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        if !digits.is_empty() {
+            // Убедимся, что перед числом пробел, '[' или '(' или начало строки (а не часть URL вроде %20)
+            let before_idx = prefix.len().saturating_sub(digits.len());
+            let valid_prefix = before_idx == 0
+                || matches!(
+                    prefix.as_bytes()[before_idx - 1],
+                    b' ' | b'[' | b'(' | b'\t' | b'\r' | b'\n'
+                );
+            if valid_prefix {
+                if let Ok(pct) = digits.parse::<u32>() {
+                    if pct <= 100 {
+                        return Some(Some((pct as f32) / 100.0));
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+// === END: [2026-11-27] Парсер OSC 9;4 и процентов (dnf/apt/curl/rsync) для прогресса на вкладке ===
 // === END: [2026-11-27] Эмулятор vt100 с поддержкой тем оформления (PureBlack, DarkPro, Dracula, Solarized, Gruvbox) ===
