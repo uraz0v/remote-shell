@@ -2439,32 +2439,37 @@ impl eframe::App for SshApp {
                                 let mut del_cred_id: Option<String> = None;
                                 let mut set_default_id: Option<Option<String>> = None;
 
-                                egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-                                    for c in &self.profile_store.saved_credentials {
-                                        let is_def = self.profile_store.default_rdp_credential_id.as_deref() == Some(&c.id);
-                                        ui.horizontal(|ui| {
-                                            let star = if is_def { "★" } else { "☆" };
-                                            if ui
-                                                .small_button(star)
-                                                .on_hover_text("Использовать по умолчанию для RDP")
-                                                .clicked()
-                                            {
-                                                set_default_id = Some(if is_def { None } else { Some(c.id.clone()) });
-                                            }
-                                            let dom = if c.domain.is_empty() {
-                                                c.username.clone()
-                                            } else {
-                                                format!("{}\\{}", c.domain, c.username)
-                                            };
-                                            ui.label(format!("{} ({})", c.label, dom));
-                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                if ui.small_button("🗑").clicked() {
+// === START: [2026-11-27] Сетка УЗ без right_to_left и понятная кнопка по умолчанию ===
+                                egui::ScrollArea::vertical().max_height(max_scroll_h).show(ui, |ui| {
+                                    egui::Grid::new("creds_grid")
+                                        .striped(true)
+                                        .min_col_width(0.0)
+                                        .spacing([12.0, 4.0])
+                                        .show(ui, |ui| {
+                                            for c in &self.profile_store.saved_credentials {
+                                                let is_def = self.profile_store.default_rdp_credential_id.as_deref() == Some(&c.id);
+                                                let star_label = if is_def {
+                                                    "★ По умолчанию (RDP)"
+                                                } else {
+                                                    "☆ Сделать по умолчанию (RDP)"
+                                                };
+                                                if ui.small_button(star_label).clicked() {
+                                                    set_default_id = Some(if is_def { None } else { Some(c.id.clone()) });
+                                                }
+                                                let dom = if c.domain.is_empty() {
+                                                    c.username.clone()
+                                                } else {
+                                                    format!("{}\\{}", c.domain, c.username)
+                                                };
+                                                ui.label(format!("{} ({})", c.label, dom));
+                                                if ui.small_button("🗑").on_hover_text("Удалить УЗ").clicked() {
                                                     del_cred_id = Some(c.id.clone());
                                                 }
-                                            });
+                                                ui.end_row();
+                                            }
                                         });
-                                    }
                                 });
+// === END: [2026-11-27] Сетка УЗ без right_to_left и понятная кнопка по умолчанию ===
 
                                 if let Some(def_opt) = set_default_id {
                                     self.profile_store.default_rdp_credential_id = def_opt;
@@ -4589,7 +4594,12 @@ fn render_rdp_pane(
 }
 // === END: [2026-11-27] Функция render_rdp_pane: полотно экрана RDP, тулбар, мышь, клавиатура и авторесайз ===
 
+// === START: [2026-11-27] Применение сохранённой УЗ только для RDP ===
 fn apply_rdp_credential(profile: &mut Profile, store: &ProfileStore) {
+    if profile.protocol != ProtocolKind::Rdp {
+        return;
+    }
+// === END: [2026-11-27] Применение сохранённой УЗ только для RDP ===
     let cred_id = profile
         .rdp_credential_id
         .as_deref()
