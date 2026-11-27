@@ -97,6 +97,7 @@ pub struct RdpSession {
     pub frame: Arc<Mutex<RdpFrameBuffer>>,
     tx: mpsc::UnboundedSender<RdpCmd>,
     last_sent_size: (u16, u16),
+    last_actual_mismatch_retry: Option<(u16, u16)>,
     pending_resize: Option<((u16, u16), Instant)>,
     last_clipboard_check: Instant,
     last_clipboard_text: String,
@@ -164,6 +165,7 @@ impl RdpSession {
             frame,
             tx,
             last_sent_size: (w, h),
+            last_actual_mismatch_retry: None,
             pending_resize: None,
             last_clipboard_check: Instant::now(),
             last_clipboard_text: String::new(),
@@ -189,6 +191,7 @@ impl RdpSession {
             frame: Arc::new(Mutex::new(RdpFrameBuffer::new(w, h))),
             tx,
             last_sent_size: (w, h),
+            last_actual_mismatch_retry: None,
             pending_resize: None,
             last_clipboard_check: Instant::now(),
             last_clipboard_text: String::new(),
@@ -207,6 +210,7 @@ impl RdpSession {
             frame: Arc::new(Mutex::new(RdpFrameBuffer::new(1280, 800))),
             tx,
             last_sent_size: (1280, 800),
+            last_actual_mismatch_retry: None,
             pending_resize: None,
             last_clipboard_check: Instant::now(),
             last_clipboard_text: String::new(),
@@ -303,9 +307,19 @@ impl RdpSession {
         }
         let target = adjust_rdp_dimensions(width, height);
         if target == self.last_sent_size {
-            self.pending_resize = None;
+            let actual = {
+                let fb = self.frame.lock().unwrap();
+                (fb.width, fb.height)
+            };
+            if actual.0 > 0 && actual != target && self.last_actual_mismatch_retry != Some(target) {
+                self.last_actual_mismatch_retry = Some(target);
+                self.pending_resize = Some((target, Instant::now()));
+            } else if actual == target {
+                self.pending_resize = None;
+            }
             return;
         }
+        self.last_actual_mismatch_retry = None;
         match self.pending_resize {
             Some((prev, _)) if prev == target => {}
             _ => {
