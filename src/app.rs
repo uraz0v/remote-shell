@@ -4273,12 +4273,28 @@ fn render_rdp_pane(
                             ..
                         } => {
                             if let Some(sc) = egui_key_to_scancode(key) {
-                                if modifiers.alt && pressed {
-                                    rdp.send_key_scancode(ironrdp_input::Scancode::from_u16(0x38), true);
+                                if pressed {
+                                    if modifiers.ctrl {
+                                        rdp.send_key_scancode(ironrdp_input::Scancode::from_u16(0x1D), true);
+                                    }
+                                    if modifiers.shift {
+                                        rdp.send_key_scancode(ironrdp_input::Scancode::from_u16(0x2A), true);
+                                    }
+                                    if modifiers.alt {
+                                        rdp.send_key_scancode(ironrdp_input::Scancode::from_u16(0x38), true);
+                                    }
                                 }
                                 rdp.send_key_scancode(sc, pressed);
-                                if modifiers.alt && !pressed {
-                                    rdp.send_key_scancode(ironrdp_input::Scancode::from_u16(0x38), false);
+                                if !pressed {
+                                    if modifiers.alt {
+                                        rdp.send_key_scancode(ironrdp_input::Scancode::from_u16(0x38), false);
+                                    }
+                                    if modifiers.shift {
+                                        rdp.send_key_scancode(ironrdp_input::Scancode::from_u16(0x2A), false);
+                                    }
+                                    if modifiers.ctrl {
+                                        rdp.send_key_scancode(ironrdp_input::Scancode::from_u16(0x1D), false);
+                                    }
                                 }
                             }
                         }
