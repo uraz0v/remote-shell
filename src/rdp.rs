@@ -28,7 +28,7 @@ use ironrdp_input::{
 };
 use ironrdp_pdu::gcc::{ConnectionType, KeyboardType};
 use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
-use ironrdp_pdu::rdp::client_info::{PerformanceFlags, TimezoneInfo};
+use ironrdp_pdu::rdp::client_info::{CompressionType, PerformanceFlags, TimezoneInfo};
 #[cfg(windows)]
 use ironrdp_rdpdr::NoopRdpdrBackend;
 use ironrdp_rdpdr::Rdpdr;
@@ -643,7 +643,7 @@ async fn run_rdp_loop(
         autologon: false,
         enable_audio_playback: false,
         enable_audio_capture: false,
-        compression_type: None,
+        compression_type: Some(CompressionType::Rdp61),
         pointer_software_rendering: true,
         multitransport_flags: None,
         performance_flags: PerformanceFlags::default(),
@@ -841,8 +841,13 @@ async fn run_rdp_loop(
                                     let mut fb = frame.lock().unwrap();
                                     fb.width = image.width();
                                     fb.height = image.height();
-                                    fb.rgba.clear();
-                                    fb.rgba.extend_from_slice(image.data());
+                                    let data = image.data();
+                                    if fb.rgba.len() == data.len() {
+                                        fb.rgba.copy_from_slice(data);
+                                    } else {
+                                        fb.rgba.resize(data.len(), 0);
+                                        fb.rgba.copy_from_slice(data);
+                                    }
                                     fb.dirty = true;
                                     if let Some(ctx) = &repaint_ctx {
                                         ctx.request_repaint();
