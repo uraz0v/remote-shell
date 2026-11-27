@@ -3,13 +3,20 @@
 use crate::profile::TerminalTheme;
 use egui::Color32;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use vt100::{Color as VtColor, Parser};
 // === END: [2026-11-27] Импорты AtomicU64 и Instant для отслеживания активности и прогресса ===
 
-const MAX_RAW_HISTORY_BYTES: usize = 512 * 1024;
+// === START: [2026-11-27] Настраиваемый лимит scrollback и оптимизация памяти (192 КБ raw_history) ===
+const MAX_RAW_HISTORY_BYTES: usize = 192 * 1024;
+static GLOBAL_SCROLLBACK_LINES: AtomicUsize = AtomicUsize::new(2000);
+
+pub fn set_global_scrollback(lines: usize) {
+    GLOBAL_SCROLLBACK_LINES.store(lines.clamp(200, 10000), Ordering::Relaxed);
+}
+// === END: [2026-11-27] Настраиваемый лимит scrollback и оптимизация памяти (192 КБ raw_history) ===
 // === END: [2026-11-27] Поддержка Reflow (raw_history до 512КБ) и извлечения истории экрана в SharedTerminal ===
 
 #[derive(Clone, Copy)]
@@ -148,9 +155,10 @@ pub struct SharedTerminal {
 
 impl SharedTerminal {
     pub fn new(cols: u16, rows: u16) -> Self {
+        let sb = GLOBAL_SCROLLBACK_LINES.load(Ordering::Relaxed);
         Self {
-            parser: Arc::new(Mutex::new(Parser::new(rows, cols, 5000))),
-            raw_history: Arc::new(Mutex::new(VecDeque::with_capacity(64 * 1024))),
+            parser: Arc::new(Mutex::new(Parser::new(rows, cols, sb))),
+            raw_history: Arc::new(Mutex::new(VecDeque::with_capacity(16 * 1024))),
             output_seq: Arc::new(AtomicU64::new(0)),
             last_output_ms: Arc::new(AtomicU64::new(now_millis())),
             progress: Arc::new(Mutex::new(None)),
@@ -288,7 +296,8 @@ impl SharedTerminal {
                     .map(|h| h.iter().copied().collect())
                     .unwrap_or_default();
                 if !history_snapshot.is_empty() {
-                    let mut new_parser = Parser::new(rows, cols, 5000);
+                    let sb = GLOBAL_SCROLLBACK_LINES.load(Ordering::Relaxed);
+                    let mut new_parser = Parser::new(rows, cols, sb);
                     new_parser.process(&history_snapshot);
                     *parser = new_parser;
                     return;

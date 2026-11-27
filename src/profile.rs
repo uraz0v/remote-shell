@@ -224,6 +224,8 @@ pub struct ProfileStore {
     pub highlight_terminal_syntax: bool,
     #[serde(default)]
     pub highlight_settings: HighlightSettings,
+    #[serde(default = "default_scrollback_lines")]
+    pub scrollback_lines: usize,
     #[serde(default)]
     pub saved_tabs: Vec<SavedTab>,
     #[serde(default)]
@@ -304,6 +306,10 @@ fn default_notify_output_lines() -> usize {
     2
 }
 
+fn default_scrollback_lines() -> usize {
+    2000
+}
+
 fn default_notify_min_secs() -> u64 {
     3
 }
@@ -357,6 +363,7 @@ impl Default for ProfileStore {
             notify_error_keywords: default_notify_error_keywords(),
             highlight_terminal_syntax: true,
             highlight_settings: HighlightSettings::default(),
+            scrollback_lines: default_scrollback_lines(),
             saved_tabs: Vec::new(),
             saved_active_tab: 0,
         }
@@ -405,6 +412,9 @@ impl ProfileStore {
                 if store.notify_idle_ms < 300 || store.notify_idle_ms > 30000 {
                     store.notify_idle_ms = default_notify_idle_ms();
                 }
+                if store.scrollback_lines < 200 || store.scrollback_lines > 10000 {
+                    store.scrollback_lines = default_scrollback_lines();
+                }
                 store.window_state = store.window_state.sanitized();
                 return store;
             }
@@ -430,6 +440,7 @@ impl ProfileStore {
             notify_error_keywords: default_notify_error_keywords(),
             highlight_terminal_syntax: true,
             highlight_settings: HighlightSettings::default(),
+            scrollback_lines: default_scrollback_lines(),
             saved_tabs: Vec::new(),
             saved_active_tab: 0,
         };

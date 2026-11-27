@@ -5,7 +5,9 @@ use crate::profile::{
     SavedSplitNode, SavedTab, TerminalTheme,
 };
 use crate::session::{RemoteFileEntry, Session};
-use crate::terminal::{compute_row_highlights, get_theme_palette, vt_color_to_egui};
+use crate::terminal::{
+    compute_row_highlights, get_theme_palette, set_global_scrollback, vt_color_to_egui,
+};
 use chrono::{DateTime, Local};
 use eframe::egui::{
     self,
@@ -349,6 +351,7 @@ pub struct SshApp {
 impl SshApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let store = ProfileStore::load();
+        set_global_scrollback(store.scrollback_lines);
         let default_user = store.default_username.clone();
         let font_family = store.font_family.clone();
         Self::setup_fonts(&cc.egui_ctx, &font_family);
@@ -1790,6 +1793,25 @@ impl eframe::App for SshApp {
                                         }
                                         ui.end_row();
 
+// === START: [2026-11-27] Настройка глубины истории терминала (scrollback_lines) для экономии ОЗУ ===
+                                        ui.label("Строк истории (scrollback):");
+                                        if ui
+                                            .add(
+                                                egui::DragValue::new(
+                                                    &mut self.profile_store.scrollback_lines,
+                                                )
+                                                .range(200..=10000)
+                                                .speed(50.0),
+                                            )
+                                            .on_hover_text("Влияет на потребление ОЗУ (меньше строк = меньше памяти)")
+                                            .changed()
+                                        {
+                                            set_global_scrollback(self.profile_store.scrollback_lines);
+                                            let _ = self.profile_store.save();
+                                        }
+                                        ui.end_row();
+// === END: [2026-11-27] Настройка глубины истории терминала (scrollback_lines) для экономии ОЗУ ===
+
 // === START: [2026-11-27] Расширенные настройки уведомлений (строки, длительность, пауза, исключения, ошибки) ===
                                         ui.label("Строк вывода в уведомлении:");
                                         if ui
@@ -2643,7 +2665,20 @@ impl eframe::App for SshApp {
         }
 // === END: [2026-11-27] Отрисовка Split-дерева панелей терминала и рассылка ввода (Broadcast) ===
 
-        ctx.request_repaint_after(std::time::Duration::from_millis(25));
+// === START: [2026-11-27] Адаптивный repaint (25 мс при активности, 350 мс в простое) для экономии CPU и ОЗУ ===
+        let recently_active_output = self.tabs.iter().any(|t| {
+            t.panes
+                .iter()
+                .any(|p| p.terminal.last_output_elapsed_ms() < 1500)
+        });
+        let has_input_events = ctx.input(|i| !i.events.is_empty());
+        let repaint_ms = if recently_active_output || has_input_events || modal_open {
+            25
+        } else {
+            350
+        };
+        ctx.request_repaint_after(std::time::Duration::from_millis(repaint_ms));
+// === END: [2026-11-27] Адаптивный repaint (25 мс при активности, 350 мс в простое) для экономии CPU и ОЗУ ===
     }
 }
 
