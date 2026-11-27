@@ -80,6 +80,8 @@ pub enum SessionKind {
         profile: Profile,
         rdp: RdpSession,
         texture: Option<eframe::egui::TextureHandle>,
+        user_buf: String,
+        pass_buf: String,
     },
 // === END: [2026-11-27] Вариант SessionKind::Rdp для встроенных RDP-вкладок ===
 }
@@ -971,7 +973,17 @@ impl Session {
             format!("{} ({})", profile.name, profile.host)
         };
         let (tx, _rx) = unbounded();
-        let rdp = RdpSession::connect(profile.clone(), width, height, ctx);
+        let has_password = profile
+            .session_password
+            .as_deref()
+            .map(|s| !s.is_empty())
+            .unwrap_or(false);
+        let rdp = if has_password {
+            RdpSession::connect(profile.clone(), width, height, ctx)
+        } else {
+            RdpSession::pending_password(profile.clone(), width, height, ctx)
+        };
+        let user_buf = profile.username.clone();
         Self {
             id: format!(
                 "rdp_{}",
@@ -986,6 +998,8 @@ impl Session {
                 profile,
                 rdp,
                 texture: None,
+                user_buf,
+                pass_buf: String::new(),
             },
             tx_cmd: tx,
             paste_delay_ms: 0,
@@ -1019,14 +1033,18 @@ impl Session {
         &Profile,
         &mut RdpSession,
         &mut Option<eframe::egui::TextureHandle>,
+        &mut String,
+        &mut String,
     )> {
         if let SessionKind::Rdp {
             profile,
             rdp,
             texture,
+            user_buf,
+            pass_buf,
         } = &mut self.kind
         {
-            Some((profile, rdp, texture))
+            Some((profile, rdp, texture, user_buf, pass_buf))
         } else {
             None
         }

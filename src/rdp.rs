@@ -49,6 +49,7 @@ use crate::profile::Profile;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RdpStatus {
+    NeedPassword,
     Connecting,
     Connected,
     Error(String),
@@ -154,6 +155,37 @@ impl RdpSession {
             last_clipboard_text: String::new(),
             repaint_ctx,
         }
+    }
+
+    pub fn pending_password(
+        profile: Profile,
+        initial_width: u16,
+        initial_height: u16,
+        repaint_ctx: Option<egui::Context>,
+    ) -> Self {
+        let (w, h) = if profile.rdp_auto_resize {
+            adjust_rdp_dimensions(initial_width, initial_height)
+        } else {
+            adjust_rdp_dimensions(profile.rdp_width, profile.rdp_height)
+        };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        Self {
+            profile,
+            status: Arc::new(Mutex::new(RdpStatus::NeedPassword)),
+            frame: Arc::new(Mutex::new(RdpFrameBuffer::new(w, h))),
+            tx,
+            last_sent_size: (w, h),
+            pending_resize: None,
+            last_clipboard_check: Instant::now(),
+            last_clipboard_text: String::new(),
+            repaint_ctx,
+        }
+    }
+
+    pub fn connect_with_password(&mut self, username: String, password: String, width: u16, height: u16) {
+        self.profile.username = username;
+        self.profile.session_password = if password.is_empty() { None } else { Some(password) };
+        self.reconnect(width, height);
     }
 
     pub fn reconnect(&mut self, width: u16, height: u16) {
@@ -726,7 +758,11 @@ async fn run_rdp_loop(
     {
         Ok(res) => res,
         Err(e) => {
-            *status.lock().unwrap() = RdpStatus::Error(format!("Ошибка авторизации RDP: {e}"));
+            let mut detail = format!("{e}");
+            if let Some(src) = std::error::Error::source(&e) {
+                detail.push_str(&format!(" ({src})"));
+            }
+            *status.lock().unwrap() = RdpStatus::Error(format!("Ошибка авторизации RDP: {detail}"));
             if let Some(ctx) = repaint_ctx {
                 ctx.request_repaint();
             }

@@ -3886,7 +3886,7 @@ fn render_rdp_pane(
     let mut toggle_fullscreen = false;
     let mut ext_err: Option<String> = None;
 
-    if let Some((profile, rdp, texture)) = session.rdp_mut() {
+    if let Some((profile, rdp, texture, user_buf, pass_buf)) = session.rdp_mut() {
         let status = rdp.get_status();
         let prof_clone = profile.clone();
         let is_fs = *rcx.rdp_fullscreen;
@@ -3896,6 +3896,11 @@ fn render_rdp_pane(
             |ui| {
             ui.horizontal(|ui| {
                 let (dot, st_text, st_col) = match &status {
+                    RdpStatus::NeedPassword => (
+                        "🔑",
+                        format!("Требуется пароль для {}@{}:{}", prof_clone.username, prof_clone.host, prof_clone.port),
+                        Color32::from_rgb(250, 204, 21),
+                    ),
                     RdpStatus::Connecting => (
                         "🟡",
                         format!("Подключение к {}:{}...", prof_clone.host, prof_clone.port),
@@ -4046,24 +4051,87 @@ fn render_rdp_pane(
         }
 
         if status != RdpStatus::Connected {
-            let msg = match &status {
-                RdpStatus::Connecting => format!("Подключение к RDP {}:{}...", prof_clone.host, prof_clone.port),
-                RdpStatus::Error(e) => format!("Ошибка RDP:\n{e}"),
-                RdpStatus::Closed => "RDP-сессия завершена".to_string(),
-                RdpStatus::Connected => String::new(),
-            };
             ui.painter().rect_filled(
                 canvas_rect,
                 0.0,
-                Color32::from_rgba_unmultiplied(0, 0, 0, 165),
+                Color32::from_rgba_unmultiplied(0, 0, 0, 175),
             );
-            ui.painter().text(
-                canvas_rect.center(),
-                egui::Align2::CENTER_CENTER,
-                msg,
-                FontId::proportional(15.0),
-                Color32::WHITE,
-            );
+            let needs_auth_form = match &status {
+                RdpStatus::NeedPassword => true,
+                RdpStatus::Error(e) => e.contains("CredSSP") || e.contains("авторизац"),
+                _ => false,
+            };
+            if needs_auth_form {
+                let mut submit_auth = false;
+                let form_rect = Rect::from_center_size(canvas_rect.center(), Vec2::new(340.0, 190.0));
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(form_rect), |ui| {
+                    egui::Frame::window(ui.style())
+                        .fill(Color32::from_rgb(20, 25, 34))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(56, 189, 248)))
+                        .show(ui, |ui| {
+                            ui.set_min_width(310.0);
+                            ui.label(
+                                RichText::new(format!("🔑 Вход на RDP {}:{}", prof_clone.host, prof_clone.port))
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            );
+                            if let RdpStatus::Error(err) = &status {
+                                ui.label(
+                                    RichText::new(err)
+                                        .small()
+                                        .color(Color32::from_rgb(248, 113, 113)),
+                                );
+                            }
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.label("Логин:  ");
+                                ui.add(egui::TextEdit::singleline(user_buf).desired_width(210.0));
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Пароль:");
+                                let pw_edit = ui.add(
+                                    egui::TextEdit::singleline(pass_buf)
+                                        .password(true)
+                                        .desired_width(210.0)
+                                        .hint_text("введите пароль..."),
+                                );
+                                if pw_edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                                    submit_auth = true;
+                                }
+                            });
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                if ui.button(RichText::new("🔌 Подключиться").strong()).clicked() {
+                                    submit_auth = true;
+                                }
+                                if ui.button("🖥 Внешний клиент").clicked() {
+                                    if let Err(e) = launch_external_rdp(&prof_clone) {
+                                        ext_err = Some(e);
+                                    }
+                                }
+                            });
+                        });
+                });
+                if submit_auth {
+                    let w = canvas_rect.width().round().max(320.0) as u16;
+                    let h = canvas_rect.height().round().max(240.0) as u16;
+                    rdp.connect_with_password(user_buf.clone(), pass_buf.clone(), w, h);
+                }
+            } else {
+                let msg = match &status {
+                    RdpStatus::Connecting => format!("Подключение к RDP {}:{}...", prof_clone.host, prof_clone.port),
+                    RdpStatus::Error(e) => format!("Ошибка RDP:\n{e}"),
+                    RdpStatus::Closed => "RDP-сессия завершена".to_string(),
+                    RdpStatus::Connected | RdpStatus::NeedPassword => String::new(),
+                };
+                ui.painter().text(
+                    canvas_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    msg,
+                    FontId::proportional(15.0),
+                    Color32::WHITE,
+                );
+            }
         }
 
         if let Some(err) = ext_err {
