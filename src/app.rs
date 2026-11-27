@@ -2251,17 +2251,41 @@ impl eframe::App for SshApp {
                         self.sftp_panel_gen = self.sftp_panel_gen.wrapping_add(1);
                     }
                 }
-                let max_name_chars = files
-                    .iter()
-                    .filter(|f| f.name != "." && f.name != "..")
-                    .map(|f| f.name.chars().count())
-                    .max()
-                    .unwrap_or(18)
-                    .min(36);
-                let char_px = (self.profile_store.ui_font_size * 0.56).max(7.5);
+                let ui_font = FontId::proportional(self.profile_store.ui_font_size);
+                let (max_name_px, fixed_cols_px) = ctx.fonts(|f| {
+                    let name_w = files
+                        .iter()
+                        .filter(|e| e.name != "." && e.name != "..")
+                        .map(|e| {
+                            let (icon, _) = file_icon_and_color(e);
+                            let txt = format!("{}  {}", icon, e.name);
+                            f.layout_no_wrap(txt, ui_font.clone(), Color32::WHITE)
+                                .size()
+                                .x
+                        })
+                        .fold(60.0f32, f32::max);
+                    let size_w = f
+                        .layout_no_wrap("999.99 MB".to_string(), ui_font.clone(), Color32::WHITE)
+                        .size()
+                        .x;
+                    let date_w = f
+                        .layout_no_wrap(
+                            "2026-11-27 05:58".to_string(),
+                            ui_font.clone(),
+                            Color32::WHITE,
+                        )
+                        .size()
+                        .x;
+                    let perm_w = f
+                        .layout_no_wrap("drwxrwxrwx".to_string(), ui_font.clone(), Color32::WHITE)
+                        .size()
+                        .x;
+                    // Чекбокс + кнопка ⬇ (~48px) + 4 интервала между 5 столбцами (32px) + поля и скроллбар (~34px)
+                    (name_w, 48.0 + size_w + date_w + perm_w + 32.0 + 34.0)
+                });
                 let screen_w = ctx.screen_rect().width();
-                let max_allowed = (screen_w * 0.65).min(860.0).max(455.0);
-                let ideal_width = (375.0 + (max_name_chars as f32) * char_px).clamp(455.0, max_allowed);
+                let max_allowed = (screen_w * 0.65).min(860.0).max(460.0);
+                let ideal_width = (max_name_px + fixed_cols_px).clamp(420.0, max_allowed);
 
                 let panel_id = format!("session_sftp_drawer_{}", self.sftp_panel_gen);
                 egui::SidePanel::right(panel_id)
