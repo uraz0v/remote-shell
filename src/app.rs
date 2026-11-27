@@ -2431,10 +2431,13 @@ impl eframe::App for SshApp {
                                                 }
                                                 ui.label(RichText::new(&p.name).strong());
                                                 let eff_user = if p.protocol == ProtocolKind::Rdp {
-                                                    let cid = p
-                                                        .rdp_credential_id
-                                                        .as_deref()
-                                                        .or(self.profile_store.default_rdp_credential_id.as_deref());
+                                                    let cid = p.rdp_credential_id.as_deref().or_else(|| {
+                                                        if p.username.trim().is_empty() {
+                                                            self.profile_store.default_rdp_credential_id.as_deref()
+                                                        } else {
+                                                            None
+                                                        }
+                                                    });
                                                     cid.and_then(|id| {
                                                         self.profile_store
                                                             .saved_credentials
@@ -4662,10 +4665,13 @@ fn apply_rdp_credential(profile: &mut Profile, store: &ProfileStore) {
         return;
     }
 // === END: [2026-11-27] Применение сохранённой УЗ только для RDP ===
-    let cred_id = profile
-        .rdp_credential_id
-        .as_deref()
-        .or(store.default_rdp_credential_id.as_deref());
+    let cred_id = profile.rdp_credential_id.as_deref().or_else(|| {
+        if profile.username.trim().is_empty() {
+            store.default_rdp_credential_id.as_deref()
+        } else {
+            None
+        }
+    });
     if let Some(cid) = cred_id {
         if let Some(cred) = store.saved_credentials.iter().find(|c| c.id == cid) {
             profile.username = cred.username.clone();
