@@ -2260,8 +2260,8 @@ impl eframe::App for SshApp {
                     .min(36);
                 let char_px = (self.profile_store.ui_font_size * 0.56).max(7.5);
                 let screen_w = ctx.screen_rect().width();
-                let max_allowed = (screen_w * 0.65).min(860.0).max(520.0);
-                let ideal_width = (410.0 + (max_name_chars as f32) * char_px).clamp(520.0, max_allowed);
+                let max_allowed = (screen_w * 0.65).min(860.0).max(455.0);
+                let ideal_width = (375.0 + (max_name_chars as f32) * char_px).clamp(455.0, max_allowed);
 
                 let panel_id = format!("session_sftp_drawer_{}", self.sftp_panel_gen);
                 egui::SidePanel::right(panel_id)
