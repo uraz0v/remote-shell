@@ -4694,15 +4694,27 @@ fn render_rdp_pane(
                 }
                 *rcx.rdp_prev_mods = cur_mods;
 
+// === START: [2026-11-27] Блокировка отправки клавиш/текста в RDP при зажатом macOS Cmd ===
                 let events = rcx.ctx.input(|i| i.events.clone());
                 for ev in events {
                     match ev {
-                        egui::Event::Key { key, pressed, .. } => {
+                        egui::Event::Key {
+                            key,
+                            pressed,
+                            modifiers,
+                            ..
+                        } => {
+                            if modifiers.mac_cmd || cur_mods.mac_cmd {
+                                continue;
+                            }
                             if let Some(sc) = egui_key_to_scancode(key) {
                                 rdp.send_key_scancode(sc, pressed);
                             }
                         }
                         egui::Event::Text(txt) => {
+                            if cur_mods.mac_cmd {
+                                continue;
+                            }
                             for ch in txt.chars() {
                                 if !ch.is_control() {
                                     rdp.send_unicode_char(ch);
@@ -4712,6 +4724,7 @@ fn render_rdp_pane(
                         _ => {}
                     }
                 }
+// === END: [2026-11-27] Блокировка отправки клавиш/текста в RDP при зажатом macOS Cmd ===
             }
         }
 
