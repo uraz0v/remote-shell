@@ -2538,9 +2538,15 @@ impl eframe::App for SshApp {
                     session.request_sftp_list(&path);
                 }
                 if !download_items.is_empty() {
+// === START: [2026-11-27] Каталог «Загрузки» по умолчанию при скачивании по SFTP ===
+                    let dl_dir = dirs::download_dir().or_else(dirs::home_dir);
                     if download_items.len() == 1 && !download_items[0].2 {
                         let (remote, name, _) = &download_items[0];
-                        if let Some(dest) = rfd::FileDialog::new().set_file_name(name).save_file() {
+                        let mut dlg = rfd::FileDialog::new().set_file_name(name);
+                        if let Some(dir) = &dl_dir {
+                            dlg = dlg.set_directory(dir);
+                        }
+                        if let Some(dest) = dlg.save_file() {
                             if let Some(parent) = dest.parent() {
                                 let dest_name = dest
                                     .file_name()
@@ -2552,10 +2558,17 @@ impl eframe::App for SshApp {
                                 );
                             }
                         }
-                    } else if let Some(target_dir) = rfd::FileDialog::new().pick_folder() {
-                        session.request_sftp_download_items(download_items, target_dir);
-                        self.sftp_selected.clear();
+                    } else {
+                        let mut dlg = rfd::FileDialog::new();
+                        if let Some(dir) = &dl_dir {
+                            dlg = dlg.set_directory(dir);
+                        }
+                        if let Some(target_dir) = dlg.pick_folder() {
+                            session.request_sftp_download_items(download_items, target_dir);
+                            self.sftp_selected.clear();
+                        }
                     }
+// === END: [2026-11-27] Каталог «Загрузки» по умолчанию при скачивании по SFTP ===
                 }
             }
             } // end active_session_mut (SFTP)
