@@ -978,10 +978,12 @@ impl Session {
             .as_deref()
             .map(|s| !s.is_empty())
             .unwrap_or(false);
-        let rdp = if has_password {
-            RdpSession::connect(profile.clone(), width, height, ctx)
-        } else {
+        let rdp = if !has_password {
             RdpSession::pending_password(profile.clone(), width, height, ctx)
+        } else if width == 0 || height == 0 {
+            RdpSession::deferred_connect(profile.clone(), ctx)
+        } else {
+            RdpSession::connect(profile.clone(), width, height, ctx)
         };
         let user_buf = profile.username.clone();
         Self {

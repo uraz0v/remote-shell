@@ -440,20 +440,10 @@ impl SshApp {
                                 p.session_password = load_vault_password(&vault_key_for_profile(&p));
                             }
                             if p.protocol == ProtocolKind::Rdp {
-                                let ws = app.profile_store.window_state.sanitized();
-                                let ppp = cc.egui_ctx.pixels_per_point();
-                                let (iw, ih) = if p.rdp_auto_resize {
-                                    (
-                                        ((ws.width - 6.0) * ppp).round().clamp(640.0, 3840.0) as u16,
-                                        ((ws.height - 66.0) * ppp).round().clamp(400.0, 2400.0) as u16,
-                                    )
-                                } else {
-                                    (p.rdp_width, p.rdp_height)
-                                };
                                 Ok(Session::new_rdp(
                                     p.clone(),
-                                    iw,
-                                    ih,
+                                    0,
+                                    0,
                                     Some(cc.egui_ctx.clone()),
                                 ))
                             } else {
@@ -4116,9 +4106,7 @@ fn render_rdp_pane(
             ui.painter().image(tex.id(), draw_rect, uv, Color32::WHITE);
         }
 
-        let show_overlay = status != RdpStatus::Connected
-            && status != RdpStatus::NeedReconnect
-            && !(status == RdpStatus::Connecting && texture.is_some());
+        let show_overlay = status != RdpStatus::Connected && status != RdpStatus::NeedReconnect;
         if show_overlay {
             ui.painter().rect_filled(
                 canvas_rect,
