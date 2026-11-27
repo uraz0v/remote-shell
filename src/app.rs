@@ -3224,9 +3224,19 @@ fn render_single_pane(
 
     let palette = rcx.palette;
     let painter = ui.painter_at(term_rect);
-    if let Ok(parser) = session.terminal.parser.lock() {
+    let mut sb_info: Option<(usize, usize)> = None; // (scrollback_offset, max_scrollback)
+    if let Ok(mut parser) = session.terminal.parser.lock() {
+        let is_alt_screen = parser.screen().alternate_screen();
+        let scrollback_offset = parser.screen().scrollback();
+        if !is_alt_screen {
+            parser.set_scrollback(usize::MAX);
+            let max_sb = parser.screen().scrollback();
+            parser.set_scrollback(scrollback_offset);
+            if max_sb > 0 {
+                sb_info = Some((scrollback_offset, max_sb));
+            }
+        }
         let screen = parser.screen();
-        let scrollback_offset = screen.scrollback();
         let (cur_row, cur_col) = screen.cursor_position();
         let hide_cursor = screen.hide_cursor() || scrollback_offset > 0;
 
@@ -3363,7 +3373,7 @@ fn render_single_pane(
         }
         if scrollback_offset > 0 {
             let badge_text = format!("↑ {}", scrollback_offset);
-            let badge_pos = Pos2::new(term_rect.max.x - 10.0, term_rect.max.y - 8.0);
+            let badge_pos = Pos2::new(term_rect.max.x - 16.0, term_rect.max.y - 8.0);
             let badge_rect = Rect::from_min_max(
                 Pos2::new(badge_pos.x - 56.0, badge_pos.y - 18.0),
                 badge_pos,
@@ -3378,6 +3388,49 @@ fn render_single_pane(
             );
         }
     }
+
+// === START: [2026-11-27] Ползунок прокрутки (Scrollbar) по правому краю окна терминала ===
+    if let Some((sb_offset, max_sb)) = sb_info {
+        let track_w = 8.0f32;
+        let track_rect = Rect::from_min_max(
+            Pos2::new((term_rect.max.x - track_w).max(term_rect.min.x), term_rect.min.y + 2.0),
+            Pos2::new(term_rect.max.x, term_rect.max.y - 2.0),
+        );
+        let track_h = track_rect.height().max(24.0);
+        let total_lines = (rows as f32) + (max_sb as f32);
+        let thumb_h = ((rows as f32 / total_lines) * track_h).clamp(22.0, track_h);
+        let frac = 1.0 - (sb_offset as f32 / max_sb as f32).clamp(0.0, 1.0);
+        let thumb_y = track_rect.min.y + frac * (track_h - thumb_h);
+        let thumb_rect = Rect::from_min_max(
+            Pos2::new(track_rect.min.x + 1.0, thumb_y),
+            Pos2::new(track_rect.max.x - 1.0, thumb_y + thumb_h),
+        );
+
+        let sb_resp = ui.interact(track_rect, Id::new(("pane_sb", pane_idx)), Sense::click_and_drag());
+        if (sb_resp.clicked() || sb_resp.dragged()) && !rcx.modal_open {
+            if let Some(pos) = sb_resp.interact_pointer_pos() {
+                let travel = (track_h - thumb_h).max(1.0);
+                let new_frac = ((pos.y - track_rect.min.y - thumb_h * 0.5) / travel).clamp(0.0, 1.0);
+                let new_sb = ((1.0 - new_frac) * (max_sb as f32)).round() as usize;
+                if let Ok(mut parser) = session.terminal.parser.lock() {
+                    parser.set_scrollback(new_sb);
+                }
+            }
+        }
+
+        painter.rect_filled(
+            track_rect,
+            3.0,
+            Color32::from_rgba_unmultiplied(30, 36, 48, 85),
+        );
+        let thumb_col = if sb_resp.hovered() || sb_resp.dragged() {
+            Color32::from_rgb(96, 165, 250)
+        } else {
+            Color32::from_rgba_unmultiplied(130, 145, 170, 160)
+        };
+        painter.rect_filled(thumb_rect, 3.0, thumb_col);
+    }
+// === END: [2026-11-27] Ползунок прокрутки (Scrollbar) по правому краю окна терминала ===
 }
 // === END: [2026-11-27] Рекурсивный рендер SplitNode и отдельной панели терминала ===
 
