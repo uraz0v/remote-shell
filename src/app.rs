@@ -356,6 +356,9 @@ pub struct SshApp {
     pub new_cred_user: String,
     pub new_cred_pass: String,
     pub quick_connect_rdp_cred_id: Option<String>,
+// === START: [2026-11-27] Подтверждение удаления профиля из быстрого подключения ===
+    pub confirm_delete_profile: Option<(String, String)>,
+// === END: [2026-11-27] Подтверждение удаления профиля из быстрого подключения ===
     pub egui_ctx: egui::Context,
 // === END: [2026-11-27] Поля редактирования RDP-разрешения и уведомления внешнего запуска ===
 
@@ -430,6 +433,7 @@ impl SshApp {
             new_cred_user: String::new(),
             new_cred_pass: String::new(),
             quick_connect_rdp_cred_id: store_default_cred.clone(),
+            confirm_delete_profile: None,
             egui_ctx: cc.egui_ctx.clone(),
             suppress_terminal_input_frames: 0,
             checked_monitor_bounds: false,
@@ -1800,6 +1804,11 @@ impl eframe::App for SshApp {
                                 if ui.small_button("✏").on_hover_text("Редактировать профиль").clicked() {
                                     edit_profile = Some(p.clone());
                                 }
+// === START: [2026-11-27] Кнопка удаления профиля с подтверждением в быстром подключении ===
+                                if ui.small_button("🗑").on_hover_text("Удалить профиль").clicked() {
+                                    self.confirm_delete_profile = Some((p.id.clone(), p.name.clone()));
+                                }
+// === END: [2026-11-27] Кнопка удаления профиля с подтверждением в быстром подключении ===
                             });
                         }
                     }
@@ -1810,6 +1819,29 @@ impl eframe::App for SshApp {
                         self.show_quick_connect = false;
                         self.open_profile_editor(p);
                     }
+
+// === START: [2026-11-27] Диалог подтверждения удаления профиля ===
+                    if let Some((del_id, del_name)) = self.confirm_delete_profile.clone() {
+                        egui::Window::new("Подтверждение удаления")
+                            .collapsible(false)
+                            .resizable(false)
+                            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                            .show(ctx, |ui| {
+                                ui.label(format!("Удалить профиль «{}»?", del_name));
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    if ui.button("🗑 Удалить").clicked() {
+                                        self.profile_store.profiles.retain(|pr| pr.id != del_id);
+                                        let _ = self.profile_store.save();
+                                        self.confirm_delete_profile = None;
+                                    }
+                                    if ui.button("Отмена").clicked() {
+                                        self.confirm_delete_profile = None;
+                                    }
+                                });
+                            });
+                    }
+// === END: [2026-11-27] Диалог подтверждения удаления профиля ===
 
                     ui.separator();
                     let (enter_plain, shift_enter, cmd_enter, esc_pressed) = ui.input(|i| {
@@ -1878,12 +1910,15 @@ impl eframe::App for SshApp {
                 let mut edit_prof: Option<Profile> = None;
                 let mut delete_id: Option<String> = None;
 
-// === START: [2026-11-27] Адаптивный размер окна настроек ===
+// === START: [2026-11-27] Предсказуемый размер окна настроек ===
                 let max_scroll_h = (ctx.screen_rect().height() - 180.0).max(240.0);
                 egui::Window::new("⚙ Настройки и профили")
                     .open(&mut open_flag)
-                    .auto_sized()
-// === END: [2026-11-27] Адаптивный размер окна настроек ===
+                    .resizable(true)
+                    .default_size([660.0, 560.0])
+                    .min_width(500.0)
+                    .max_width(820.0)
+// === END: [2026-11-27] Предсказуемый размер окна настроек ===
                     .show(ctx, |ui| {
                         ui.horizontal(|ui| {
                             if ui
@@ -2342,32 +2377,20 @@ impl eframe::App for SshApp {
                             }
 // === END: [2026-11-27] Вкладка настроек горячих клавиш (переназначение и сброс) ===
                             SettingsTab::Profiles => {
+// === START: [2026-11-27] Перенос default_username во вкладку УЗ ===
                                 ui.horizontal(|ui| {
-                                    ui.label("Пользователь по умолчанию:");
-                                    if ui
-                                        .add(
-                                            egui::TextEdit::singleline(
-                                                &mut self.profile_store.default_username,
-                                            )
-                                            .desired_width(140.0),
-                                        )
-                                        .changed()
-                                    {
-                                        let _ = self.profile_store.save();
-                                    }
                                     if ui.button("➕ Новый профиль").clicked() {
                                         let mut np = Profile::default();
                                         np.username = self.profile_store.default_username.clone();
                                         edit_prof = Some(np);
                                     }
-                                });
-                                ui.add_space(4.0);
-                                ui.horizontal(|ui| {
+                                    ui.separator();
                                     ui.label("Фильтр:");
                                     ui.selectable_value(&mut self.profiles_filter, ProfileFilter::All, "Все");
                                     ui.selectable_value(&mut self.profiles_filter, ProfileFilter::Ssh, "🔌 SSH");
                                     ui.selectable_value(&mut self.profiles_filter, ProfileFilter::Rdp, "🖥 RDP");
                                 });
+// === END: [2026-11-27] Перенос default_username во вкладку УЗ ===
                                 ui.separator();
 
                                 let mut sorted: Vec<Profile> = self
@@ -2452,6 +2475,23 @@ impl eframe::App for SshApp {
 // === END: [2026-11-27] Сетка профилей и динамическая высота ===
                             }
                             SettingsTab::Credentials => {
+// === START: [2026-11-27] Пользователь по умолчанию для SSH во вкладке УЗ ===
+                                ui.horizontal(|ui| {
+                                    ui.label("Пользователь по умолчанию (SSH):");
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(
+                                                &mut self.profile_store.default_username,
+                                            )
+                                            .desired_width(160.0),
+                                        )
+                                        .changed()
+                                    {
+                                        let _ = self.profile_store.save();
+                                    }
+                                });
+                                ui.separator();
+// === END: [2026-11-27] Пользователь по умолчанию для SSH во вкладке УЗ ===
                                 ui.label(
                                     RichText::new("Сохранённые учётные записи (пароли хранятся в зашифрованном vault.dat):")
                                         .small()
