@@ -50,6 +50,7 @@ use crate::profile::Profile;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RdpStatus {
     NeedPassword,
+    NeedReconnect,
     Connecting,
     Connected,
     Error(String),
@@ -79,7 +80,7 @@ pub enum RdpCmd {
     Resize { width: u16, height: u16 },
     LocalClipboardText(String),
     CtrlAltDel,
-    CtrlShiftEsc,
+    CtrlShiftEnd,
     Close,
 }
 
@@ -261,8 +262,8 @@ impl RdpSession {
         let _ = self.tx.send(RdpCmd::CtrlAltDel);
     }
 
-    pub fn send_ctrl_shift_esc(&self) {
-        let _ = self.tx.send(RdpCmd::CtrlShiftEsc);
+    pub fn send_ctrl_shift_end(&self) {
+        let _ = self.tx.send(RdpCmd::CtrlShiftEnd);
     }
 
     pub fn request_resize(&mut self, width: u16, height: u16) {
@@ -816,7 +817,10 @@ async fn run_rdp_loop(
                                             need_repaint = true;
                                         }
                                         ActiveStageOutput::DeactivateAll => {
-                                            // Сервер инициировал реконфигурацию экрана/сессии
+                                            // Сервер инициировал реконфигурацию экрана/сессии — мягко переподключаемся с новым размером
+                                            *status.lock().unwrap() = RdpStatus::NeedReconnect;
+                                            if let Some(ctx) = repaint_ctx { ctx.request_repaint(); }
+                                            return;
                                         }
                                         ActiveStageOutput::Terminate(_) => {
                                             *status.lock().unwrap() = RdpStatus::Closed;
@@ -884,12 +888,12 @@ async fn run_rdp_loop(
                             }
                         }
                     }
-                    RdpCmd::CtrlShiftEsc => {
+                    RdpCmd::CtrlShiftEnd => {
                         let ops = [
-                            InputOp::KeyPressed(Scancode::from_u16(0x1D)), // Left Ctrl
-                            InputOp::KeyPressed(Scancode::from_u16(0x2A)), // Left Shift
-                            InputOp::KeyPressed(Scancode::from_u16(0x01)), // Escape
-                            InputOp::KeyReleased(Scancode::from_u16(0x01)),
+                            InputOp::KeyPressed(Scancode::from_u16(0x1D)),   // Left Ctrl
+                            InputOp::KeyPressed(Scancode::from_u16(0x2A)),   // Left Shift
+                            InputOp::KeyPressed(Scancode::from_u16(0xE04F)), // End
+                            InputOp::KeyReleased(Scancode::from_u16(0xE04F)),
                             InputOp::KeyReleased(Scancode::from_u16(0x2A)),
                             InputOp::KeyReleased(Scancode::from_u16(0x1D)),
                         ];

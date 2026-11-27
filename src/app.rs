@@ -878,9 +878,10 @@ impl SshApp {
             } else {
                 let (init_w, init_h) = if profile.rdp_auto_resize {
                     let sr = self.egui_ctx.screen_rect();
+                    let ppp = self.egui_ctx.pixels_per_point();
                     (
-                        (sr.width() - 6.0).round().max(640.0) as u16,
-                        (sr.height() - 66.0).round().max(400.0) as u16,
+                        ((sr.width() - 6.0) * ppp).round().clamp(640.0, 3840.0) as u16,
+                        ((sr.height() - 66.0) * ppp).round().clamp(400.0, 2400.0) as u16,
                     )
                 } else {
                     (profile.rdp_width, profile.rdp_height)
@@ -3897,17 +3898,26 @@ fn render_rdp_pane(
     rcx: &mut PaneRenderCtx<'_>,
 ) {
     let toolbar_h = 26.0_f32;
+    let is_fs = *rcx.rdp_fullscreen;
+    let hover_top = rcx
+        .ctx
+        .input(|i| i.pointer.hover_pos())
+        .map(|p| p.y <= pane_rect.min.y + if is_fs { 28.0 } else { toolbar_h })
+        .unwrap_or(false);
+    let show_toolbar = !is_fs || hover_top;
+
     let toolbar_rect = Rect::from_min_max(
         pane_rect.min,
         Pos2::new(pane_rect.max.x, (pane_rect.min.y + toolbar_h).min(pane_rect.max.y)),
     );
-    let canvas_rect = Rect::from_min_max(
-        Pos2::new(pane_rect.min.x, toolbar_rect.max.y),
-        pane_rect.max,
-    );
-
-    ui.painter()
-        .rect_filled(toolbar_rect, 0.0, Color32::from_rgb(16, 20, 28));
+    let canvas_rect = if is_fs {
+        pane_rect
+    } else {
+        Rect::from_min_max(
+            Pos2::new(pane_rect.min.x, toolbar_rect.max.y),
+            pane_rect.max,
+        )
+    };
 
     let mut trigger_cad = false;
     let mut trigger_cse = false;
@@ -3919,81 +3929,91 @@ fn render_rdp_pane(
     if let Some((profile, rdp, texture, user_buf, pass_buf)) = session.rdp_mut() {
         let status = rdp.get_status();
         let prof_clone = profile.clone();
-        let is_fs = *rcx.rdp_fullscreen;
+        let ppp = rcx.ctx.pixels_per_point();
+        let target_w = (canvas_rect.width() * ppp).round().clamp(320.0, 3840.0) as u16;
+        let target_h = (canvas_rect.height() * ppp).round().clamp(240.0, 2400.0) as u16;
 
-        ui.allocate_new_ui(
-            egui::UiBuilder::new().max_rect(toolbar_rect.shrink2(Vec2::new(6.0, 2.0))),
-            |ui| {
-            ui.horizontal(|ui| {
-                let (dot, st_text, st_col) = match &status {
-                    RdpStatus::NeedPassword => (
-                        "🔑",
-                        format!("Требуется пароль для {}@{}:{}", prof_clone.username, prof_clone.host, prof_clone.port),
-                        Color32::from_rgb(250, 204, 21),
-                    ),
-                    RdpStatus::Connecting => (
-                        "🟡",
-                        format!("Подключение к {}:{}...", prof_clone.host, prof_clone.port),
-                        Color32::from_rgb(250, 204, 21),
-                    ),
-                    RdpStatus::Connected => (
-                        "🟢",
-                        format!("RDP: {}:{}", prof_clone.host, prof_clone.port),
-                        Color32::from_rgb(74, 222, 128),
-                    ),
-                    RdpStatus::Error(e) => (
-                        "🔴",
-                        format!("Ошибка: {e}"),
-                        Color32::from_rgb(248, 113, 113),
-                    ),
-                    RdpStatus::Closed => (
-                        "⚪",
-                        "Соединение закрыто".to_string(),
-                        Color32::from_rgb(150, 160, 175),
-                    ),
-                };
-                ui.label(RichText::new(format!("{dot} {st_text}")).color(st_col).small());
+        if status == RdpStatus::NeedReconnect {
+            rdp.reconnect(target_w, target_h);
+        }
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let fs_label = if is_fs { "⛶ Выйти" } else { "⛶ Весь экран" };
-                    if ui
-                        .small_button(fs_label)
-                        .on_hover_text("Развернуть/свернуть RDP-сессию на весь экран")
-                        .clicked()
-                    {
-                        toggle_fullscreen = true;
-                    }
-                    if ui
-                        .small_button("🔄 Переподкл.")
-                        .on_hover_text("Переподключить RDP-сессию")
-                        .clicked()
-                    {
-                        trigger_reconnect = true;
-                    }
-                    if ui
-                        .small_button("🖥 Внешний клиент")
-                        .on_hover_text("Открыть во внешнем RDP-клиенте (Windows App / mstsc / xfreerdp)")
-                        .clicked()
-                    {
-                        trigger_external = true;
-                    }
-                    if ui
-                        .small_button("⌨ Ctrl+Shift+Esc")
-                        .on_hover_text("Отправить Ctrl+Shift+Esc (Диспетчер задач Windows)")
-                        .clicked()
-                    {
-                        trigger_cse = true;
-                    }
-                    if ui
-                        .small_button("⌨ Ctrl+Alt+Del")
-                        .on_hover_text("Отправить Ctrl+Alt+Del на удалённый стол")
-                        .clicked()
-                    {
-                        trigger_cad = true;
-                    }
+        if show_toolbar {
+            ui.painter()
+                .rect_filled(toolbar_rect, 0.0, Color32::from_rgb(16, 20, 28));
+            ui.allocate_new_ui(
+                egui::UiBuilder::new().max_rect(toolbar_rect.shrink2(Vec2::new(6.0, 2.0))),
+                |ui| {
+                ui.horizontal(|ui| {
+                    let (dot, st_text, st_col) = match &status {
+                        RdpStatus::NeedPassword => (
+                            "🔑",
+                            format!("Требуется пароль для {}@{}:{}", prof_clone.username, prof_clone.host, prof_clone.port),
+                            Color32::from_rgb(250, 204, 21),
+                        ),
+                        RdpStatus::NeedReconnect | RdpStatus::Connecting => (
+                            "🟡",
+                            format!("Подключение к {}:{}...", prof_clone.host, prof_clone.port),
+                            Color32::from_rgb(250, 204, 21),
+                        ),
+                        RdpStatus::Connected => (
+                            "🟢",
+                            format!("RDP: {}:{}", prof_clone.host, prof_clone.port),
+                            Color32::from_rgb(74, 222, 128),
+                        ),
+                        RdpStatus::Error(e) => (
+                            "🔴",
+                            format!("Ошибка: {e}"),
+                            Color32::from_rgb(248, 113, 113),
+                        ),
+                        RdpStatus::Closed => (
+                            "⚪",
+                            "Соединение закрыто".to_string(),
+                            Color32::from_rgb(150, 160, 175),
+                        ),
+                    };
+                    ui.label(RichText::new(format!("{dot} {st_text}")).color(st_col).small());
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let fs_label = if is_fs { "⛶ Выйти" } else { "⛶ Весь экран" };
+                        if ui
+                            .small_button(fs_label)
+                            .on_hover_text("Развернуть/свернуть RDP-сессию на весь экран")
+                            .clicked()
+                        {
+                            toggle_fullscreen = true;
+                        }
+                        if ui
+                            .small_button("🔄 Переподкл.")
+                            .on_hover_text("Переподключить RDP-сессию")
+                            .clicked()
+                        {
+                            trigger_reconnect = true;
+                        }
+                        if ui
+                            .small_button("🖥 Внешний клиент")
+                            .on_hover_text("Открыть во внешнем RDP-клиенте (Windows App / mstsc / xfreerdp)")
+                            .clicked()
+                        {
+                            trigger_external = true;
+                        }
+                        if ui
+                            .small_button("⌨ Ctrl+Shift+End")
+                            .on_hover_text("Отправить Ctrl+Shift+End")
+                            .clicked()
+                        {
+                            trigger_cse = true;
+                        }
+                        if ui
+                            .small_button("⌨ Ctrl+Alt+Del")
+                            .on_hover_text("Отправить Ctrl+Alt+Del на удалённый стол")
+                            .clicked()
+                        {
+                            trigger_cad = true;
+                        }
+                    });
                 });
             });
-        });
+        }
 
         if toggle_fullscreen {
             *rcx.rdp_fullscreen = !*rcx.rdp_fullscreen;
@@ -4004,7 +4024,7 @@ fn render_rdp_pane(
             rdp.send_ctrl_alt_del();
         }
         if trigger_cse {
-            rdp.send_ctrl_shift_esc();
+            rdp.send_ctrl_shift_end();
         }
         if trigger_external {
             if let Err(e) = launch_external_rdp(&prof_clone) {
@@ -4012,13 +4032,9 @@ fn render_rdp_pane(
             }
         }
         if trigger_reconnect {
-            let w = canvas_rect.width().round().max(320.0) as u16;
-            let h = canvas_rect.height().round().max(240.0) as u16;
-            rdp.reconnect(w, h);
+            rdp.reconnect(target_w, target_h);
         }
 
-        let target_w = canvas_rect.width().round().max(320.0) as u16;
-        let target_h = canvas_rect.height().round().max(240.0) as u16;
         if status == RdpStatus::Connected {
             rdp.request_resize(target_w, target_h);
         }
@@ -4154,7 +4170,7 @@ fn render_rdp_pane(
                 }
             } else {
                 let msg = match &status {
-                    RdpStatus::Connecting => format!("Подключение к RDP {}:{}...", prof_clone.host, prof_clone.port),
+                    RdpStatus::NeedReconnect | RdpStatus::Connecting => format!("Подключение к RDP {}:{}...", prof_clone.host, prof_clone.port),
                     RdpStatus::Error(e) => format!("Ошибка RDP:\n{e}"),
                     RdpStatus::Closed => "RDP-сессия завершена".to_string(),
                     RdpStatus::Connected | RdpStatus::NeedPassword => String::new(),
@@ -4238,12 +4254,32 @@ fn render_rdp_pane(
             }
 
             if is_active && !rcx.wants_kb_elsewhere && !rcx.suppress_input {
+                rcx.ctx.memory_mut(|m| {
+                    m.set_focus_lock_filter(
+                        rcx.term_id,
+                        EventFilter {
+                            tab: true,
+                            ..Default::default()
+                        },
+                    );
+                });
                 let events = rcx.ctx.input(|i| i.events.clone());
                 for ev in events {
                     match ev {
-                        egui::Event::Key { key, pressed, .. } => {
+                        egui::Event::Key {
+                            key,
+                            pressed,
+                            modifiers,
+                            ..
+                        } => {
                             if let Some(sc) = egui_key_to_scancode(key) {
+                                if modifiers.alt && pressed {
+                                    rdp.send_key_scancode(ironrdp_input::Scancode::from_u16(0x38), true);
+                                }
                                 rdp.send_key_scancode(sc, pressed);
+                                if modifiers.alt && !pressed {
+                                    rdp.send_key_scancode(ironrdp_input::Scancode::from_u16(0x38), false);
+                                }
                             }
                         }
                         egui::Event::Text(txt) => {
