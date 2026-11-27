@@ -748,4 +748,131 @@ pub fn uuid_simple() -> String {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
     format!("{:x}", now)
 }
+
+// === START: [2026-11-27] Зашифрованное локальное хранилище паролей (vault.dat, AES-256-GCM) ===
+pub fn vault_key_for_profile(profile: &Profile) -> String {
+    format!(
+        "{}|{}|{}",
+        profile.host.trim().to_lowercase(),
+        profile.port,
+        profile.username.trim()
+    )
+}
+
+fn vault_dir() -> PathBuf {
+    ProfileStore::config_path()
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn derive_vault_key(dir: &std::path::Path) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let salt_path = dir.join(".vault_salt");
+    let salt = if let Ok(bytes) = fs::read(&salt_path) {
+        if bytes.len() >= 16 {
+            bytes
+        } else {
+            let new_salt = uuid_simple().into_bytes();
+            let _ = fs::write(&salt_path, &new_salt);
+            new_salt
+        }
+    } else {
+        let _ = fs::create_dir_all(dir);
+        let new_salt = format!("{}_{}", uuid_simple(), whoami()).into_bytes();
+        let _ = fs::write(&salt_path, &new_salt);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&salt_path, fs::Permissions::from_mode(0o600));
+        }
+        new_salt
+    };
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"urazov-ssh-vault-v1:");
+    hasher.update(whoami().as_bytes());
+    hasher.update(dir.to_string_lossy().as_bytes());
+    hasher.update(&salt);
+    let digest = hasher.finalize();
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&digest);
+    key
+}
+
+fn load_vault_map() -> std::collections::HashMap<String, String> {
+    use aes_gcm::{aead::Aead, Aes256Gcm, KeyInit, Nonce};
+    let dir = vault_dir();
+    let path = dir.join("vault.dat");
+    let Ok(data) = fs::read(&path) else {
+        return std::collections::HashMap::new();
+    };
+    if data.len() <= 12 {
+        return std::collections::HashMap::new();
+    }
+    let key = derive_vault_key(&dir);
+    let Ok(cipher) = Aes256Gcm::new_from_slice(&key) else {
+        return std::collections::HashMap::new();
+    };
+    let nonce = Nonce::from_slice(&data[..12]);
+    let Ok(plain) = cipher.decrypt(nonce, &data[12..]) else {
+        return std::collections::HashMap::new();
+    };
+    serde_json::from_slice(&plain).unwrap_or_default()
+}
+
+fn save_vault_map(map: &std::collections::HashMap<String, String>) {
+    use aes_gcm::{aead::Aead, Aes256Gcm, KeyInit, Nonce};
+    let dir = vault_dir();
+    let _ = fs::create_dir_all(&dir);
+    let path = dir.join("vault.dat");
+    let Ok(plain) = serde_json::to_vec(map) else {
+        return;
+    };
+    let key = derive_vault_key(&dir);
+    let Ok(cipher) = Aes256Gcm::new_from_slice(&key) else {
+        return;
+    };
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let mut nonce_bytes = [0u8; 12];
+    nonce_bytes[..8].copy_from_slice(&(nanos as u64).to_le_bytes());
+    nonce_bytes[8..12].copy_from_slice(&((nanos >> 64) as u32).to_le_bytes());
+    let nonce = Nonce::from_slice(&nonce_bytes);
+    if let Ok(ct) = cipher.encrypt(nonce, plain.as_ref()) {
+        let mut out = Vec::with_capacity(12 + ct.len());
+        out.extend_from_slice(&nonce_bytes);
+        out.extend_from_slice(&ct);
+        if fs::write(&path, &out).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+}
+
+pub fn load_vault_password(key: &str) -> Option<String> {
+    load_vault_map().remove(key)
+}
+
+pub fn save_vault_password(key: &str, password: &str) {
+    if password.is_empty() {
+        return;
+    }
+    let mut map = load_vault_map();
+    map.insert(key.to_string(), password.to_string());
+    save_vault_map(&map);
+}
+
+pub fn delete_vault_password(key: &str) {
+    let mut map = load_vault_map();
+    if map.remove(key).is_some() {
+        save_vault_map(&map);
+    }
+}
+// === END: [2026-11-27] Зашифрованное локальное хранилище паролей (vault.dat, AES-256-GCM) ===
 // === END: [2026-11-27] Модуль профилей: сохранение состояния окна, дефолтный логин и CRUD профилей ===

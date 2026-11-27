@@ -30,6 +30,8 @@ chrono = "0.4"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 dirs = "5.0"
+aes-gcm = "0.10"
+sha2 = "0.10"
 
 # === START: [2026-11-27] Актуальные прямые подкрейты IronRDP (единая ветка + USB-проброс RDPEUSB) ===
 ironrdp-core = "0.3"

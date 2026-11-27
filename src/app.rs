@@ -1,9 +1,9 @@
 // === START: [2026-11-27] Обновлённый UI: единая верхняя панель, PureBlack тема, масштаб UI, настройки тем/шрифтов, без сетки в mc, Finder/DragDrop SFTP ===
 // === START: [2026-11-27] Подключение chrono, HashSet и полей для улучшенного SFTP и UI-шрифта ===
 use crate::profile::{
-    resolve_from_ssh_config, uuid_simple, AuthType, HighlightSettings, HotkeyBinding,
-    HotkeySettings, Profile, ProfileStore, ProtocolKind, RdpSharedFolder, SavedSplitNode,
-    SavedTab, TerminalTheme,
+    delete_vault_password, load_vault_password, resolve_from_ssh_config, save_vault_password,
+    uuid_simple, vault_key_for_profile, AuthType, HighlightSettings, HotkeyBinding, HotkeySettings,
+    Profile, ProfileStore, ProtocolKind, RdpSharedFolder, SavedSplitNode, SavedTab, TerminalTheme,
 };
 use crate::rdp::{egui_key_to_scancode, launch_external_rdp, RdpStatus};
 use crate::session::{RemoteFileEntry, Session};
@@ -337,6 +337,7 @@ pub struct SshApp {
 // === START: [2026-11-27] Поля редактирования RDP-разрешения и уведомления внешнего запуска ===
     pub editing_rdp_width_str: String,
     pub editing_rdp_height_str: String,
+    pub editing_password_str: String,
     pub rdp_notice: Option<(String, std::time::Instant)>,
     pub rdp_fullscreen: bool,
     pub egui_ctx: egui::Context,
@@ -402,6 +403,7 @@ impl SshApp {
             editing_delay_str: "0".to_string(),
             editing_rdp_width_str: "1280".to_string(),
             editing_rdp_height_str: "800".to_string(),
+            editing_password_str: String::new(),
             rdp_notice: None,
             rdp_fullscreen: false,
             egui_ctx: cc.egui_ctx.clone(),
@@ -431,15 +433,19 @@ impl SshApp {
                     let mut panes = Vec::new();
                     for sp in &tab.panes {
                         let res = if let Some(prof) = &sp.profile {
-                            if prof.protocol == ProtocolKind::Rdp {
+                            let mut p = prof.clone();
+                            if p.session_password.is_none() {
+                                p.session_password = load_vault_password(&vault_key_for_profile(&p));
+                            }
+                            if p.protocol == ProtocolKind::Rdp {
                                 Ok(Session::new_rdp(
-                                    prof.clone(),
-                                    prof.rdp_width,
-                                    prof.rdp_height,
+                                    p.clone(),
+                                    p.rdp_width,
+                                    p.rdp_height,
                                     Some(cc.egui_ctx.clone()),
                                 ))
                             } else {
-                                Session::new_ssh(prof.clone(), 120, 36)
+                                Session::new_ssh(p, 120, 36)
                             }
                         } else {
                             Session::new_local(120, 36)
@@ -641,6 +647,8 @@ impl SshApp {
         self.editing_delay_str = profile.paste_line_delay_ms.to_string();
         self.editing_rdp_width_str = profile.rdp_width.to_string();
         self.editing_rdp_height_str = profile.rdp_height.to_string();
+        self.editing_password_str =
+            load_vault_password(&vault_key_for_profile(&profile)).unwrap_or_default();
         self.editing_key_path = match &profile.auth_type {
             AuthType::KeyFile(p) => p.clone(),
             _ => String::new(),
@@ -843,6 +851,14 @@ impl SshApp {
     fn connect_with_profile(&mut self, mut profile: Profile) {
         if !self.quick_connect_password.is_empty() {
             profile.session_password = Some(self.quick_connect_password.clone());
+            if self.quick_connect_save || profile.protocol == ProtocolKind::Rdp {
+                save_vault_password(
+                    &vault_key_for_profile(&profile),
+                    &self.quick_connect_password,
+                );
+            }
+        } else if profile.session_password.is_none() {
+            profile.session_password = load_vault_password(&vault_key_for_profile(&profile));
         }
         let split_dir = self.pending_split.take();
 
@@ -2381,6 +2397,14 @@ impl eframe::App for SshApp {
                             ui.text_edit_singleline(&mut prof.username);
                             ui.end_row();
 
+                            ui.label("Пароль (в сейф):");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.editing_password_str)
+                                    .password(true)
+                                    .hint_text("оставьте пустым, чтобы не сохранять"),
+                            );
+                            ui.end_row();
+
                             if prof.protocol == ProtocolKind::Ssh {
                                 ui.label("Авторизация:");
                                 ui.horizontal(|ui| {
@@ -2517,6 +2541,12 @@ impl eframe::App for SshApp {
                 prof.paste_line_delay_ms = self.editing_delay_str.trim().parse().unwrap_or(0);
                 prof.rdp_width = self.editing_rdp_width_str.trim().parse().unwrap_or(1280).clamp(320, 4096);
                 prof.rdp_height = self.editing_rdp_height_str.trim().parse().unwrap_or(800).clamp(240, 4096);
+                let vkey = vault_key_for_profile(&prof);
+                if self.editing_password_str.is_empty() {
+                    delete_vault_password(&vkey);
+                } else {
+                    save_vault_password(&vkey, &self.editing_password_str);
+                }
                 if matches!(prof.auth_type, AuthType::KeyFile(_)) {
                     prof.auth_type = AuthType::KeyFile(self.editing_key_path.clone());
                 }
@@ -4113,6 +4143,11 @@ fn render_rdp_pane(
                         });
                 });
                 if submit_auth {
+                    let mut updated_prof = prof_clone.clone();
+                    updated_prof.username = user_buf.clone();
+                    if !pass_buf.is_empty() {
+                        save_vault_password(&vault_key_for_profile(&updated_prof), pass_buf);
+                    }
                     let w = canvas_rect.width().round().max(320.0) as u16;
                     let h = canvas_rect.height().round().max(240.0) as u16;
                     rdp.connect_with_password(user_buf.clone(), pass_buf.clone(), w, h);
@@ -4144,20 +4179,20 @@ fn render_rdp_pane(
             );
         }
 
-        // Взаимодействие с RDP-полотном (мышь и клавиатура)
-        let interact_id = if is_active {
-            rcx.term_id
-        } else {
-            Id::new(("rdp_canvas", pane_idx))
-        };
-        let response = ui.interact(canvas_rect, interact_id, Sense::click_and_drag());
-
-        if !rcx.modal_open && (response.clicked() || response.drag_started() || response.secondary_clicked()) {
-            *rcx.focus_pane = Some(pane_idx);
-            rcx.ctx.memory_mut(|m| m.request_focus(rcx.term_id));
-        }
-
+        // Взаимодействие с RDP-полотном (мышь и клавиатура) — только при активной сессии,
+        // чтобы не перехватывать фокус у формы ввода логина/пароля
         if !rcx.modal_open && status == RdpStatus::Connected && fb_w > 0 && fb_h > 0 {
+            let interact_id = if is_active {
+                rcx.term_id
+            } else {
+                Id::new(("rdp_canvas", pane_idx))
+            };
+            let response = ui.interact(canvas_rect, interact_id, Sense::click_and_drag());
+
+            if response.clicked() || response.drag_started() || response.secondary_clicked() {
+                *rcx.focus_pane = Some(pane_idx);
+                rcx.ctx.memory_mut(|m| m.request_focus(rcx.term_id));
+            }
             let map_pos = |pos: Pos2| -> (u16, u16) {
                 let nx = ((pos.x - draw_rect.min.x) / draw_rect.width().max(1.0)).clamp(0.0, 1.0);
                 let ny = ((pos.y - draw_rect.min.y) / draw_rect.height().max(1.0)).clamp(0.0, 1.0);
