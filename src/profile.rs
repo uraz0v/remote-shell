@@ -220,6 +220,8 @@ pub struct ProfileStore {
     pub notify_prompt_exclude: String,
     #[serde(default = "default_notify_error_keywords")]
     pub notify_error_keywords: String,
+    #[serde(default = "default_true")]
+    pub highlight_terminal_syntax: bool,
     #[serde(default)]
     pub saved_tabs: Vec<SavedTab>,
     #[serde(default)]
@@ -289,6 +291,7 @@ impl Default for ProfileStore {
             notify_idle_ms: default_notify_idle_ms(),
             notify_prompt_exclude: default_notify_prompt_exclude(),
             notify_error_keywords: default_notify_error_keywords(),
+            highlight_terminal_syntax: true,
             saved_tabs: Vec::new(),
             saved_active_tab: 0,
         }
@@ -360,6 +363,7 @@ impl ProfileStore {
             notify_idle_ms: default_notify_idle_ms(),
             notify_prompt_exclude: default_notify_prompt_exclude(),
             notify_error_keywords: default_notify_error_keywords(),
+            highlight_terminal_syntax: true,
             saved_tabs: Vec::new(),
             saved_active_tab: 0,
         };

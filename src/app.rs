@@ -5,7 +5,7 @@ use crate::profile::{
     SavedTab, TerminalTheme,
 };
 use crate::session::{RemoteFileEntry, Session};
-use crate::terminal::{get_theme_palette, vt_color_to_egui};
+use crate::terminal::{compute_row_highlights, get_theme_palette, vt_color_to_egui};
 use chrono::{DateTime, Local};
 use eframe::egui::{
     self,
@@ -1854,6 +1854,17 @@ impl eframe::App for SshApp {
                                         }
                                         ui.end_row();
 // === END: [2026-11-27] Расширенные настройки уведомлений (строки, длительность, пауза, исключения, ошибки) ===
+                                        ui.label("Семантическая подсветка:");
+                                        if ui
+                                            .checkbox(
+                                                &mut self.profile_store.highlight_terminal_syntax,
+                                                "🎨 Подсветка IP, MAC, URL, ошибок и статусов",
+                                            )
+                                            .changed()
+                                        {
+                                            let _ = self.profile_store.save();
+                                        }
+                                        ui.end_row();
                                     });
 // === END: [2026-11-27] Настройка восстановления вкладок при открытии программы ===
                             }
@@ -2423,6 +2434,7 @@ impl eframe::App for SshApp {
                     modal_open,
                     wants_kb_elsewhere,
                     suppress_input,
+                    highlight_syntax: self.profile_store.highlight_terminal_syntax,
                     term_id,
                     sel_start: &mut sel_start,
                     sel_end: &mut sel_end,
@@ -2553,6 +2565,7 @@ struct PaneRenderCtx<'a> {
     modal_open: bool,
     wants_kb_elsewhere: bool,
     suppress_input: bool,
+    highlight_syntax: bool,
     term_id: Id,
     sel_start: &'a mut Option<(usize, usize)>,
     sel_end: &'a mut Option<(usize, usize)>,
@@ -3155,6 +3168,29 @@ fn render_single_pane(
                 }
             }
 
+            // 2. Затем рисуем текст и подчёркивание поверх сплошного фона
+            let row_hl = if rcx.highlight_syntax && !screen.alternate_screen() {
+                let mut row_chars = Vec::with_capacity(cols as usize);
+                let mut has_non_space = false;
+                for c in 0..cols as usize {
+                    let ch = screen
+                        .cell(r as u16, c as u16)
+                        .and_then(|cell| cell.contents().chars().next())
+                        .unwrap_or(' ');
+                    if ch != ' ' {
+                        has_non_space = true;
+                    }
+                    row_chars.push(ch);
+                }
+                if has_non_space {
+                    Some(compute_row_highlights(&row_chars))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
             for c in 0..cols as usize {
                 let x = term_rect.min.x + (c as f32) * char_w;
                 if let Some(cell) = screen.cell(r as u16, c as u16) {
@@ -3163,6 +3199,12 @@ fn render_single_pane(
 
                     if cell.inverse() {
                         std::mem::swap(&mut fg, &mut bg);
+                    } else if matches!(cell.fgcolor(), vt100::Color::Default) {
+                        if let Some(hl_vec) = &row_hl {
+                            if let Some(hl_col) = hl_vec.get(c).and_then(|v| *v) {
+                                fg = hl_col;
+                            }
+                        }
                     }
 
                     let is_cursor =

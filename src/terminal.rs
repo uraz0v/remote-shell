@@ -463,4 +463,288 @@ fn parse_terminal_progress(bytes: &[u8]) -> Option<Option<f32>> {
     None
 }
 // === END: [2026-11-27] Парсер OSC 9;4 и процентов (dnf/apt/curl/rsync) для прогресса на вкладке ===
+
+// === START: [2026-11-27] Семантическая подсветка вывода терминала (IPv4, IPv6, MAC, URL, ошибки и статусы) ===
+fn is_ident_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+fn match_ascii_ci(chars: &[char], pos: usize, pattern: &str) -> Option<usize> {
+    let pb = pattern.as_bytes();
+    if pos + pb.len() > chars.len() {
+        return None;
+    }
+    for (k, &b) in pb.iter().enumerate() {
+        let c = chars[pos + k];
+        if !c.is_ascii() || (c as u8).to_ascii_uppercase() != b {
+            return None;
+        }
+    }
+    let left_ok = pos == 0 || !is_ident_char(chars[pos - 1]);
+    let right_ok = pos + pb.len() == chars.len() || !is_ident_char(chars[pos + pb.len()]);
+    if left_ok && right_ok {
+        Some(pos + pb.len())
+    } else {
+        None
+    }
+}
+
+fn try_match_mac(chars: &[char], pos: usize) -> Option<usize> {
+    // 1. xx:xx:xx:xx:xx:xx or xx-xx-xx-xx-xx-xx (17 chars)
+    if pos + 17 <= chars.len() {
+        let sep = chars[pos + 2];
+        if sep == ':' || sep == '-' {
+            let left_ok = pos == 0 || (!chars[pos - 1].is_ascii_hexdigit() && chars[pos - 1] != sep);
+            let right_ok = pos + 17 == chars.len()
+                || (!chars[pos + 17].is_ascii_hexdigit() && chars[pos + 17] != sep);
+            if left_ok && right_ok {
+                let mut ok = true;
+                for g in 0..6 {
+                    let base = pos + g * 3;
+                    if !chars[base].is_ascii_hexdigit() || !chars[base + 1].is_ascii_hexdigit() {
+                        ok = false;
+                        break;
+                    }
+                    if g < 5 && chars[base + 2] != sep {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    return Some(pos + 17);
+                }
+            }
+        }
+    }
+    // 2. xxxx.xxxx.xxxx (14 chars, Cisco MAC)
+    if pos + 14 <= chars.len() && chars[pos + 4] == '.' && chars[pos + 9] == '.' {
+        let left_ok = pos == 0 || (!chars[pos - 1].is_ascii_hexdigit() && chars[pos - 1] != '.');
+        let right_ok = pos + 14 == chars.len()
+            || (!chars[pos + 14].is_ascii_hexdigit() && chars[pos + 14] != '.');
+        if left_ok && right_ok {
+            let ok = (0..4).all(|k| chars[pos + k].is_ascii_hexdigit())
+                && (5..9).all(|k| chars[pos + k].is_ascii_hexdigit())
+                && (10..14).all(|k| chars[pos + k].is_ascii_hexdigit());
+            if ok {
+                return Some(pos + 14);
+            }
+        }
+    }
+    None
+}
+
+fn try_match_ipv4(chars: &[char], pos: usize) -> Option<usize> {
+    if pos > 0 && (chars[pos - 1].is_ascii_alphanumeric() || chars[pos - 1] == '.') {
+        return None;
+    }
+    let mut cur = pos;
+    for part in 0..4 {
+        let start = cur;
+        let mut val: u32 = 0;
+        let mut digits = 0;
+        while cur < chars.len() && chars[cur].is_ascii_digit() && digits < 3 {
+            val = val * 10 + (chars[cur] as u32 - '0' as u32);
+            cur += 1;
+            digits += 1;
+        }
+        if cur == start || val > 255 {
+            return None;
+        }
+        if cur < chars.len() && chars[cur].is_ascii_digit() {
+            return None;
+        }
+        if part < 3 {
+            if cur >= chars.len() || chars[cur] != '.' {
+                return None;
+            }
+            cur += 1;
+        }
+    }
+    if cur < chars.len() && (chars[cur] == '.' || chars[cur].is_ascii_alphabetic()) {
+        return None;
+    }
+    // Optional /CIDR
+    if cur + 1 < chars.len() && chars[cur] == '/' && chars[cur + 1].is_ascii_digit() {
+        let mut pcur = cur + 1;
+        let mut pval = 0u32;
+        while pcur < chars.len() && chars[pcur].is_ascii_digit() {
+            pval = pval * 10 + (chars[pcur] as u32 - '0' as u32);
+            pcur += 1;
+        }
+        if pval <= 32 {
+            cur = pcur;
+        }
+    }
+    Some(cur)
+}
+
+fn try_match_ipv6(chars: &[char], pos: usize) -> Option<usize> {
+    if pos > 0 && (chars[pos - 1].is_ascii_alphanumeric() || chars[pos - 1] == ':') {
+        return None;
+    }
+    let mut cur = pos;
+    let mut colons = 0usize;
+    let mut hex_count = 0usize;
+    while cur < chars.len() && (chars[cur].is_ascii_hexdigit() || chars[cur] == ':') {
+        if chars[cur] == ':' {
+            colons += 1;
+        } else {
+            hex_count += 1;
+        }
+        cur += 1;
+    }
+    if colons < 2 || hex_count == 0 {
+        return None;
+    }
+    if cur < chars.len() && chars[cur].is_ascii_alphanumeric() {
+        return None;
+    }
+    // Optional /prefix
+    if cur + 1 < chars.len() && chars[cur] == '/' && chars[cur + 1].is_ascii_digit() {
+        let mut pcur = cur + 1;
+        let mut pval = 0u32;
+        while pcur < chars.len() && chars[pcur].is_ascii_digit() {
+            pval = pval * 10 + (chars[pcur] as u32 - '0' as u32);
+            pcur += 1;
+        }
+        if pval <= 128 {
+            cur = pcur;
+        }
+    }
+    Some(cur)
+}
+
+pub fn compute_row_highlights(chars: &[char]) -> Vec<Option<Color32>> {
+    let mut out = vec![None; chars.len()];
+    let col_err = Color32::from_rgb(248, 113, 113);
+    let col_warn = Color32::from_rgb(251, 191, 36);
+    let col_ok = Color32::from_rgb(74, 222, 128);
+    let col_ipv4 = Color32::from_rgb(56, 189, 248);
+    let col_ipv6 = Color32::from_rgb(167, 139, 250);
+    let col_mac = Color32::from_rgb(244, 114, 182);
+    let col_url = Color32::from_rgb(96, 165, 250);
+
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == ' ' {
+            i += 1;
+            continue;
+        }
+
+        // 1. URL (http:// or https://)
+        if (c == 'h' || c == 'H')
+            && (match_ascii_ci_prefix(chars, i, "https://")
+                || match_ascii_ci_prefix(chars, i, "http://"))
+        {
+            let mut end = i;
+            while end < chars.len()
+                && !chars[end].is_whitespace()
+                && !matches!(chars[end], ')' | ']' | '"' | '\'' | '>' | ',')
+            {
+                end += 1;
+            }
+            out[i..end].fill(Some(col_url));
+            i = end;
+            continue;
+        }
+
+        // 2. MAC address
+        if c.is_ascii_hexdigit() {
+            if let Some(end) = try_match_mac(chars, i) {
+                out[i..end].fill(Some(col_mac));
+                i = end;
+                continue;
+            }
+        }
+
+        // 3. IPv4
+        if c.is_ascii_digit() {
+            if let Some(end) = try_match_ipv4(chars, i) {
+                out[i..end].fill(Some(col_ipv4));
+                i = end;
+                continue;
+            }
+        }
+
+        // 4. IPv6
+        if c.is_ascii_hexdigit() || c == ':' {
+            if let Some(end) = try_match_ipv6(chars, i) {
+                out[i..end].fill(Some(col_ipv6));
+                i = end;
+                continue;
+            }
+        }
+
+        // 5. Semantic keywords (errors / warnings / ok)
+        let mut matched_kw: Option<(usize, Color32)> = None;
+        for kw in [
+            "NO SPACE LEFT",
+            "100% PACKET LOSS",
+            "ERROR",
+            "ERR",
+            "FAILED",
+            "FAIL",
+            "FATAL",
+            "CRITICAL",
+            "PANIC",
+            "DENIED",
+            "REFUSED",
+            "UNREACHABLE",
+            "TIMEOUT",
+            "DOWN",
+            "LOST",
+        ] {
+            if let Some(end) = match_ascii_ci(chars, i, kw) {
+                matched_kw = Some((end, col_err));
+                break;
+            }
+        }
+        if matched_kw.is_none() {
+            for kw in ["WARNING", "WARN", "RETRY", "DEPRECATED", "EXPIRED", "UNKNOWN"] {
+                if let Some(end) = match_ascii_ci(chars, i, kw) {
+                    matched_kw = Some((end, col_warn));
+                    break;
+                }
+            }
+        }
+        if matched_kw.is_none() {
+            for kw in [
+                "0% PACKET LOSS",
+                "OK",
+                "UP",
+                "ACTIVE",
+                "RUNNING",
+                "CONNECTED",
+                "ESTABLISHED",
+                "SUCCESS",
+                "PASSED",
+            ] {
+                if let Some(end) = match_ascii_ci(chars, i, kw) {
+                    matched_kw = Some((end, col_ok));
+                    break;
+                }
+            }
+        }
+        if let Some((end, col)) = matched_kw {
+            out[i..end].fill(Some(col));
+            i = end;
+            continue;
+        }
+
+        i += 1;
+    }
+    out
+}
+
+fn match_ascii_ci_prefix(chars: &[char], pos: usize, pattern: &str) -> bool {
+    let pb = pattern.as_bytes();
+    if pos + pb.len() > chars.len() {
+        return false;
+    }
+    pb.iter()
+        .enumerate()
+        .all(|(k, &b)| chars[pos + k].is_ascii() && (chars[pos + k] as u8).to_ascii_lowercase() == b)
+}
+// === END: [2026-11-27] Семантическая подсветка вывода терминала (IPv4, IPv6, MAC, URL, ошибки и статусы) ===
 // === END: [2026-11-27] Эмулятор vt100 с поддержкой тем оформления (PureBlack, DarkPro, Dracula, Solarized, Gruvbox) ===
