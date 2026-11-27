@@ -340,6 +340,7 @@ pub struct SshApp {
     pub show_sftp_mkdir: bool,
     pub sftp_mkdir_name: String,
     pub sftp_panel_gen: u64,
+    pub sftp_last_sig: (String, usize),
 // === END: [2026-11-27] Поле sftp_panel_gen для автоширины ===
 
     // Выделение текста мышью в терминале: (row, col)
@@ -389,6 +390,7 @@ impl SshApp {
             show_sftp_mkdir: false,
             sftp_mkdir_name: String::new(),
             sftp_panel_gen: 0,
+            sftp_last_sig: (String::new(), 0),
 // === END: [2026-11-27] Инициализация quick_connect_selected_idx и sftp_panel_gen ===
             selection_start: None,
             selection_end: None,
@@ -1282,6 +1284,7 @@ impl eframe::App for SshApp {
                                         sess.sftp_open = !sess.sftp_open;
                                         if sess.sftp_open {
                                             self.sftp_panel_gen = self.sftp_panel_gen.wrapping_add(1);
+                                        self.sftp_last_sig = (String::new(), 0);
                                             sess.request_sftp_list("");
                                         }
                                     }
@@ -2240,18 +2243,25 @@ impl eframe::App for SshApp {
                     )
                 };
 
-                // Рассчитываем оптимальную ширину панели по самому длинному имени файла
+                // Пересчитываем ширину панели после загрузки списка файлов для текущей папки
+                if !loading && !files.is_empty() {
+                    let sig = (cwd.clone(), files.len());
+                    if sig != self.sftp_last_sig {
+                        self.sftp_last_sig = sig;
+                        self.sftp_panel_gen = self.sftp_panel_gen.wrapping_add(1);
+                    }
+                }
                 let max_name_chars = files
                     .iter()
                     .filter(|f| f.name != "." && f.name != "..")
                     .map(|f| f.name.chars().count())
                     .max()
                     .unwrap_or(18)
-                    .min(34);
+                    .min(36);
                 let char_px = (self.profile_store.ui_font_size * 0.56).max(7.5);
                 let screen_w = ctx.screen_rect().width();
-                let max_allowed = (screen_w * 0.55).min(740.0).max(460.0);
-                let ideal_width = (365.0 + (max_name_chars as f32) * char_px).clamp(450.0, max_allowed);
+                let max_allowed = (screen_w * 0.65).min(860.0).max(520.0);
+                let ideal_width = (410.0 + (max_name_chars as f32) * char_px).clamp(520.0, max_allowed);
 
                 let panel_id = format!("session_sftp_drawer_{}", self.sftp_panel_gen);
                 egui::SidePanel::right(panel_id)
@@ -2401,12 +2411,12 @@ impl eframe::App for SshApp {
                         let filter_q = self.sftp_filter.trim().to_lowercase();
                         egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
                             egui::Grid::new("sftp_files_grid")
-                                .num_columns(6)
-                                .spacing([8.0, 5.0])
+                                .num_columns(5)
+                                .min_col_width(18.0)
+                                .spacing([8.0, 4.0])
                                 .striped(true)
                                 .show(ui, |ui| {
                                     // Заголовки столбцов
-                                    ui.label("");
                                     ui.label("");
                                     ui.label(RichText::new("Имя").strong().color(Color32::from_rgb(160, 170, 185)));
                                     ui.label(RichText::new("Размер").strong().color(Color32::from_rgb(160, 170, 185)));
@@ -2424,29 +2434,29 @@ impl eframe::App for SshApp {
                                             continue;
                                         }
 
-// === START: [2026-11-27] Компактный Checkbox::without_text без лишнего отступа до кнопки ⬇ ===
-                                        let mut checked = self.sftp_selected.contains(&f.name);
-                                        if ui.add(egui::Checkbox::without_text(&mut checked)).changed() {
-// === END: [2026-11-27] Компактный Checkbox::without_text без лишнего отступа до кнопки ⬇ ===
-                                            if checked {
-                                                self.sftp_selected.insert(f.name.clone());
-                                            } else {
-                                                self.sftp_selected.remove(&f.name);
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            let mut checked = self.sftp_selected.contains(&f.name);
+                                            if ui.add(egui::Checkbox::without_text(&mut checked)).changed() {
+                                                if checked {
+                                                    self.sftp_selected.insert(f.name.clone());
+                                                } else {
+                                                    self.sftp_selected.remove(&f.name);
+                                                }
                                             }
-                                        }
-
-                                        let dl_tip = if f.is_dir {
-                                            "Скачать папку (рекурсивно)"
-                                        } else {
-                                            "Скачать файл"
-                                        };
-                                        if ui.small_button("⬇").on_hover_text(dl_tip).clicked() {
-                                            download_items.push((
-                                                join_remote_path(&cwd, &f.name),
-                                                f.name.clone(),
-                                                f.is_dir,
-                                            ));
-                                        }
+                                            let dl_tip = if f.is_dir {
+                                                "Скачать папку (рекурсивно)"
+                                            } else {
+                                                "Скачать файл"
+                                            };
+                                            if ui.small_button("⬇").on_hover_text(dl_tip).clicked() {
+                                                download_items.push((
+                                                    join_remote_path(&cwd, &f.name),
+                                                    f.name.clone(),
+                                                    f.is_dir,
+                                                ));
+                                            }
+                                        });
 
                                         let (icon, name_color) = file_icon_and_color(f);
                                         let label_text = format!("{}  {}", icon, f.name);
