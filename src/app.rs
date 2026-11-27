@@ -2298,7 +2298,7 @@ impl eframe::App for SshApp {
                                 ui.separator();
 
 // === START: [2026-11-27] Динамическая высота списка хоткеев ===
-                                egui::ScrollArea::vertical().max_height(max_scroll_h).show(ui, |ui| {
+                                egui::ScrollArea::vertical().auto_shrink([true, true]).max_height(max_scroll_h).show(ui, |ui| {
 // === END: [2026-11-27] Динамическая высота списка хоткеев ===
                                     let hk = &self.profile_store.hotkeys;
                                     let items: [(&'static str, &str, String); 15] = [
@@ -2384,7 +2384,7 @@ impl eframe::App for SshApp {
                                 sorted.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
 
 // === START: [2026-11-27] Сетка профилей и динамическая высота ===
-                                egui::ScrollArea::vertical().max_height(max_scroll_h).show(ui, |ui| {
+                                egui::ScrollArea::vertical().auto_shrink([true, true]).max_height(max_scroll_h).show(ui, |ui| {
                                     egui::Grid::new("profiles_grid")
                                         .striped(true)
                                         .min_col_width(0.0)
@@ -2407,10 +2407,32 @@ impl eframe::App for SshApp {
                                                     );
                                                 }
                                                 ui.label(RichText::new(&p.name).strong());
+                                                let eff_user = if p.protocol == ProtocolKind::Rdp {
+                                                    let cid = p
+                                                        .rdp_credential_id
+                                                        .as_deref()
+                                                        .or(self.profile_store.default_rdp_credential_id.as_deref());
+                                                    cid.and_then(|id| {
+                                                        self.profile_store
+                                                            .saved_credentials
+                                                            .iter()
+                                                            .find(|c| c.id == id)
+                                                    })
+                                                    .map(|c| {
+                                                        if c.domain.is_empty() {
+                                                            c.username.clone()
+                                                        } else {
+                                                            format!("{}\\{}", c.domain, c.username)
+                                                        }
+                                                    })
+                                                    .unwrap_or_else(|| p.username.clone())
+                                                } else {
+                                                    p.username.clone()
+                                                };
                                                 let mode_badge = if p.cisco_mode { " [Cisco]" } else { "" };
                                                 ui.label(format!(
                                                     "{}@{}:{}{}",
-                                                    p.username, p.host, p.port, mode_badge
+                                                    eff_user, p.host, p.port, mode_badge
                                                 ));
                                                 ui.horizontal(|ui| {
                                                     if ui.small_button("🔌").on_hover_text("Подключиться").clicked() {
@@ -2440,7 +2462,7 @@ impl eframe::App for SshApp {
                                 let mut set_default_id: Option<Option<String>> = None;
 
 // === START: [2026-11-27] Сетка УЗ без right_to_left и понятная кнопка по умолчанию ===
-                                egui::ScrollArea::vertical().max_height(max_scroll_h).show(ui, |ui| {
+                                egui::ScrollArea::vertical().auto_shrink([true, true]).max_height(max_scroll_h).show(ui, |ui| {
                                     egui::Grid::new("creds_grid")
                                         .striped(true)
                                         .min_col_width(0.0)
