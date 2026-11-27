@@ -3,6 +3,21 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
+// === START: [2026-11-27] Поддержка протоколов SSH/RDP и настроек RDP в Profile ===
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ProtocolKind {
+    #[default]
+    Ssh,
+    Rdp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RdpSharedFolder {
+    pub name: String,
+    pub path: String,
+}
+// === END: [2026-11-27] Поддержка протоколов SSH/RDP и настроек RDP в Profile ===
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AuthType {
     Password,
@@ -29,9 +44,39 @@ pub struct Profile {
     #[serde(default)]
     pub hide_host_in_tab_title: bool,
 // === END: [2026-11-27] Опция профиля hide_host_in_tab_title (скрывать Хост/IP в заголовке вкладки) ===
+// === START: [2026-11-27] Поля RDP-профиля (протокол, домен, авторазмер, буфер обмена, папки, внешний клиент) ===
+    #[serde(default)]
+    pub protocol: ProtocolKind,
+    #[serde(default)]
+    pub rdp_open_external: bool,
+    #[serde(default)]
+    pub rdp_domain: String,
+    #[serde(default = "default_true")]
+    pub rdp_auto_resize: bool,
+    #[serde(default = "default_rdp_width")]
+    pub rdp_width: u16,
+    #[serde(default = "default_rdp_height")]
+    pub rdp_height: u16,
+    #[serde(default = "default_true")]
+    pub rdp_clipboard: bool,
+    #[serde(default)]
+    pub rdp_shared_folders: Vec<RdpSharedFolder>,
+    #[serde(default)]
+    pub rdp_redirect_devices: bool,
+    #[serde(default = "default_true")]
+    pub rdp_ignore_cert: bool,
+// === END: [2026-11-27] Поля RDP-профиля (протокол, домен, авторазмер, буфер обмена, папки, внешний клиент) ===
     /// Пароль для текущей сессии (не сериализуется в открытый файл)
     #[serde(skip)]
     pub session_password: Option<String>,
+}
+
+fn default_rdp_width() -> u16 {
+    1280
+}
+
+fn default_rdp_height() -> u16 {
+    800
 }
 
 impl Default for Profile {
@@ -47,6 +92,16 @@ impl Default for Profile {
             paste_line_delay_ms: 0,
             term_type: "xterm-256color".to_string(),
             hide_host_in_tab_title: false,
+            protocol: ProtocolKind::Ssh,
+            rdp_open_external: false,
+            rdp_domain: String::new(),
+            rdp_auto_resize: true,
+            rdp_width: 1280,
+            rdp_height: 800,
+            rdp_clipboard: true,
+            rdp_shared_folders: Vec::new(),
+            rdp_redirect_devices: false,
+            rdp_ignore_cert: true,
             session_password: None,
         }
     }
@@ -64,10 +119,24 @@ impl Profile {
             cisco_mode: true,
             paste_line_delay_ms: 15,
             term_type: "vt100".to_string(),
-            hide_host_in_tab_title: false,
-            session_password: None,
+            ..Default::default()
         }
     }
+
+// === START: [2026-11-27] Конструктор профиля RDP ===
+    pub fn new_rdp(name: &str, host: &str, username: &str) -> Self {
+        Self {
+            id: uuid_simple(),
+            name: name.to_string(),
+            host: host.to_string(),
+            port: 3389,
+            username: username.to_string(),
+            auth_type: AuthType::Password,
+            protocol: ProtocolKind::Rdp,
+            ..Default::default()
+        }
+    }
+// === END: [2026-11-27] Конструктор профиля RDP ===
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -664,11 +733,7 @@ pub fn resolve_from_ssh_config(host_alias: &str) -> Option<Profile> {
             Some(path) => AuthType::KeyFile(path),
             None => AuthType::Agent,
         },
-        cisco_mode: false,
-        paste_line_delay_ms: 0,
-        term_type: "xterm-256color".to_string(),
-        hide_host_in_tab_title: false,
-        session_password: None,
+        ..Default::default()
     })
 }
 

@@ -2,8 +2,10 @@
 // === START: [2026-11-27] Подключение chrono, HashSet и полей для улучшенного SFTP и UI-шрифта ===
 use crate::profile::{
     resolve_from_ssh_config, uuid_simple, AuthType, HighlightSettings, HotkeyBinding,
-    HotkeySettings, Profile, ProfileStore, SavedSplitNode, SavedTab, TerminalTheme,
+    HotkeySettings, Profile, ProfileStore, ProtocolKind, RdpSharedFolder, SavedSplitNode,
+    SavedTab, TerminalTheme,
 };
+use crate::rdp::{egui_key_to_scancode, launch_external_rdp, RdpStatus};
 use crate::session::{RemoteFileEntry, Session};
 use crate::terminal::{
     compute_row_highlights, get_theme_palette, set_global_scrollback, vt_color_to_egui,
@@ -328,6 +330,12 @@ pub struct SshApp {
     pub editing_key_path: String,
     pub editing_port_str: String,
     pub editing_delay_str: String,
+// === START: [2026-11-27] Поля редактирования RDP-разрешения и уведомления внешнего запуска ===
+    pub editing_rdp_width_str: String,
+    pub editing_rdp_height_str: String,
+    pub rdp_notice: Option<(String, std::time::Instant)>,
+    pub egui_ctx: egui::Context,
+// === END: [2026-11-27] Поля редактирования RDP-разрешения и уведомления внешнего запуска ===
 
 // === START: [2026-11-27] Поля для SFTP мультивыбора, фильтра, создания папок и Retina UI scale ===
     // Защита от утечки Enter/Esc после закрытия модалки
@@ -385,6 +393,10 @@ impl SshApp {
             editing_key_path: String::new(),
             editing_port_str: "22".to_string(),
             editing_delay_str: "0".to_string(),
+            editing_rdp_width_str: "1280".to_string(),
+            editing_rdp_height_str: "800".to_string(),
+            rdp_notice: None,
+            egui_ctx: cc.egui_ctx.clone(),
             suppress_terminal_input_frames: 0,
             checked_monitor_bounds: false,
             loaded_font_family: font_family,
@@ -411,7 +423,16 @@ impl SshApp {
                     let mut panes = Vec::new();
                     for sp in &tab.panes {
                         let res = if let Some(prof) = &sp.profile {
-                            Session::new_ssh(prof.clone(), 120, 36)
+                            if prof.protocol == ProtocolKind::Rdp {
+                                Ok(Session::new_rdp(
+                                    prof.clone(),
+                                    prof.rdp_width,
+                                    prof.rdp_height,
+                                    Some(cc.egui_ctx.clone()),
+                                ))
+                            } else {
+                                Session::new_ssh(prof.clone(), 120, 36)
+                            }
                         } else {
                             Session::new_local(120, 36)
                         };
@@ -610,6 +631,8 @@ impl SshApp {
     fn open_profile_editor(&mut self, profile: Profile) {
         self.editing_port_str = profile.port.to_string();
         self.editing_delay_str = profile.paste_line_delay_ms.to_string();
+        self.editing_rdp_width_str = profile.rdp_width.to_string();
+        self.editing_rdp_height_str = profile.rdp_height.to_string();
         self.editing_key_path = match &profile.auth_type {
             AuthType::KeyFile(p) => p.clone(),
             _ => String::new(),
@@ -814,7 +837,41 @@ impl SshApp {
             profile.session_password = Some(self.quick_connect_password.clone());
         }
         let split_dir = self.pending_split.take();
-        if let Ok(s) = Session::new_ssh(profile, 120, 36) {
+
+        if profile.protocol == ProtocolKind::Rdp {
+            if profile.rdp_open_external {
+                match launch_external_rdp(&profile) {
+                    Ok(()) => {
+                        self.rdp_notice = Some((
+                            format!("🖥 RDP запущен во внешнем клиенте: {}", profile.host),
+                            std::time::Instant::now(),
+                        ));
+                    }
+                    Err(err) => {
+                        self.rdp_notice = Some((format!("⚠ {err}"), std::time::Instant::now()));
+                    }
+                }
+            } else {
+                let s = Session::new_rdp(
+                    profile.clone(),
+                    profile.rdp_width,
+                    profile.rdp_height,
+                    Some(self.egui_ctx.clone()),
+                );
+                if let Some(horizontal) = split_dir {
+                    if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
+                        tab.split_active(horizontal, s);
+                    } else {
+                        self.tabs.push(Tab::from_session(s));
+                        self.active_tab_index = self.tabs.len().saturating_sub(1);
+                    }
+                } else {
+                    self.tabs.push(Tab::from_session(s));
+                    self.active_tab_index = self.tabs.len().saturating_sub(1);
+                }
+                self.clear_selection();
+            }
+        } else if let Ok(s) = Session::new_ssh(profile, 120, 36) {
             if let Some(horizontal) = split_dir {
                 if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
                     tab.split_active(horizontal, s);
@@ -848,19 +905,28 @@ impl SshApp {
         self.quick_connect_port = "22".to_string();
     }
 
-    fn connect_as_adhoc(&mut self, host_input: &str, is_cisco: bool) {
+    fn build_adhoc_profile(&self, host_input: &str, is_cisco: bool) -> Profile {
         let trimmed = host_input.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        let mut parts = trimmed.split('@');
-        let (user, host_part) = if trimmed.contains('@') {
-            (parts.next().unwrap_or("user"), parts.next().unwrap_or(trimmed))
+        let (is_rdp, body) = if let Some(rest) = trimmed.strip_prefix("rdp://") {
+            (true, rest)
+        } else if let Some(rest) = trimmed.strip_prefix("RDP://") {
+            (true, rest)
         } else {
-            (self.quick_connect_username.as_str(), trimmed)
+            (false, trimmed)
         };
 
-        let default_port = self.quick_connect_port.trim().parse::<u16>().unwrap_or(22);
+        let mut parts = body.split('@');
+        let (user, host_part) = if body.contains('@') {
+            (parts.next().unwrap_or("user"), parts.next().unwrap_or(body))
+        } else {
+            (self.quick_connect_username.as_str(), body)
+        };
+
+        let default_port = if is_rdp {
+            3389
+        } else {
+            self.quick_connect_port.trim().parse::<u16>().unwrap_or(22)
+        };
         let (host_clean, port) = if host_part.contains(':') {
             let mut hp = host_part.split(':');
             (
@@ -871,7 +937,11 @@ impl SshApp {
             (host_part, default_port)
         };
 
-        let mut profile = if is_cisco {
+        if is_rdp {
+            let mut p = Profile::new_rdp(host_clean, host_clean, user);
+            p.port = port;
+            p
+        } else if is_cisco {
             Profile::new_cisco(host_clean, host_clean, user)
         } else {
             Profile {
@@ -881,13 +951,17 @@ impl SshApp {
                 port,
                 username: user.to_string(),
                 auth_type: AuthType::Agent,
-                cisco_mode: false,
-                paste_line_delay_ms: 0,
-                term_type: "xterm-256color".to_string(),
-                hide_host_in_tab_title: false,
-                session_password: None,
+                ..Default::default()
             }
-        };
+        }
+    }
+
+    fn connect_as_adhoc(&mut self, host_input: &str, is_cisco: bool) {
+        let trimmed = host_input.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut profile = self.build_adhoc_profile(trimmed, is_cisco);
 
         if self.quick_connect_save
             && self.profile_store.find_by_host_or_name(&profile.name).is_none()
@@ -923,41 +997,7 @@ impl SshApp {
             }
             p
         } else {
-            let mut parts = trimmed.split('@');
-            let (user, host_part) = if trimmed.contains('@') {
-                (parts.next().unwrap_or("user"), parts.next().unwrap_or(trimmed))
-            } else {
-                (self.quick_connect_username.as_str(), trimmed)
-            };
-
-            let default_port = self.quick_connect_port.trim().parse::<u16>().unwrap_or(22);
-            let (host_clean, port) = if host_part.contains(':') {
-                let mut hp = host_part.split(':');
-                (
-                    hp.next().unwrap_or(host_part),
-                    hp.next().and_then(|p| p.parse().ok()).unwrap_or(default_port),
-                )
-            } else {
-                (host_part, default_port)
-            };
-
-            if is_cisco {
-                Profile::new_cisco(host_clean, host_clean, user)
-            } else {
-                Profile {
-                    id: uuid_simple(),
-                    name: host_clean.to_string(),
-                    host: host_clean.to_string(),
-                    port,
-                    username: user.to_string(),
-                    auth_type: AuthType::Agent,
-                    cisco_mode: false,
-                    paste_line_delay_ms: 0,
-                    term_type: "xterm-256color".to_string(),
-                    hide_host_in_tab_title: false,
-                    session_password: None,
-                }
-            }
+            self.build_adhoc_profile(trimmed, is_cisco)
         };
 
         if self.quick_connect_save
@@ -1572,9 +1612,15 @@ impl eframe::App for SshApp {
                         for (idx, p) in matches.iter().enumerate() {
                             let is_sel = idx == self.quick_connect_selected_idx;
                             ui.horizontal(|ui| {
+                                let proto_tag = if p.protocol == ProtocolKind::Rdp {
+                                    "🖥 [RDP] "
+                                } else {
+                                    ""
+                                };
                                 let label = format!(
-                                    "{} {} ({}@{}:{})",
-                                    if is_sel { "▶" } else { "🔌" },
+                                    "{} {}{} ({}@{}:{})",
+                                    if is_sel { "▶" } else if p.protocol == ProtocolKind::Rdp { "🖥" } else { "🔌" },
+                                    proto_tag,
                                     p.name,
                                     p.username,
                                     p.host,
@@ -2197,11 +2243,42 @@ impl eframe::App for SshApp {
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
-                    ui.set_min_width(400.0);
+                    ui.set_min_width(430.0);
                     egui::Grid::new("prof_edit_grid")
                         .num_columns(2)
                         .spacing([8.0, 6.0])
                         .show(ui, |ui| {
+// === START: [2026-11-27] Переключатель протокола SSH / RDP в редакторе профиля ===
+                            ui.label("Протокол:");
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .selectable_label(
+                                        prof.protocol == ProtocolKind::Ssh,
+                                        "🔌 SSH",
+                                    )
+                                    .clicked()
+                                {
+                                    prof.protocol = ProtocolKind::Ssh;
+                                    if self.editing_port_str.trim() == "3389" {
+                                        self.editing_port_str = "22".to_string();
+                                    }
+                                }
+                                if ui
+                                    .selectable_label(
+                                        prof.protocol == ProtocolKind::Rdp,
+                                        "🖥 RDP",
+                                    )
+                                    .clicked()
+                                {
+                                    prof.protocol = ProtocolKind::Rdp;
+                                    if self.editing_port_str.trim() == "22" {
+                                        self.editing_port_str = "3389".to_string();
+                                    }
+                                }
+                            });
+                            ui.end_row();
+// === END: [2026-11-27] Переключатель протокола SSH / RDP в редакторе профиля ===
+
                             ui.label("Название:");
                             ui.text_edit_singleline(&mut prof.name);
                             ui.end_row();
@@ -2227,67 +2304,123 @@ impl eframe::App for SshApp {
                             ui.text_edit_singleline(&mut prof.username);
                             ui.end_row();
 
-                            ui.label("Авторизация:");
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .selectable_label(
-                                        matches!(prof.auth_type, AuthType::Agent),
-                                        "SSH Agent",
-                                    )
-                                    .clicked()
-                                {
-                                    prof.auth_type = AuthType::Agent;
-                                }
-                                if ui
-                                    .selectable_label(
-                                        matches!(prof.auth_type, AuthType::Password),
-                                        "Пароль",
-                                    )
-                                    .clicked()
-                                {
-                                    prof.auth_type = AuthType::Password;
-                                }
-                                if ui
-                                    .selectable_label(
-                                        matches!(prof.auth_type, AuthType::KeyFile(_)),
-                                        "Ключ",
-                                    )
-                                    .clicked()
-                                {
-                                    prof.auth_type = AuthType::KeyFile(self.editing_key_path.clone());
-                                }
-                            });
-                            ui.end_row();
-
-                            if matches!(prof.auth_type, AuthType::KeyFile(_)) {
-                                ui.label("Путь к ключу:");
-                                ui.text_edit_singleline(&mut self.editing_key_path);
+                            if prof.protocol == ProtocolKind::Ssh {
+                                ui.label("Авторизация:");
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .selectable_label(
+                                            matches!(prof.auth_type, AuthType::Agent),
+                                            "SSH Agent",
+                                        )
+                                        .clicked()
+                                    {
+                                        prof.auth_type = AuthType::Agent;
+                                    }
+                                    if ui
+                                        .selectable_label(
+                                            matches!(prof.auth_type, AuthType::Password),
+                                            "Пароль",
+                                        )
+                                        .clicked()
+                                    {
+                                        prof.auth_type = AuthType::Password;
+                                    }
+                                    if ui
+                                        .selectable_label(
+                                            matches!(prof.auth_type, AuthType::KeyFile(_)),
+                                            "Ключ",
+                                        )
+                                        .clicked()
+                                    {
+                                        prof.auth_type = AuthType::KeyFile(self.editing_key_path.clone());
+                                    }
+                                });
                                 ui.end_row();
+
+                                if matches!(prof.auth_type, AuthType::KeyFile(_)) {
+                                    ui.label("Путь к ключу:");
+                                    ui.text_edit_singleline(&mut self.editing_key_path);
+                                    ui.end_row();
+                                }
+
+                                ui.label("Тип терминала:");
+                                ui.text_edit_singleline(&mut prof.term_type);
+                                ui.end_row();
+
+                                ui.label("Задержка вставки (мс):");
+                                ui.text_edit_singleline(&mut self.editing_delay_str);
+                                ui.end_row();
+                            } else {
+                                ui.label("Домен (опц.):");
+                                ui.text_edit_singleline(&mut prof.rdp_domain);
+                                ui.end_row();
+
+                                if !prof.rdp_auto_resize {
+                                    ui.label("Разрешение:");
+                                    ui.horizontal(|ui| {
+                                        ui.add(egui::TextEdit::singleline(&mut self.editing_rdp_width_str).desired_width(55.0));
+                                        ui.label("×");
+                                        ui.add(egui::TextEdit::singleline(&mut self.editing_rdp_height_str).desired_width(55.0));
+                                    });
+                                    ui.end_row();
+                                }
                             }
-
-                            ui.label("Тип терминала:");
-                            ui.text_edit_singleline(&mut prof.term_type);
-                            ui.end_row();
-
-                            ui.label("Задержка вставки (мс):");
-                            ui.text_edit_singleline(&mut self.editing_delay_str);
-                            ui.end_row();
                         });
 
+                    if prof.protocol == ProtocolKind::Ssh {
 // === START: [2026-11-27] Автопереключение term_type и задержки при установке/снятии cisco_mode ===
-                    if ui
-                        .checkbox(&mut prof.cisco_mode, "🛡 Режим Cisco ASA / Hardware (VT100)")
-                        .changed()
-                    {
-                        if prof.cisco_mode {
-                            prof.term_type = "vt100".to_string();
-                            self.editing_delay_str = "15".to_string();
-                        } else {
-                            prof.term_type = "xterm-256color".to_string();
-                            self.editing_delay_str = "0".to_string();
+                        if ui
+                            .checkbox(&mut prof.cisco_mode, "🛡 Режим Cisco ASA / Hardware (VT100)")
+                            .changed()
+                        {
+                            if prof.cisco_mode {
+                                prof.term_type = "vt100".to_string();
+                                self.editing_delay_str = "15".to_string();
+                            } else {
+                                prof.term_type = "xterm-256color".to_string();
+                                self.editing_delay_str = "0".to_string();
+                            }
                         }
-                    }
 // === END: [2026-11-27] Автопереключение term_type и задержки при установке/снятии cisco_mode ===
+                    } else {
+// === START: [2026-11-27] Настройки RDP и проброса папок в редакторе профиля ===
+                        ui.checkbox(&mut prof.rdp_open_external, "🖥 Открывать во внешнем клиенте (Windows App / mstsc / xfreerdp)");
+                        ui.checkbox(&mut prof.rdp_auto_resize, "📐 Авторазмер экрана под размер вкладки");
+                        ui.checkbox(&mut prof.rdp_clipboard, "📋 Синхронизировать буфер обмена");
+                        ui.checkbox(&mut prof.rdp_redirect_devices, "🔌 Проброс дисков и устройств");
+                        ui.checkbox(&mut prof.rdp_ignore_cert, "🔓 Принимать самоподписанные сертификаты");
+
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("📁 Пробрасываемые папки:").strong());
+                            if ui.small_button("➕ Добавить папку").clicked() {
+                                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                    let name = dir
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().to_string())
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or_else(|| "Shared".to_string());
+                                    prof.rdp_shared_folders.push(RdpSharedFolder {
+                                        name,
+                                        path: dir.to_string_lossy().to_string(),
+                                    });
+                                }
+                            }
+                        });
+                        let mut remove_idx = None;
+                        for (idx, f) in prof.rdp_shared_folders.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.label(format!("  • {} ({})", f.name, f.path));
+                                if ui.small_button("✕").clicked() {
+                                    remove_idx = Some(idx);
+                                }
+                            });
+                        }
+                        if let Some(idx) = remove_idx {
+                            prof.rdp_shared_folders.remove(idx);
+                        }
+// === END: [2026-11-27] Настройки RDP и проброса папок в редакторе профиля ===
+                    }
                     ui.separator();
 
                     ui.horizontal(|ui| {
@@ -2302,8 +2435,11 @@ impl eframe::App for SshApp {
                 });
 
             if save_clicked {
-                prof.port = self.editing_port_str.trim().parse().unwrap_or(22);
+                let default_port = if prof.protocol == ProtocolKind::Rdp { 3389 } else { 22 };
+                prof.port = self.editing_port_str.trim().parse().unwrap_or(default_port);
                 prof.paste_line_delay_ms = self.editing_delay_str.trim().parse().unwrap_or(0);
+                prof.rdp_width = self.editing_rdp_width_str.trim().parse().unwrap_or(1280).clamp(320, 4096);
+                prof.rdp_height = self.editing_rdp_height_str.trim().parse().unwrap_or(800).clamp(240, 4096);
                 if matches!(prof.auth_type, AuthType::KeyFile(_)) {
                     prof.auth_type = AuthType::KeyFile(self.editing_key_path.clone());
                 }
@@ -2846,6 +2982,25 @@ impl eframe::App for SshApp {
         }
 // === END: [2026-11-27] Отрисовка Split-дерева панелей терминала и рассылка ввода (Broadcast) ===
 
+// === START: [2026-11-27] Всплывающее уведомление запуска внешнего RDP-клиента ===
+        if let Some((msg, at)) = &self.rdp_notice {
+            if at.elapsed() < std::time::Duration::from_secs(5) {
+                egui::Area::new(Id::new("rdp_notice_toast"))
+                    .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -16.0))
+                    .show(ctx, |ui| {
+                        egui::Frame::popup(ui.style())
+                            .fill(Color32::from_rgb(24, 32, 46))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(56, 189, 248)))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(msg).color(Color32::WHITE));
+                            });
+                    });
+            } else {
+                self.rdp_notice = None;
+            }
+        }
+// === END: [2026-11-27] Всплывающее уведомление запуска внешнего RDP-клиента ===
+
 // === START: [2026-11-27] Адаптивный repaint (25 мс при активности, 350 мс в простое) для экономии CPU и ОЗУ ===
         let recently_active_output = self.tabs.iter().any(|t| {
             t.panes
@@ -3121,6 +3276,13 @@ fn render_single_pane(
     } else {
         term_rect = pane_rect.shrink(2.0);
     }
+
+// === START: [2026-11-27] Рендер встроенной RDP-панели ===
+    if session.is_rdp() {
+        render_rdp_pane(ui, session, pane_idx, is_active, term_rect, rcx);
+        return;
+    }
+// === END: [2026-11-27] Рендер встроенной RDP-панели ===
 
     let font_id = FontId::monospace(rcx.font_size);
     let (char_w, line_h) = ui.fonts(|f| {
@@ -3616,6 +3778,260 @@ fn render_single_pane(
 // === END: [2026-11-27] Рекурсивный рендер SplitNode и отдельной панели терминала ===
 
 // === START: [2026-11-27] Вспомогательные функции форматирования SFTP (размер, дата, права, иконки по расширению) ===
+// === START: [2026-11-27] Функция render_rdp_pane: полотно экрана RDP, тулбар, мышь, клавиатура и авторесайз ===
+fn render_rdp_pane(
+    ui: &mut egui::Ui,
+    session: &mut Session,
+    pane_idx: usize,
+    is_active: bool,
+    pane_rect: Rect,
+    rcx: &mut PaneRenderCtx<'_>,
+) {
+    let toolbar_h = 26.0_f32;
+    let toolbar_rect = Rect::from_min_max(
+        pane_rect.min,
+        Pos2::new(pane_rect.max.x, (pane_rect.min.y + toolbar_h).min(pane_rect.max.y)),
+    );
+    let canvas_rect = Rect::from_min_max(
+        Pos2::new(pane_rect.min.x, toolbar_rect.max.y),
+        pane_rect.max,
+    );
+
+    ui.painter()
+        .rect_filled(toolbar_rect, 0.0, Color32::from_rgb(16, 20, 28));
+
+    let mut trigger_cad = false;
+    let mut trigger_external = false;
+    let mut trigger_reconnect = false;
+    let mut ext_err: Option<String> = None;
+
+    if let Some((profile, rdp, texture)) = session.rdp_mut() {
+        let status = rdp.get_status();
+        let prof_clone = profile.clone();
+
+        ui.allocate_new_ui(
+            egui::UiBuilder::new().max_rect(toolbar_rect.shrink2(Vec2::new(6.0, 2.0))),
+            |ui| {
+            ui.horizontal(|ui| {
+                let (dot, st_text, st_col) = match &status {
+                    RdpStatus::Connecting => (
+                        "🟡",
+                        format!("Подключение к {}:{}...", prof_clone.host, prof_clone.port),
+                        Color32::from_rgb(250, 204, 21),
+                    ),
+                    RdpStatus::Connected => (
+                        "🟢",
+                        format!("RDP: {}:{}", prof_clone.host, prof_clone.port),
+                        Color32::from_rgb(74, 222, 128),
+                    ),
+                    RdpStatus::Error(e) => (
+                        "🔴",
+                        format!("Ошибка: {e}"),
+                        Color32::from_rgb(248, 113, 113),
+                    ),
+                    RdpStatus::Closed => (
+                        "⚪",
+                        "Соединение закрыто".to_string(),
+                        Color32::from_rgb(150, 160, 175),
+                    ),
+                };
+                ui.label(RichText::new(format!("{dot} {st_text}")).color(st_col).small());
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button("🔄 Переподкл.")
+                        .on_hover_text("Переподключить RDP-сессию")
+                        .clicked()
+                    {
+                        trigger_reconnect = true;
+                    }
+                    if ui
+                        .small_button("🖥 Внешний клиент")
+                        .on_hover_text("Открыть во внешнем RDP-клиенте (Windows App / mstsc / xfreerdp)")
+                        .clicked()
+                    {
+                        trigger_external = true;
+                    }
+                    if ui
+                        .small_button("⌨ Ctrl+Alt+Del")
+                        .on_hover_text("Отправить Ctrl+Alt+Del на удалённый стол")
+                        .clicked()
+                    {
+                        trigger_cad = true;
+                    }
+                });
+            });
+        });
+
+        if trigger_cad {
+            rdp.send_ctrl_alt_del();
+        }
+        if trigger_external {
+            if let Err(e) = launch_external_rdp(&prof_clone) {
+                ext_err = Some(e);
+            }
+        }
+        if trigger_reconnect {
+            let w = canvas_rect.width().round().max(320.0) as u16;
+            let h = canvas_rect.height().round().max(240.0) as u16;
+            rdp.reconnect(w, h);
+        }
+
+        let target_w = canvas_rect.width().round().max(320.0) as u16;
+        let target_h = canvas_rect.height().round().max(240.0) as u16;
+        if status == RdpStatus::Connected {
+            rdp.request_resize(target_w, target_h);
+        }
+        rdp.tick(is_active && !rcx.modal_open);
+
+        // Обновляем OpenGL-текстуру только когда пришёл новый кадр
+        let (fb_w, fb_h, new_img) = {
+            let mut fb = rdp.frame.lock().unwrap();
+            if fb.dirty && fb.width > 0 && fb.height > 0 && fb.rgba.len() == (fb.width as usize) * (fb.height as usize) * 4 {
+                fb.dirty = false;
+                let img = egui::ColorImage::from_rgba_unmultiplied(
+                    [fb.width as usize, fb.height as usize],
+                    &fb.rgba,
+                );
+                (fb.width, fb.height, Some(img))
+            } else {
+                (fb.width, fb.height, None)
+            }
+        };
+
+        if let Some(img) = new_img {
+            if let Some(tex) = texture.as_mut() {
+                tex.set(img, egui::TextureOptions::LINEAR);
+            } else {
+                *texture = Some(ui.ctx().load_texture(
+                    format!("rdp_tex_{pane_idx}"),
+                    img,
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+        }
+
+        ui.painter().rect_filled(canvas_rect, 0.0, Color32::BLACK);
+
+        if let Some(tex) = texture.as_ref() {
+            let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+            ui.painter().image(tex.id(), canvas_rect, uv, Color32::WHITE);
+        }
+
+        if status != RdpStatus::Connected {
+            let msg = match &status {
+                RdpStatus::Connecting => format!("Подключение к RDP {}:{}...", prof_clone.host, prof_clone.port),
+                RdpStatus::Error(e) => format!("Ошибка RDP:\n{e}"),
+                RdpStatus::Closed => "RDP-сессия завершена".to_string(),
+                RdpStatus::Connected => String::new(),
+            };
+            ui.painter().rect_filled(
+                canvas_rect,
+                0.0,
+                Color32::from_rgba_unmultiplied(0, 0, 0, 165),
+            );
+            ui.painter().text(
+                canvas_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                msg,
+                FontId::proportional(15.0),
+                Color32::WHITE,
+            );
+        }
+
+        if let Some(err) = ext_err {
+            ui.painter().text(
+                Pos2::new(canvas_rect.center().x, canvas_rect.min.y + 24.0),
+                egui::Align2::CENTER_TOP,
+                format!("⚠ {err}"),
+                FontId::proportional(13.0),
+                Color32::from_rgb(248, 113, 113),
+            );
+        }
+
+        // Взаимодействие с RDP-полотном (мышь и клавиатура)
+        let interact_id = if is_active {
+            rcx.term_id
+        } else {
+            Id::new(("rdp_canvas", pane_idx))
+        };
+        let response = ui.interact(canvas_rect, interact_id, Sense::click_and_drag());
+
+        if !rcx.modal_open && (response.clicked() || response.drag_started() || response.secondary_clicked()) {
+            *rcx.focus_pane = Some(pane_idx);
+            rcx.ctx.memory_mut(|m| m.request_focus(rcx.term_id));
+        }
+
+        if !rcx.modal_open && status == RdpStatus::Connected && fb_w > 0 && fb_h > 0 {
+            let map_pos = |pos: Pos2| -> (u16, u16) {
+                let nx = ((pos.x - canvas_rect.min.x) / canvas_rect.width().max(1.0)).clamp(0.0, 1.0);
+                let ny = ((pos.y - canvas_rect.min.y) / canvas_rect.height().max(1.0)).clamp(0.0, 1.0);
+                let rx = (nx * (fb_w as f32)).round().clamp(0.0, (fb_w - 1) as f32) as u16;
+                let ry = (ny * (fb_h as f32)).round().clamp(0.0, (fb_h - 1) as f32) as u16;
+                (rx, ry)
+            };
+
+            if response.hovered() {
+                if let Some(pos) = rcx.ctx.input(|i| i.pointer.hover_pos()) {
+                    if canvas_rect.contains(pos) {
+                        let (rx, ry) = map_pos(pos);
+                        if rcx.ctx.input(|i| i.pointer.delta() != Vec2::ZERO) {
+                            rdp.send_mouse_move(rx, ry);
+                        }
+                        let (scroll_x, scroll_y) = rcx.ctx.input(|i| (i.smooth_scroll_delta.x, i.smooth_scroll_delta.y));
+                        if scroll_y.abs() > 0.5 {
+                            rdp.send_wheel(true, scroll_y, rx, ry);
+                        }
+                        if scroll_x.abs() > 0.5 {
+                            rdp.send_wheel(false, scroll_x, rx, ry);
+                        }
+                    }
+                }
+            }
+
+            if let Some(pos) = rcx.ctx.input(|i| i.pointer.interact_pos()) {
+                if canvas_rect.contains(pos) {
+                    let (rx, ry) = map_pos(pos);
+                    for (egui_btn, rdp_btn) in [
+                        (egui::PointerButton::Primary, ironrdp::input::MouseButton::Left),
+                        (egui::PointerButton::Secondary, ironrdp::input::MouseButton::Right),
+                        (egui::PointerButton::Middle, ironrdp::input::MouseButton::Middle),
+                    ] {
+                        if rcx.ctx.input(|i| i.pointer.button_pressed(egui_btn)) {
+                            rdp.send_mouse_button(rdp_btn, true, rx, ry);
+                        }
+                        if rcx.ctx.input(|i| i.pointer.button_released(egui_btn)) {
+                            rdp.send_mouse_button(rdp_btn, false, rx, ry);
+                        }
+                    }
+                }
+            }
+
+            if is_active && !rcx.wants_kb_elsewhere && !rcx.suppress_input {
+                let events = rcx.ctx.input(|i| i.events.clone());
+                for ev in events {
+                    match ev {
+                        egui::Event::Key { key, pressed, .. } => {
+                            if let Some(sc) = egui_key_to_scancode(key) {
+                                rdp.send_key_scancode(sc, pressed);
+                            }
+                        }
+                        egui::Event::Text(txt) => {
+                            for ch in txt.chars() {
+                                if !ch.is_control() {
+                                    rdp.send_unicode_char(ch);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+}
+// === END: [2026-11-27] Функция render_rdp_pane: полотно экрана RDP, тулбар, мышь, клавиатура и авторесайз ===
+
 fn join_remote_path(base: &str, name: &str) -> String {
     if base.ends_with('/') {
         format!("{}{}", base, name)

@@ -1,0 +1,990 @@
+// === START: [2026-11-27] Модуль RDP-подключений (встроенный IronRDP + внешний клиент macOS/Windows/Linux) ===
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+use ironrdp::cliprdr::backend::{ClipboardMessage, CliprdrBackend};
+use ironrdp::cliprdr::pdu::{
+    ClipboardFormat, ClipboardFormatId, ClipboardGeneralCapabilityFlags, FileContentsRequest,
+    FileContentsResponse, FormatDataRequest, FormatDataResponse, LockDataId,
+    OwnedFormatDataResponse,
+};
+use ironrdp::cliprdr::CliprdrClient;
+use ironrdp::connector::{
+    self, ClientConnector, ConnectorError, ConnectorErrorExt, ConnectorResult, Credentials,
+    DesktopSize, ServerName,
+};
+use ironrdp::core::impl_as_any;
+use ironrdp::displaycontrol::client::DisplayControlClient;
+use ironrdp::dvc::DrdynvcClient;
+use ironrdp::input::{
+    Database as InputDatabase, MouseButton as RdpMouseButton, MousePosition, Operation as InputOp,
+    Scancode, WheelRotations,
+};
+use ironrdp::pdu::gcc::KeyboardType;
+use ironrdp::pdu::rdp::capability_sets::MajorPlatformType;
+use ironrdp::pdu::rdp::client_info::{PerformanceFlags, TimezoneInfo};
+#[cfg(windows)]
+use ironrdp::rdpdr::NoopRdpdrBackend;
+use ironrdp::rdpdr::Rdpdr;
+use ironrdp::rdpsnd::client::{NoopRdpsndBackend, Rdpsnd};
+use ironrdp::session::image::DecodedImage;
+use ironrdp::session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput};
+use ironrdp_tokio::{
+    connect_begin, connect_finalize, mark_as_upgraded, split_tokio_framed, FramedWrite,
+    NetworkClient, TokioFramed,
+};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+
+use crate::profile::Profile;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RdpStatus {
+    Connecting,
+    Connected,
+    Error(String),
+    Closed,
+}
+
+pub struct RdpFrameBuffer {
+    pub width: u16,
+    pub height: u16,
+    pub rgba: Vec<u8>,
+    pub dirty: bool,
+}
+
+impl RdpFrameBuffer {
+    fn new(width: u16, height: u16) -> Self {
+        Self {
+            width,
+            height,
+            rgba: vec![0; (width as usize) * (height as usize) * 4],
+            dirty: false,
+        }
+    }
+}
+
+pub enum RdpCmd {
+    Ops(Vec<InputOp>),
+    Resize { width: u16, height: u16 },
+    LocalClipboardText(String),
+    CtrlAltDel,
+    Close,
+}
+
+pub struct RdpSession {
+    pub profile: Profile,
+    pub status: Arc<Mutex<RdpStatus>>,
+    pub frame: Arc<Mutex<RdpFrameBuffer>>,
+    tx: mpsc::UnboundedSender<RdpCmd>,
+    last_sent_size: (u16, u16),
+    pending_resize: Option<((u16, u16), Instant)>,
+    last_clipboard_check: Instant,
+    last_clipboard_text: String,
+    repaint_ctx: Option<egui::Context>,
+}
+
+impl RdpSession {
+    pub fn connect(
+        profile: Profile,
+        initial_width: u16,
+        initial_height: u16,
+        repaint_ctx: Option<egui::Context>,
+    ) -> Self {
+        let (w, h) = if profile.rdp_auto_resize {
+            adjust_rdp_dimensions(initial_width, initial_height)
+        } else {
+            adjust_rdp_dimensions(profile.rdp_width, profile.rdp_height)
+        };
+
+        let status = Arc::new(Mutex::new(RdpStatus::Connecting));
+        let frame = Arc::new(Mutex::new(RdpFrameBuffer::new(w, h)));
+        let (tx, rx) = mpsc::unbounded_channel();
+
+        let prof_clone = profile.clone();
+        let status_clone = Arc::clone(&status);
+        let frame_clone = Arc::clone(&frame);
+        let ctx_clone = repaint_ctx.clone();
+
+        std::thread::spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    *status_clone.lock().unwrap() =
+                        RdpStatus::Error(format!("Ошибка запуска Tokio: {e}"));
+                    if let Some(ctx) = ctx_clone {
+                        ctx.request_repaint();
+                    }
+                    return;
+                }
+            };
+
+            rt.block_on(run_rdp_loop(
+                prof_clone,
+                w,
+                h,
+                rx,
+                status_clone,
+                frame_clone,
+                ctx_clone,
+            ));
+        });
+
+        Self {
+            profile,
+            status,
+            frame,
+            tx,
+            last_sent_size: (w, h),
+            pending_resize: None,
+            last_clipboard_check: Instant::now(),
+            last_clipboard_text: String::new(),
+            repaint_ctx,
+        }
+    }
+
+    pub fn reconnect(&mut self, width: u16, height: u16) {
+        self.close();
+        let new_sess = Self::connect(
+            self.profile.clone(),
+            width,
+            height,
+            self.repaint_ctx.clone(),
+        );
+        *self = new_sess;
+    }
+
+    pub fn close(&self) {
+        let _ = self.tx.send(RdpCmd::Close);
+    }
+
+    pub fn get_status(&self) -> RdpStatus {
+        self.status.lock().unwrap().clone()
+    }
+
+    pub fn send_ops(&self, ops: Vec<InputOp>) {
+        if !ops.is_empty() {
+            let _ = self.tx.send(RdpCmd::Ops(ops));
+        }
+    }
+
+    pub fn send_mouse_move(&self, x: u16, y: u16) {
+        self.send_ops(vec![InputOp::MouseMove(MousePosition { x, y })]);
+    }
+
+    pub fn send_mouse_button(&self, button: RdpMouseButton, pressed: bool, x: u16, y: u16) {
+        let mut ops = vec![InputOp::MouseMove(MousePosition { x, y })];
+        if pressed {
+            ops.push(InputOp::MouseButtonPressed(button));
+        } else {
+            ops.push(InputOp::MouseButtonReleased(button));
+        }
+        self.send_ops(ops);
+    }
+
+    pub fn send_wheel(&self, vertical: bool, delta: f32, x: u16, y: u16) {
+        let ticks = (delta / 20.0).round() as i16;
+        if ticks == 0 {
+            return;
+        }
+        self.send_ops(vec![
+            InputOp::MouseMove(MousePosition { x, y }),
+            InputOp::WheelRotations(WheelRotations {
+                is_vertical: vertical,
+                rotation_units: ticks * 120,
+            }),
+        ]);
+    }
+
+    pub fn send_key_scancode(&self, scancode: Scancode, pressed: bool) {
+        let op = if pressed {
+            InputOp::KeyPressed(scancode)
+        } else {
+            InputOp::KeyReleased(scancode)
+        };
+        self.send_ops(vec![op]);
+    }
+
+    pub fn send_unicode_char(&self, ch: char) {
+        self.send_ops(vec![
+            InputOp::UnicodeKeyPressed(ch),
+            InputOp::UnicodeKeyReleased(ch),
+        ]);
+    }
+
+    pub fn send_ctrl_alt_del(&self) {
+        let _ = self.tx.send(RdpCmd::CtrlAltDel);
+    }
+
+    pub fn request_resize(&mut self, width: u16, height: u16) {
+        if !self.profile.rdp_auto_resize {
+            return;
+        }
+        let target = adjust_rdp_dimensions(width, height);
+        if target == self.last_sent_size {
+            self.pending_resize = None;
+            return;
+        }
+        match self.pending_resize {
+            Some((prev, _)) if prev == target => {}
+            _ => {
+                self.pending_resize = Some((target, Instant::now()));
+            }
+        }
+    }
+
+    pub fn tick(&mut self, is_focused: bool) {
+        if let Some((target, since)) = self.pending_resize {
+            if since.elapsed() >= Duration::from_millis(350) {
+                self.pending_resize = None;
+                self.last_sent_size = target;
+                let _ = self.tx.send(RdpCmd::Resize {
+                    width: target.0,
+                    height: target.1,
+                });
+            }
+        }
+
+        if is_focused
+            && self.profile.rdp_clipboard
+            && self.last_clipboard_check.elapsed() >= Duration::from_millis(600)
+        {
+            self.last_clipboard_check = Instant::now();
+            if let Ok(mut cb) = arboard::Clipboard::new() {
+                if let Ok(txt) = cb.get_text() {
+                    if txt != self.last_clipboard_text && !txt.is_empty() {
+                        self.last_clipboard_text = txt.clone();
+                        let _ = self.tx.send(RdpCmd::LocalClipboardText(txt));
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for RdpSession {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+pub fn adjust_rdp_dimensions(width: u16, height: u16) -> (u16, u16) {
+    let w = width.clamp(320, 4096) & !1; // ширина должна быть чётной по спецификации MS-RDPEDISP
+    let h = height.clamp(240, 4096);
+    (w, h)
+}
+
+pub fn egui_key_to_scancode(key: egui::Key) -> Option<Scancode> {
+    use egui::Key;
+    let code: u16 = match key {
+        Key::Escape => 0x01,
+        Key::Num1 => 0x02,
+        Key::Num2 => 0x03,
+        Key::Num3 => 0x04,
+        Key::Num4 => 0x05,
+        Key::Num5 => 0x06,
+        Key::Num6 => 0x07,
+        Key::Num7 => 0x08,
+        Key::Num8 => 0x09,
+        Key::Num9 => 0x0A,
+        Key::Num0 => 0x0B,
+        Key::Minus => 0x0C,
+        Key::Equals => 0x0D,
+        Key::Backspace => 0x0E,
+        Key::Tab => 0x0F,
+        Key::Q => 0x10,
+        Key::W => 0x11,
+        Key::E => 0x12,
+        Key::R => 0x13,
+        Key::T => 0x14,
+        Key::Y => 0x15,
+        Key::U => 0x16,
+        Key::I => 0x17,
+        Key::O => 0x18,
+        Key::P => 0x19,
+        Key::OpenBracket => 0x1A,
+        Key::CloseBracket => 0x1B,
+        Key::Enter => 0x1C,
+        Key::A => 0x1E,
+        Key::S => 0x1F,
+        Key::D => 0x20,
+        Key::F => 0x21,
+        Key::G => 0x22,
+        Key::H => 0x23,
+        Key::J => 0x24,
+        Key::K => 0x25,
+        Key::L => 0x26,
+        Key::Semicolon => 0x27,
+        Key::Quote => 0x28,
+        Key::Backtick => 0x29,
+        Key::Backslash => 0x2B,
+        Key::Z => 0x2C,
+        Key::X => 0x2D,
+        Key::C => 0x2E,
+        Key::V => 0x2F,
+        Key::B => 0x30,
+        Key::N => 0x31,
+        Key::M => 0x32,
+        Key::Comma => 0x33,
+        Key::Period => 0x34,
+        Key::Slash => 0x35,
+        Key::Space => 0x39,
+        Key::F1 => 0x3B,
+        Key::F2 => 0x3C,
+        Key::F3 => 0x3D,
+        Key::F4 => 0x3E,
+        Key::F5 => 0x3F,
+        Key::F6 => 0x40,
+        Key::F7 => 0x41,
+        Key::F8 => 0x42,
+        Key::F9 => 0x43,
+        Key::F10 => 0x44,
+        Key::F11 => 0x57,
+        Key::F12 => 0x58,
+        Key::Home => 0xE047,
+        Key::ArrowUp => 0xE048,
+        Key::PageUp => 0xE049,
+        Key::ArrowLeft => 0xE04B,
+        Key::ArrowRight => 0xE04D,
+        Key::End => 0xE04F,
+        Key::ArrowDown => 0xE050,
+        Key::PageDown => 0xE051,
+        Key::Insert => 0xE052,
+        Key::Delete => 0xE053,
+        _ => return None,
+    };
+    Some(Scancode::from_u16(code))
+}
+
+fn resolve_addrs_ipv4_first(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+    let addrs: Vec<SocketAddr> = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("Ошибка DNS для {host}:{port}: {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("Не найдены адреса для {host}:{port}"));
+    }
+    let mut v4: Vec<SocketAddr> = addrs.iter().copied().filter(|a| a.is_ipv4()).collect();
+    let v6: Vec<SocketAddr> = addrs.into_iter().filter(|a| a.is_ipv6()).collect();
+    v4.extend(v6);
+    Ok(v4)
+}
+
+async fn connect_tcp_ipv4_first(host: &str, port: u16) -> Result<TcpStream, String> {
+    let addrs = resolve_addrs_ipv4_first(host, port)?;
+    let mut last_err = String::new();
+    for addr in addrs {
+        match tokio::time::timeout(Duration::from_secs(8), TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => {
+                let _ = stream.set_nodelay(true);
+                return Ok(stream);
+            }
+            Ok(Err(e)) => last_err = e.to_string(),
+            Err(_) => last_err = "таймаут подключения".to_string(),
+        }
+    }
+    Err(format!("Не удалось подключиться к {host}:{port}: {last_err}"))
+}
+
+// === Буфер обмена (CLIPRDR поверх arboard) ===
+#[derive(Debug)]
+struct ArboardCliprdrBackend {
+    tx: mpsc::UnboundedSender<ClipboardMessage>,
+    local_text: Arc<Mutex<String>>,
+    temp_dir: String,
+    remote_has_unicode: bool,
+}
+
+impl ArboardCliprdrBackend {
+    fn new(tx: mpsc::UnboundedSender<ClipboardMessage>, local_text: Arc<Mutex<String>>) -> Self {
+        let temp_dir = std::env::temp_dir().to_string_lossy().to_string();
+        Self {
+            tx,
+            local_text,
+            temp_dir,
+            remote_has_unicode: false,
+        }
+    }
+}
+
+impl_as_any!(ArboardCliprdrBackend);
+
+impl CliprdrBackend for ArboardCliprdrBackend {
+    fn temporary_directory(&self) -> &str {
+        &self.temp_dir
+    }
+
+    fn client_capabilities(&self) -> ClipboardGeneralCapabilityFlags {
+        ClipboardGeneralCapabilityFlags::USE_LONG_FORMAT_NAMES
+    }
+
+    fn on_ready(&mut self) {}
+
+    fn on_request_format_list(&mut self) {
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            if let Ok(txt) = cb.get_text() {
+                if !txt.is_empty() {
+                    *self.local_text.lock().unwrap() = txt;
+                    let formats = vec![ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)];
+                    let _ = self.tx.send(ClipboardMessage::SendInitiateCopy(formats));
+                }
+            }
+        }
+    }
+
+    fn on_process_negotiated_capabilities(&mut self, _caps: ClipboardGeneralCapabilityFlags) {}
+
+    fn on_remote_copy(&mut self, available_formats: &[ClipboardFormat]) {
+        self.remote_has_unicode = available_formats
+            .iter()
+            .any(|f| f.id == ClipboardFormatId::CF_UNICODETEXT);
+        if self.remote_has_unicode {
+            let _ = self
+                .tx
+                .send(ClipboardMessage::SendInitiatePaste(ClipboardFormatId::CF_UNICODETEXT));
+        }
+    }
+
+    fn on_format_data_request(&mut self, request: FormatDataRequest) {
+        if request.format == ClipboardFormatId::CF_UNICODETEXT {
+            let text = self.local_text.lock().unwrap().clone();
+            let mut bytes = Vec::with_capacity((text.len() + 1) * 2);
+            for u in text.encode_utf16() {
+                bytes.extend_from_slice(&u.to_le_bytes());
+            }
+            bytes.extend_from_slice(&[0u8, 0u8]);
+            let resp = OwnedFormatDataResponse::new_data(bytes);
+            let _ = self.tx.send(ClipboardMessage::SendFormatData(resp));
+        } else {
+            let _ = self
+                .tx
+                .send(ClipboardMessage::SendFormatData(OwnedFormatDataResponse::new_error()));
+        }
+    }
+
+    fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
+        if response.is_error() {
+            return;
+        }
+        let data = response.data();
+        if data.len() >= 2 {
+            let u16s: Vec<u16> = data
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .take_while(|&u| u != 0)
+                .collect();
+            if let Ok(text) = String::from_utf16(&u16s) {
+                if !text.is_empty() {
+                    *self.local_text.lock().unwrap() = text.clone();
+                    if let Ok(mut cb) = arboard::Clipboard::new() {
+                        let _ = cb.set_text(text);
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_file_contents_request(&mut self, _request: FileContentsRequest) {}
+    fn on_file_contents_response(&mut self, _response: FileContentsResponse<'_>) {}
+    fn on_lock(&mut self, _data_id: LockDataId) {}
+    fn on_unlock(&mut self, _data_id: LockDataId) {}
+    fn now_ms(&self) -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64
+    }
+}
+
+struct NoopNetworkClient;
+impl NetworkClient for NoopNetworkClient {
+    async fn send(
+        &mut self,
+        _request: &ironrdp::connector::sspi::generator::NetworkRequest,
+    ) -> ConnectorResult<Vec<u8>> {
+        Err(ConnectorError::general("KDC HTTP proxy not configured"))
+    }
+}
+
+async fn run_rdp_loop(
+    profile: Profile,
+    init_w: u16,
+    init_h: u16,
+    mut cmd_rx: mpsc::UnboundedReceiver<RdpCmd>,
+    status: Arc<Mutex<RdpStatus>>,
+    frame: Arc<Mutex<RdpFrameBuffer>>,
+    repaint_ctx: Option<egui::Context>,
+) {
+    let tcp_stream = match connect_tcp_ipv4_first(&profile.host, profile.port).await {
+        Ok(s) => s,
+        Err(e) => {
+            *status.lock().unwrap() = RdpStatus::Error(e);
+            if let Some(ctx) = repaint_ctx {
+                ctx.request_repaint();
+            }
+            return;
+        }
+    };
+
+    let client_addr = match tcp_stream.local_addr() {
+        Ok(a) => a,
+        Err(e) => {
+            *status.lock().unwrap() = RdpStatus::Error(format!("local_addr: {e}"));
+            if let Some(ctx) = repaint_ctx {
+                ctx.request_repaint();
+            }
+            return;
+        }
+    };
+
+    let mut framed = TokioFramed::new(tcp_stream);
+    let password = profile.session_password.clone().unwrap_or_default();
+    let domain = if profile.rdp_domain.trim().is_empty() {
+        None
+    } else {
+        Some(profile.rdp_domain.trim().to_string())
+    };
+
+    let config = connector::Config {
+        credentials: Credentials::UsernamePassword {
+            username: profile.username.clone(),
+            password,
+        },
+        domain,
+        enable_tls: true,
+        enable_credssp: true,
+        keyboard_type: KeyboardType::IbmEnhanced,
+        keyboard_subtype: 0,
+        keyboard_layout: 0,
+        keyboard_functional_keys_count: 12,
+        ime_file_name: String::new(),
+        dig_product_id: String::new(),
+        desktop_size: DesktopSize {
+            width: init_w,
+            height: init_h,
+        },
+        bitmap: None,
+        client_build: 0,
+        client_name: "UrazovSSH".to_owned(),
+        client_dir: "C:\\Windows\\System32\\mstscax.dll".to_owned(),
+        #[cfg(windows)]
+        platform: MajorPlatformType::WINDOWS,
+        #[cfg(target_os = "macos")]
+        platform: MajorPlatformType::MACINTOSH,
+        #[cfg(target_os = "linux")]
+        platform: MajorPlatformType::UNIX,
+        enable_server_pointer: false,
+        request_data: None,
+        autologon: false,
+        enable_audio_playback: false,
+        compression_type: None,
+        pointer_software_rendering: true,
+        multitransport_flags: None,
+        performance_flags: PerformanceFlags::default(),
+        desktop_scale_factor: 0,
+        hardware_id: None,
+        license_cache: None,
+        timezone_info: TimezoneInfo::default(),
+        alternate_shell: String::new(),
+        work_dir: String::new(),
+    };
+
+    let mut connector = ClientConnector::new(config, client_addr);
+
+    // Подключаем каналы: буфер обмена, проброс папок (RDPDR + RDPSND) и динамический ресайз (DVC)
+    let (clip_tx, mut clip_rx) = mpsc::unbounded_channel();
+    let local_clip_text = Arc::new(Mutex::new(String::new()));
+    if profile.rdp_clipboard {
+        let clip_backend = Box::new(ArboardCliprdrBackend::new(
+            clip_tx,
+            Arc::clone(&local_clip_text),
+        ));
+        connector.attach_static_channel(CliprdrClient::new(clip_backend));
+    }
+
+    if !profile.rdp_shared_folders.is_empty() || profile.rdp_redirect_devices {
+        let drives: Vec<(u32, String)> = profile
+            .rdp_shared_folders
+            .iter()
+            .enumerate()
+            .map(|(idx, f)| ((idx as u32) + 1, f.name.clone()))
+            .collect();
+        let initial_drives = if drives.is_empty() {
+            None
+        } else {
+            Some(drives)
+        };
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let rdpdr = {
+            let base = profile
+                .rdp_shared_folders
+                .first()
+                .map(|f| f.path.clone())
+                .unwrap_or_else(|| "/".to_string());
+            let backend = Box::new(ironrdp_rdpdr_native::backend::NixRdpdrBackend::new(base));
+            Rdpdr::new(backend, "UrazovSSH".to_string()).with_drives(initial_drives)
+        };
+        #[cfg(windows)]
+        let rdpdr = {
+            let backend = Box::new(NoopRdpdrBackend);
+            Rdpdr::new(backend, "UrazovSSH".to_string()).with_drives(initial_drives)
+        };
+        connector.attach_static_channel(rdpdr);
+        connector.attach_static_channel(Rdpsnd::new(Box::new(NoopRdpsndBackend)));
+    }
+
+    let dvc = DrdynvcClient::new().with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())));
+    connector.attach_static_channel(dvc);
+
+    let should_upgrade = match connect_begin(&mut framed, &mut connector).await {
+        Ok(u) => u,
+        Err(e) => {
+            *status.lock().unwrap() = RdpStatus::Error(format!("Ошибка рукопожатия RDP: {e}"));
+            if let Some(ctx) = repaint_ctx {
+                ctx.request_repaint();
+            }
+            return;
+        }
+    };
+
+    let initial_stream = framed.into_inner_no_leftover();
+    let (upgraded_stream, tls_cert) = match ironrdp_tls::upgrade(initial_stream, &profile.host).await {
+        Ok(res) => res,
+        Err(e) => {
+            *status.lock().unwrap() = RdpStatus::Error(format!("Ошибка TLS: {e}"));
+            if let Some(ctx) = repaint_ctx {
+                ctx.request_repaint();
+            }
+            return;
+        }
+    };
+
+    let server_public_key = match ironrdp_tls::extract_tls_server_public_key(&tls_cert) {
+        Some(pk) => pk.to_vec(),
+        None => {
+            *status.lock().unwrap() =
+                RdpStatus::Error("Не удалось извлечь публичный ключ сертификата".to_string());
+            if let Some(ctx) = repaint_ctx {
+                ctx.request_repaint();
+            }
+            return;
+        }
+    };
+
+    let upgraded = mark_as_upgraded(should_upgrade, &mut connector);
+    let mut upgraded_framed = TokioFramed::new(upgraded_stream);
+    let mut network_client = NoopNetworkClient;
+
+    let connection_result = match connect_finalize(
+        upgraded,
+        connector,
+        &mut upgraded_framed,
+        &mut network_client,
+        ServerName::new(&profile.host),
+        server_public_key,
+        None,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(e) => {
+            *status.lock().unwrap() = RdpStatus::Error(format!("Ошибка авторизации RDP: {e}"));
+            if let Some(ctx) = repaint_ctx {
+                ctx.request_repaint();
+            }
+            return;
+        }
+    };
+
+    *status.lock().unwrap() = RdpStatus::Connected;
+    if let Some(ctx) = &repaint_ctx {
+        ctx.request_repaint();
+    }
+
+    let mut image = DecodedImage::new(
+        ironrdp::graphics::image_processing::PixelFormat::RgbA32,
+        connection_result.desktop_size.width,
+        connection_result.desktop_size.height,
+    );
+
+    let mut active_stage: ActiveStage = ActiveStageBuilder {
+        static_channels: connection_result.static_channels,
+        user_channel_id: connection_result.user_channel_id,
+        io_channel_id: connection_result.io_channel_id,
+        message_channel_id: connection_result.message_channel_id,
+        share_id: connection_result.share_id,
+        compression_type: connection_result.compression_type,
+        enable_server_pointer: connection_result.enable_server_pointer,
+        pointer_software_rendering: connection_result.pointer_software_rendering,
+    }
+    .build();
+
+    let (mut framed_read, mut framed_write) = split_tokio_framed(upgraded_framed);
+    let mut input_db = InputDatabase::new();
+
+    loop {
+        tokio::select! {
+            pdu_res = framed_read.read_pdu() => {
+                match pdu_res {
+                    Ok((action, payload)) => {
+                        match active_stage.process(&mut image, action, &payload) {
+                            Ok(outputs) => {
+                                let mut need_repaint = false;
+                                for out in outputs {
+                                    match out {
+                                        ActiveStageOutput::ResponseFrame(bytes) => {
+                                            if framed_write.write_all(&bytes).await.is_err() {
+                                                *status.lock().unwrap() = RdpStatus::Error("Соединение разорвано при отправке".to_string());
+                                                return;
+                                            }
+                                        }
+                                        ActiveStageOutput::GraphicsUpdate(_) => {
+                                            need_repaint = true;
+                                        }
+                                        ActiveStageOutput::DeactivateAll => {
+                                            // Сервер инициировал реконфигурацию экрана/сессии
+                                        }
+                                        ActiveStageOutput::Terminate(_) => {
+                                            *status.lock().unwrap() = RdpStatus::Closed;
+                                            if let Some(ctx) = repaint_ctx { ctx.request_repaint(); }
+                                            return;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                if need_repaint {
+                                    let mut fb = frame.lock().unwrap();
+                                    fb.width = image.width();
+                                    fb.height = image.height();
+                                    fb.rgba.clear();
+                                    fb.rgba.extend_from_slice(image.data());
+                                    fb.dirty = true;
+                                    if let Some(ctx) = &repaint_ctx {
+                                        ctx.request_repaint();
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                *status.lock().unwrap() = RdpStatus::Error(format!("Ошибка обработки RDP PDU: {e}"));
+                                if let Some(ctx) = repaint_ctx { ctx.request_repaint(); }
+                                return;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        *status.lock().unwrap() = RdpStatus::Error(format!("Разрыв соединения: {e}"));
+                        if let Some(ctx) = repaint_ctx { ctx.request_repaint(); }
+                        return;
+                    }
+                }
+            }
+            Some(cmd) = cmd_rx.recv() => {
+                match cmd {
+                    RdpCmd::Ops(ops) => {
+                        let events: Vec<_> = input_db.apply(ops).into_iter().collect();
+                        if !events.is_empty() {
+                            if let Ok(outputs) = active_stage.process_fastpath_input(&mut image, &events) {
+                                for out in outputs {
+                                    if let ActiveStageOutput::ResponseFrame(bytes) = out {
+                                        let _ = framed_write.write_all(&bytes).await;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    RdpCmd::CtrlAltDel => {
+                        let ops = [
+                            InputOp::KeyPressed(Scancode::from_u16(0x1D)),  // Left Ctrl
+                            InputOp::KeyPressed(Scancode::from_u16(0x38)),  // Left Alt
+                            InputOp::KeyPressed(Scancode::from_u16(0xE053)), // Delete
+                            InputOp::KeyReleased(Scancode::from_u16(0xE053)),
+                            InputOp::KeyReleased(Scancode::from_u16(0x38)),
+                            InputOp::KeyReleased(Scancode::from_u16(0x1D)),
+                        ];
+                        let events: Vec<_> = input_db.apply(ops).into_iter().collect();
+                        if let Ok(outputs) = active_stage.process_fastpath_input(&mut image, &events) {
+                            for out in outputs {
+                                if let ActiveStageOutput::ResponseFrame(bytes) = out {
+                                    let _ = framed_write.write_all(&bytes).await;
+                                }
+                            }
+                        }
+                    }
+                    RdpCmd::Resize { width, height } => {
+                        let (w, h) = adjust_rdp_dimensions(width, height);
+                        if let Some(Ok(frame_bytes)) = active_stage.encode_resize(u32::from(w), u32::from(h), None, None) {
+                            let _ = framed_write.write_all(&frame_bytes).await;
+                        }
+                    }
+                    RdpCmd::LocalClipboardText(txt) => {
+                        *local_clip_text.lock().unwrap() = txt;
+                        let msgs = active_stage
+                            .get_svc_processor_mut::<CliprdrClient>()
+                            .and_then(|cliprdr| {
+                                cliprdr
+                                    .initiate_copy(&[ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)])
+                                    .ok()
+                            });
+                        if let Some(msgs) = msgs {
+                            if let Ok(frame_bytes) = active_stage.process_svc_processor_messages(msgs) {
+                                let _ = framed_write.write_all(&frame_bytes).await;
+                            }
+                        }
+                    }
+                    RdpCmd::Close => {
+                        *status.lock().unwrap() = RdpStatus::Closed;
+                        return;
+                    }
+                }
+            }
+            Some(clip_msg) = clip_rx.recv() => {
+                let msgs = active_stage
+                    .get_svc_processor_mut::<CliprdrClient>()
+                    .and_then(|cliprdr| match clip_msg {
+                        ClipboardMessage::SendInitiateCopy(fmts) => cliprdr.initiate_copy(&fmts).ok(),
+                        ClipboardMessage::SendFormatData(resp) => cliprdr.submit_format_data(resp).ok(),
+                        ClipboardMessage::SendInitiatePaste(fmt) => cliprdr.initiate_paste(fmt).ok(),
+                        _ => None,
+                    });
+                if let Some(msgs) = msgs {
+                    if let Ok(frame_bytes) = active_stage.process_svc_processor_messages(msgs) {
+                        let _ = framed_write.write_all(&frame_bytes).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Запуск RDP во внешнем клиенте (Windows App на macOS, mstsc на Windows, xfreerdp/remmina на Linux)
+pub fn launch_external_rdp(profile: &Profile) -> Result<(), String> {
+    let rdp_path = write_temp_rdp_file(profile)?;
+    let path_str = rdp_path.to_string_lossy().to_string();
+
+    #[cfg(target_os = "macos")]
+    {
+        if Command::new("open")
+            .args(["-a", "Windows App", &path_str])
+            .spawn()
+            .is_ok()
+        {
+            return Ok(());
+        }
+        Command::new("open")
+            .arg(&path_str)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Не удалось открыть .rdp файл: {e}"))
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("mstsc")
+            .arg(&path_str)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Не удалось запустить mstsc.exe: {e}"))
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        for bin in ["xfreerdp3", "xfreerdp"] {
+            if Command::new("which")
+                .arg(bin)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+            {
+                let mut args = vec![
+                    format!("/v:{}:{}", profile.host, profile.port),
+                    format!("/u:{}", profile.username),
+                    "/dynamic-resolution".to_string(),
+                ];
+                if !profile.rdp_domain.trim().is_empty() {
+                    args.push(format!("/d:{}", profile.rdp_domain.trim()));
+                }
+                if let Some(pw) = &profile.session_password {
+                    if !pw.is_empty() {
+                        args.push(format!("/p:{pw}"));
+                    }
+                }
+                if profile.rdp_clipboard {
+                    args.push("+clipboard".to_string());
+                }
+                if profile.rdp_ignore_cert {
+                    args.push("/cert:ignore".to_string());
+                }
+                for folder in &profile.rdp_shared_folders {
+                    args.push(format!("/drive:{},{}", folder.name, folder.path));
+                }
+                return Command::new(bin)
+                    .args(&args)
+                    .spawn()
+                    .map(|_| ())
+                    .map_err(|e| format!("Ошибка запуска {bin}: {e}"));
+            }
+        }
+        if Command::new("which")
+            .arg("remmina")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            return Command::new("remmina")
+                .args(["-c", &path_str])
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| format!("Ошибка запуска remmina: {e}"));
+        }
+        Err("Не найден внешний RDP-клиент (установите xfreerdp или remmina)".to_string())
+    }
+}
+
+fn write_temp_rdp_file(profile: &Profile) -> Result<PathBuf, String> {
+    let dir = std::env::temp_dir();
+    let safe_id: String = profile
+        .id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    let path = dir.join(format!("urazov_ssh_{safe_id}.rdp"));
+
+    let full_user = if profile.rdp_domain.trim().is_empty() {
+        profile.username.clone()
+    } else {
+        format!("{}\\{}", profile.rdp_domain.trim(), profile.username)
+    };
+
+    let mut content = format!(
+        "full address:s:{}:{}\n\
+         username:s:{}\n\
+         prompt for credentials:i:1\n\
+         redirectclipboard:i:{}\n\
+         audiomode:i:0\n\
+         smart sizing:i:1\n\
+         dynamic resolution:i:1\n",
+        profile.host,
+        profile.port,
+        full_user,
+        if profile.rdp_clipboard { 1 } else { 0 }
+    );
+
+    if profile.rdp_ignore_cert {
+        content.push_str("authentication level:i:0\n");
+    }
+    if !profile.rdp_shared_folders.is_empty() || profile.rdp_redirect_devices {
+        content.push_str("drivestoredirect:s:*\n");
+    }
+
+    std::fs::write(&path, content).map_err(|e| format!("Ошибка записи .rdp файла: {e}"))?;
+    Ok(path)
+}
+// === END: [2026-11-27] Модуль RDP-подключений (встроенный IronRDP + внешний клиент macOS/Windows/Linux) ===

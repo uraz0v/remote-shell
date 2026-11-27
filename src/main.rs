@@ -1,6 +1,7 @@
 // === START: [2026-11-27] Точка входа Urazov SSH с собственной иконкой приложения и восстановлением геометрии окна ===
 mod app;
 mod profile;
+mod rdp;
 mod session;
 mod terminal;
 

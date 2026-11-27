@@ -2,6 +2,9 @@
 // === START: [2026-11-27] Импорт SavedTab ===
 use crate::profile::{AuthType, Profile, SavedTab};
 // === END: [2026-11-27] Импорт SavedTab ===
+// === START: [2026-11-27] Импорт RdpSession ===
+use crate::rdp::RdpSession;
+// === END: [2026-11-27] Импорт RdpSession ===
 use crate::terminal::SharedTerminal;
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
@@ -72,6 +75,13 @@ pub enum SessionKind {
         profile: Profile,
         tx_sftp: Sender<SftpCommand>,
     },
+// === START: [2026-11-27] Вариант SessionKind::Rdp для встроенных RDP-вкладок ===
+    Rdp {
+        profile: Profile,
+        rdp: RdpSession,
+        texture: Option<eframe::egui::TextureHandle>,
+    },
+// === END: [2026-11-27] Вариант SessionKind::Rdp для встроенных RDP-вкладок ===
 }
 
 // === START: [2026-11-27] Поля активности, прогресса и уведомлений в Session ===
@@ -941,12 +951,101 @@ impl Session {
         })
     }
 
+// === START: [2026-11-27] Конструктор и хелперы Session::new_rdp ===
+    pub fn new_rdp(
+        profile: Profile,
+        width: u16,
+        height: u16,
+        ctx: Option<eframe::egui::Context>,
+    ) -> Self {
+        let title = if profile.hide_host_in_tab_title
+            || profile.name == profile.host
+            || profile.name.is_empty()
+        {
+            if profile.name.is_empty() {
+                format!("RDP: {}", profile.host)
+            } else {
+                profile.name.clone()
+            }
+        } else {
+            format!("{} ({})", profile.name, profile.host)
+        };
+        let (tx, _rx) = unbounded();
+        let rdp = RdpSession::connect(profile.clone(), width, height, ctx);
+        Self {
+            id: format!(
+                "rdp_{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis()
+            ),
+            title,
+            terminal: SharedTerminal::new(24, 80),
+            kind: SessionKind::Rdp {
+                profile,
+                rdp,
+                texture: None,
+            },
+            tx_cmd: tx,
+            paste_delay_ms: 0,
+            sftp_open: false,
+            sftp_state: Arc::new(Mutex::new(SftpState::default())),
+            last_seen_seq: 0,
+            has_unread: false,
+            notify_on_finish: false,
+            command_started_at: None,
+            command_start_seq: 0,
+            input_line_buf: String::new(),
+            last_command: None,
+        }
+    }
+
+    pub fn is_rdp(&self) -> bool {
+        matches!(self.kind, SessionKind::Rdp { .. })
+    }
+
+    pub fn rdp_profile(&self) -> Option<&Profile> {
+        if let SessionKind::Rdp { profile, .. } = &self.kind {
+            Some(profile)
+        } else {
+            None
+        }
+    }
+
+    pub fn rdp_mut(
+        &mut self,
+    ) -> Option<(
+        &Profile,
+        &mut RdpSession,
+        &mut Option<eframe::egui::TextureHandle>,
+    )> {
+        if let SessionKind::Rdp {
+            profile,
+            rdp,
+            texture,
+        } = &mut self.kind
+        {
+            Some((profile, rdp, texture))
+        } else {
+            None
+        }
+    }
+// === END: [2026-11-27] Конструктор и хелперы Session::new_rdp ===
+
 // === START: [2026-11-27] Метод reconnect_clone для переподключения отдельной панели или вкладки ===
     pub fn reconnect_clone(&self) -> Option<Session> {
         let (rows, cols) = self.terminal.size();
         let res = match &self.kind {
             SessionKind::Ssh { profile, .. } => Session::new_ssh(profile.clone(), cols, rows),
             SessionKind::Local => Session::new_local(cols, rows),
+            SessionKind::Rdp { profile, rdp, .. } => {
+                let (w, h) = {
+                    let fb = rdp.frame.lock().unwrap();
+                    (fb.width, fb.height)
+                };
+                Ok(Session::new_rdp(profile.clone(), w, h, None))
+            }
         };
         if let Ok(mut new_s) = res {
             new_s.title = self.title.clone();
@@ -1196,24 +1295,36 @@ fn has_error_keyword(text: &str, keywords_csv: &str) -> bool {
     pub fn to_saved_pane(&self) -> crate::profile::SavedPane {
         let profile = match &self.kind {
             SessionKind::Local => None,
-            SessionKind::Ssh { profile, .. } => Some(profile.clone()),
+            SessionKind::Ssh { profile, .. } | SessionKind::Rdp { profile, .. } => {
+                Some(profile.clone())
+            }
         };
         crate::profile::SavedPane {
             title: self.title.clone(),
             profile,
-            history_lines: self.terminal.get_recent_lines(60),
+            history_lines: if self.is_rdp() {
+                Vec::new()
+            } else {
+                self.terminal.get_recent_lines(60)
+            },
         }
     }
 
     pub fn to_saved_tab(&self) -> SavedTab {
         let profile = match &self.kind {
             SessionKind::Local => None,
-            SessionKind::Ssh { profile, .. } => Some(profile.clone()),
+            SessionKind::Ssh { profile, .. } | SessionKind::Rdp { profile, .. } => {
+                Some(profile.clone())
+            }
         };
         SavedTab {
             title: self.title.clone(),
             profile,
-            history_lines: self.terminal.get_recent_lines(60),
+            history_lines: if self.is_rdp() {
+                Vec::new()
+            } else {
+                self.terminal.get_recent_lines(60)
+            },
             panes: Vec::new(),
             layout: None,
             active_pane: 0,
