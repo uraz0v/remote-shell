@@ -6,33 +6,38 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use ironrdp::cliprdr::backend::{ClipboardMessage, CliprdrBackend};
-use ironrdp::cliprdr::pdu::{
+use ironrdp_cliprdr::backend::{ClipboardMessage, CliprdrBackend};
+use ironrdp_cliprdr::pdu::{
     ClipboardFormat, ClipboardFormatId, ClipboardGeneralCapabilityFlags, FileContentsRequest,
     FileContentsResponse, FormatDataRequest, FormatDataResponse, LockDataId,
     OwnedFormatDataResponse,
 };
-use ironrdp::cliprdr::CliprdrClient;
-use ironrdp::connector::{
-    self, ClientConnector, ConnectorError, ConnectorErrorExt, ConnectorResult, Credentials,
-    DesktopSize, ServerName,
+use ironrdp_cliprdr::CliprdrClient;
+use ironrdp_connector::{
+    self as connector, ClientConnector, ConnectorError, ConnectorErrorExt, ConnectorResult,
+    Credentials, DesktopSize, ServerName,
 };
-use ironrdp::core::impl_as_any;
-use ironrdp::displaycontrol::client::DisplayControlClient;
-use ironrdp::dvc::DrdynvcClient;
-use ironrdp::input::{
+use ironrdp_core::impl_as_any;
+use ironrdp_displaycontrol::client::DisplayControlClient;
+use ironrdp_dvc::{encode_dvc_messages, DrdynvcClient};
+use ironrdp_svc::ChannelFlags;
+use ironrdp_graphics::image_processing::PixelFormat;
+use ironrdp_input::{
     Database as InputDatabase, MouseButton as RdpMouseButton, MousePosition, Operation as InputOp,
     Scancode, WheelRotations,
 };
-use ironrdp::pdu::gcc::KeyboardType;
-use ironrdp::pdu::rdp::capability_sets::MajorPlatformType;
-use ironrdp::pdu::rdp::client_info::{PerformanceFlags, TimezoneInfo};
+use ironrdp_pdu::gcc::{ConnectionType, KeyboardType};
+use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
+use ironrdp_pdu::rdp::client_info::{PerformanceFlags, TimezoneInfo};
 #[cfg(windows)]
-use ironrdp::rdpdr::NoopRdpdrBackend;
-use ironrdp::rdpdr::Rdpdr;
-use ironrdp::rdpsnd::client::{NoopRdpsndBackend, Rdpsnd};
-use ironrdp::session::image::DecodedImage;
-use ironrdp::session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput};
+use ironrdp_rdpdr::NoopRdpdrBackend;
+use ironrdp_rdpdr::Rdpdr;
+use ironrdp_rdpeusb::client::{UrbdrcControlClient, UrbdrcDeviceClient};
+use ironrdp_rdpeusb::io::CompletionData;
+use ironrdp_rdpeusb_native::{urbdrc_listener, UrbdrcEvent, UrbdrcEventKind, UsbRedirectionConfig};
+use ironrdp_rdpsnd::client::{NoopRdpsndBackend, Rdpsnd};
+use ironrdp_session::image::DecodedImage;
+use ironrdp_session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput};
 use ironrdp_tokio::{
     connect_begin, connect_finalize, mark_as_upgraded, split_tokio_framed, FramedWrite,
     NetworkClient, TokioFramed,
@@ -507,7 +512,7 @@ struct NoopNetworkClient;
 impl NetworkClient for NoopNetworkClient {
     async fn send(
         &mut self,
-        _request: &ironrdp::connector::sspi::generator::NetworkRequest,
+        _request: &ironrdp_connector::sspi::generator::NetworkRequest,
     ) -> ConnectorResult<Vec<u8>> {
         Err(ConnectorError::general("KDC HTTP proxy not configured"))
     }
@@ -560,16 +565,24 @@ async fn run_rdp_loop(
         domain,
         enable_tls: true,
         enable_credssp: true,
-        keyboard_type: KeyboardType::IbmEnhanced,
+        enable_standard_rdp_security: false,
+        keyboard_type: KeyboardType::IBM_ENHANCED,
         keyboard_subtype: 0,
         keyboard_layout: 0,
         keyboard_functional_keys_count: 12,
+        connection_type: ConnectionType::Lan,
         ime_file_name: String::new(),
         dig_product_id: String::new(),
         desktop_size: DesktopSize {
             width: init_w,
             height: init_h,
         },
+        monitor_layout: None,
+        monitor_extended_layout: None,
+        desktop_orientation: None,
+        desktop_physical_size: None,
+        device_scale_factor: None,
+        relative_mouse_input: false,
         bitmap: None,
         client_build: 0,
         client_name: "UrazovSSH".to_owned(),
@@ -584,6 +597,7 @@ async fn run_rdp_loop(
         request_data: None,
         autologon: false,
         enable_audio_playback: false,
+        enable_audio_capture: false,
         compression_type: None,
         pointer_software_rendering: true,
         multitransport_flags: None,
@@ -594,6 +608,9 @@ async fn run_rdp_loop(
         timezone_info: TimezoneInfo::default(),
         alternate_shell: String::new(),
         work_dir: String::new(),
+        remote_application_mode: false,
+        rail_support_level: RailSupportLevel::empty(),
+        support_dyn_vc_gfx_protocol: false,
     };
 
     let mut connector = ClientConnector::new(config, client_addr);
@@ -641,7 +658,14 @@ async fn run_rdp_loop(
         connector.attach_static_channel(Rdpsnd::new(Box::new(NoopRdpsndBackend)));
     }
 
-    let dvc = DrdynvcClient::new().with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())));
+    let (usb_tx, mut usb_rx) = mpsc::unbounded_channel::<UrbdrcEvent>();
+    let mut dvc = DrdynvcClient::new().with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())));
+    if profile.rdp_redirect_devices {
+        let sink = Arc::new(move |ev: UrbdrcEvent| {
+            let _ = usb_tx.send(ev);
+        });
+        dvc = dvc.with_listener(urbdrc_listener(UsbRedirectionConfig::default(), sink));
+    }
     connector.attach_static_channel(dvc);
 
     let should_upgrade = match connect_begin(&mut framed, &mut connector).await {
@@ -693,6 +717,7 @@ async fn run_rdp_loop(
         None,
     )
     .await
+    .and_then(|outcome| outcome.into_connected())
     {
         Ok(res) => res,
         Err(e) => {
@@ -710,7 +735,7 @@ async fn run_rdp_loop(
     }
 
     let mut image = DecodedImage::new(
-        ironrdp::graphics::image_processing::PixelFormat::RgbA32,
+        PixelFormat::RgbA32,
         connection_result.desktop_size.width,
         connection_result.desktop_size.height,
     );
@@ -735,7 +760,7 @@ async fn run_rdp_loop(
             pdu_res = framed_read.read_pdu() => {
                 match pdu_res {
                     Ok((action, payload)) => {
-                        match active_stage.process(&mut image, action, &payload) {
+                        match active_stage.process(&mut image, action, &payload, None) {
                             Ok(outputs) => {
                                 let mut need_repaint = false;
                                 for out in outputs {
@@ -857,6 +882,56 @@ async fn run_rdp_loop(
                 if let Some(msgs) = msgs {
                     if let Ok(frame_bytes) = active_stage.process_svc_processor_messages(msgs) {
                         let _ = framed_write.write_all(&frame_bytes).await;
+                    }
+                }
+            }
+            Some(usb_ev) = usb_rx.recv() => {
+                if let Some(kind) = usb_ev.into_current() {
+                    match kind {
+                        UrbdrcEventKind::Completion { channel_id, request_id, completion } => {
+                            let dvc_msg = active_stage
+                                .get_svc_processor_mut::<DrdynvcClient>()
+                                .and_then(|dvc| dvc.get_dvc_by_channel_id_mut::<UrbdrcDeviceClient>(channel_id))
+                                .and_then(|mut chan| {
+                                    let dev = chan.processor_mut();
+                                    match completion {
+                                        CompletionData::IoControl(r) => dev.io_ctl_completion(request_id, r).ok(),
+                                        CompletionData::InternalIoControl(r) => dev.internal_io_ctl_completion(request_id, r).ok(),
+                                        CompletionData::TransferIn(r) => dev.transfer_in_completion(request_id, r).ok(),
+                                        CompletionData::TransferOut(r) => dev.transfer_out_completion(request_id, r).ok(),
+                                    }
+                                });
+                            if let Some(msg) = dvc_msg {
+                                if let Ok(svc_msgs) = encode_dvc_messages(channel_id, vec![msg], ChannelFlags::empty()) {
+                                    if let Ok(bytes) = active_stage.encode_dvc_messages(svc_msgs) {
+                                        let _ = framed_write.write_all(&bytes).await;
+                                    }
+                                }
+                            }
+                        }
+                        UrbdrcEventKind::AddVirtualChannel { control_channel_id, announcement } => {
+                            let encoded = active_stage
+                                .get_svc_processor::<DrdynvcClient>()
+                                .and_then(|dvc| dvc.get_dvc_by_channel_id::<UrbdrcControlClient>(control_channel_id))
+                                .and_then(|chan| chan.processor().add_virtual_channel().ok())
+                                .and_then(|msg| encode_dvc_messages(control_channel_id, vec![msg], ChannelFlags::empty()).ok());
+                            if let Some(svc_msgs) = encoded {
+                                if let Ok(bytes) = active_stage.encode_dvc_messages(svc_msgs) {
+                                    if framed_write.write_all(&bytes).await.is_ok() {
+                                        announcement.sent();
+                                    }
+                                }
+                            }
+                        }
+                        UrbdrcEventKind::CloseChannel { channel_id } => {
+                            if let Some(dvc) = active_stage.get_svc_processor_mut::<DrdynvcClient>() {
+                                if let Some(svc_msgs) = dvc.close_channel(channel_id) {
+                                    if let Ok(bytes) = active_stage.encode_dvc_messages(vec![svc_msgs]) {
+                                        let _ = framed_write.write_all(&bytes).await;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

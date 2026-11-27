@@ -318,6 +318,10 @@ pub struct SshApp {
     pub quick_connect_cisco: bool,
     pub quick_connect_save: bool,
     pub quick_connect_selected_idx: usize,
+// === START: [2026-11-27] Поля выбора протокола SSH/RDP в Quick Connect ===
+    pub quick_connect_protocol: ProtocolKind,
+    pub quick_connect_rdp_external: bool,
+// === END: [2026-11-27] Поля выбора протокола SSH/RDP в Quick Connect ===
 // === END: [2026-11-27] Поля quick_connect_selected_idx и sftp_panel_gen ===
 
     // Окно Настроек и Профилей
@@ -386,6 +390,8 @@ impl SshApp {
             quick_connect_cisco: false,
             quick_connect_save: true,
             quick_connect_selected_idx: 0,
+            quick_connect_protocol: ProtocolKind::Ssh,
+            quick_connect_rdp_external: false,
             show_settings_modal: false,
             settings_tab: SettingsTab::Appearance,
             capturing_hotkey: None,
@@ -902,18 +908,21 @@ impl SshApp {
         self.quick_connect_password.clear();
         self.quick_connect_selected_idx = 0;
         self.quick_connect_username = self.profile_store.default_username.clone();
+        self.quick_connect_protocol = ProtocolKind::Ssh;
+        self.quick_connect_rdp_external = false;
         self.quick_connect_port = "22".to_string();
     }
 
     fn build_adhoc_profile(&self, host_input: &str, is_cisco: bool) -> Profile {
         let trimmed = host_input.trim();
-        let (is_rdp, body) = if let Some(rest) = trimmed.strip_prefix("rdp://") {
+        let (has_rdp_prefix, body) = if let Some(rest) = trimmed.strip_prefix("rdp://") {
             (true, rest)
         } else if let Some(rest) = trimmed.strip_prefix("RDP://") {
             (true, rest)
         } else {
             (false, trimmed)
         };
+        let is_rdp = has_rdp_prefix || self.quick_connect_protocol == ProtocolKind::Rdp;
 
         let mut parts = body.split('@');
         let (user, host_part) = if body.contains('@') {
@@ -940,6 +949,7 @@ impl SshApp {
         if is_rdp {
             let mut p = Profile::new_rdp(host_clean, host_clean, user);
             p.port = port;
+            p.rdp_open_external = self.quick_connect_rdp_external;
             p
         } else if is_cisco {
             Profile::new_cisco(host_clean, host_clean, user)
@@ -1469,11 +1479,46 @@ impl eframe::App for SshApp {
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::new(0.0, -80.0))
                 .show(ctx, |ui| {
                     ui.set_min_width(420.0);
+// === START: [2026-11-27] Переключатель протокола SSH / RDP в окне быстрого подключения ===
+                    ui.horizontal(|ui| {
+                        ui.label("Протокол:");
+                        if ui
+                            .selectable_label(
+                                self.quick_connect_protocol == ProtocolKind::Ssh,
+                                "🔌 SSH",
+                            )
+                            .clicked()
+                        {
+                            self.quick_connect_protocol = ProtocolKind::Ssh;
+                            if self.quick_connect_port.trim() == "3389" {
+                                self.quick_connect_port = "22".to_string();
+                            }
+                        }
+                        if ui
+                            .selectable_label(
+                                self.quick_connect_protocol == ProtocolKind::Rdp,
+                                "🖥 RDP",
+                            )
+                            .clicked()
+                        {
+                            self.quick_connect_protocol = ProtocolKind::Rdp;
+                            if self.quick_connect_port.trim() == "22" {
+                                self.quick_connect_port = "3389".to_string();
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+// === END: [2026-11-27] Переключатель протокола SSH / RDP в окне быстрого подключения ===
                     ui.label("Хост, IP или имя из профиля / ~/.ssh/config:");
+                    let hint = if self.quick_connect_protocol == ProtocolKind::Rdp {
+                        "например: 192.168.1.50 или Administrator@192.168.1.50"
+                    } else {
+                        "например: srv.my или admin@192.168.1.1 (или rdp://хост)"
+                    };
                     let host_edit = ui.add(
                         egui::TextEdit::singleline(&mut self.quick_connect_query)
                             .desired_width(f32::INFINITY)
-                            .hint_text("например: srv.my или admin@192.168.1.1"),
+                            .hint_text(hint),
                     );
 // === START: [2026-11-27] Блокировка vertical_arrows в host_edit (чтобы стрелки не прыгали в начало/конец текста) ===
                     if self.quick_connect_just_opened {
@@ -1539,10 +1584,17 @@ impl eframe::App for SshApp {
                     });
 
                     ui.add_space(4.0);
-                    ui.checkbox(
-                        &mut self.quick_connect_cisco,
-                        "🛡 Режим Cisco ASA / Network Hardware (VT100 + Paste Delay)",
-                    );
+                    if self.quick_connect_protocol == ProtocolKind::Ssh {
+                        ui.checkbox(
+                            &mut self.quick_connect_cisco,
+                            "🛡 Режим Cisco ASA / Network Hardware (VT100 + Paste Delay)",
+                        );
+                    } else {
+                        ui.checkbox(
+                            &mut self.quick_connect_rdp_external,
+                            "🖥 Открыть во внешнем клиенте (Windows App / mstsc / xfreerdp)",
+                        );
+                    }
                     ui.checkbox(&mut self.quick_connect_save, "Сохранить в профили");
 
 // === START: [2026-11-27] Умный Quick Connect: сортировка по релевантности, стрелки вверх/вниз, Enter vs Shift+Enter vs Cmd+Enter ===
@@ -3993,9 +4045,9 @@ fn render_rdp_pane(
                 if canvas_rect.contains(pos) {
                     let (rx, ry) = map_pos(pos);
                     for (egui_btn, rdp_btn) in [
-                        (egui::PointerButton::Primary, ironrdp::input::MouseButton::Left),
-                        (egui::PointerButton::Secondary, ironrdp::input::MouseButton::Right),
-                        (egui::PointerButton::Middle, ironrdp::input::MouseButton::Middle),
+                        (egui::PointerButton::Primary, ironrdp_input::MouseButton::Left),
+                        (egui::PointerButton::Secondary, ironrdp_input::MouseButton::Right),
+                        (egui::PointerButton::Middle, ironrdp_input::MouseButton::Middle),
                     ] {
                         if rcx.ctx.input(|i| i.pointer.button_pressed(egui_btn)) {
                             rdp.send_mouse_button(rdp_btn, true, rx, ry);
