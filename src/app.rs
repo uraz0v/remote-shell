@@ -4116,7 +4116,10 @@ fn render_rdp_pane(
             ui.painter().image(tex.id(), draw_rect, uv, Color32::WHITE);
         }
 
-        if status != RdpStatus::Connected && status != RdpStatus::NeedReconnect {
+        let show_overlay = status != RdpStatus::Connected
+            && status != RdpStatus::NeedReconnect
+            && !(status == RdpStatus::Connecting && texture.is_some());
+        if show_overlay {
             ui.painter().rect_filled(
                 canvas_rect,
                 0.0,
