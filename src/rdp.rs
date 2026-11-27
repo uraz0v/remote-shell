@@ -13,13 +13,19 @@ use ironrdp_cliprdr::pdu::{
     OwnedFormatDataResponse,
 };
 use ironrdp_cliprdr::CliprdrClient;
+use ironrdp_connector::credssp::CredsspSequence;
 use ironrdp_connector::{
-    self as connector, ClientConnector, ConnectorError, ConnectorErrorExt, ConnectorResult,
-    Credentials, DesktopSize, ServerName,
+    self as connector, ClientConnector, ClientConnectorState, ConnectionOutcome, ConnectorError,
+    ConnectorErrorExt, ConnectorResult, Credentials, DesktopSize, MultitransportResult,
+    ServerName,
 };
-use ironrdp_core::impl_as_any;
+use ironrdp_core::{impl_as_any, WriteBuf};
 use ironrdp_displaycontrol::client::DisplayControlClient;
 use ironrdp_dvc::{encode_dvc_messages, DrdynvcClient};
+// === START: [2026-11-27] Импорты MS-RDPEGFX (EGFX + OpenH264) ===
+use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler};
+use ironrdp_egfx::decode::{H264Decoder, OpenH264Decoder};
+// === END: [2026-11-27] Импорты MS-RDPEGFX (EGFX + OpenH264) ===
 use ironrdp_svc::ChannelFlags;
 use ironrdp_graphics::image_processing::PixelFormat;
 use ironrdp_input::{
@@ -39,8 +45,9 @@ use ironrdp_rdpsnd::client::{NoopRdpsndBackend, Rdpsnd};
 use ironrdp_session::image::DecodedImage;
 use ironrdp_session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput};
 use ironrdp_tokio::{
-    connect_begin, connect_finalize, mark_as_upgraded, split_tokio_framed, FramedWrite,
-    NetworkClient, TokioFramed,
+    complete_multitransport, connect_begin, mark_as_upgraded, perform_credssp,
+    single_sequence_step, split_tokio_framed, Framed, FramedRead, FramedWrite, NetworkClient,
+    TokioFramed, Upgraded,
 };
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -580,6 +587,80 @@ impl NetworkClient for NoopNetworkClient {
     }
 }
 
+// === START: [2026-11-27] Обработчик EGFX (MS-RDPEGFX) и диагностика этапов connect_finalize ===
+struct NoopGfxHandler;
+impl GraphicsPipelineHandler for NoopGfxHandler {}
+
+async fn connect_finalize_with_diag<S, N>(
+    _: Upgraded,
+    mut connector: ClientConnector,
+    framed: &mut Framed<S>,
+    network_client: &mut N,
+    server_name: ServerName,
+    server_public_key: Vec<u8>,
+) -> Result<ConnectionOutcome, (&'static str, ConnectorError)>
+where
+    S: FramedRead + FramedWrite,
+    N: NetworkClient,
+{
+    use ironrdp_connector::State as _;
+    let mut buf = WriteBuf::new();
+
+    if connector.should_perform_credssp() {
+        let stage = connector.state.name();
+        let selected_protocol = match connector.state {
+            ClientConnectorState::Credssp {
+                selected_protocol, ..
+            } => selected_protocol,
+            _ => {
+                return Err((
+                    stage,
+                    ConnectorError::general("invalid connector state for CredSSP sequence"),
+                ))
+            }
+        };
+        let (sequence, ts_request) = CredsspSequence::init(
+            connector.config.credentials.clone(),
+            connector.config.domain.as_deref(),
+            selected_protocol,
+            server_name,
+            server_public_key,
+            None,
+        )
+        .map_err(|e| (stage, e))?;
+        perform_credssp(framed, network_client, &mut buf, sequence, ts_request)
+            .await
+            .map_err(|e| (stage, e))?;
+        connector.mark_credssp_as_done();
+    }
+
+    loop {
+        if connector.should_perform_multitransport() {
+            let stage = connector.state.name();
+            complete_multitransport(
+                &mut connector,
+                framed,
+                MultitransportResult::Failure(
+                    ironrdp_pdu::rdp::multitransport::MultitransportResponsePdu::E_ABORT,
+                ),
+            )
+            .await
+            .map_err(|e| (stage, e))?;
+            continue;
+        }
+
+        let stage = connector.state.name();
+        single_sequence_step(framed, &mut connector, &mut buf)
+            .await
+            .map_err(|e| (stage, e))?;
+
+        if let Some(outcome) = connector.state.take_outcome() {
+            return Ok(outcome);
+        }
+    }
+}
+// === END: [2026-11-27] Обработчик EGFX (MS-RDPEGFX) и диагностика этапов connect_finalize ===
+
 async fn run_rdp_loop(
     profile: Profile,
     init_w: u16,
@@ -673,7 +754,9 @@ async fn run_rdp_loop(
         work_dir: String::new(),
         remote_application_mode: false,
         rail_support_level: RailSupportLevel::empty(),
-        support_dyn_vc_gfx_protocol: false,
+// === START: [2026-11-27] Реклама поддержки MS-RDPEGFX для Fedora / GNOME Remote Desktop ===
+        support_dyn_vc_gfx_protocol: true,
+// === END: [2026-11-27] Реклама поддержки MS-RDPEGFX для Fedora / GNOME Remote Desktop ===
     };
 
     let mut connector = ClientConnector::new(config, client_addr);
@@ -722,7 +805,17 @@ async fn run_rdp_loop(
     }
 
     let (usb_tx, mut usb_rx) = mpsc::unbounded_channel::<UrbdrcEvent>();
-    let mut dvc = DrdynvcClient::new().with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())));
+// === START: [2026-11-27] Подключение канала GraphicsPipelineClient (MS-RDPEGFX + OpenH264) ===
+    let h264_decoder: Option<Box<dyn H264Decoder>> = OpenH264Decoder::new()
+        .ok()
+        .map(|d| Box::new(d) as Box<dyn H264Decoder>);
+    let mut dvc = DrdynvcClient::new()
+        .with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())))
+        .with_dynamic_channel(GraphicsPipelineClient::new(
+            Box::new(NoopGfxHandler),
+            h264_decoder,
+        ));
+// === END: [2026-11-27] Подключение канала GraphicsPipelineClient (MS-RDPEGFX + OpenH264) ===
     if profile.rdp_redirect_devices {
         let sink = Arc::new(move |ev: UrbdrcEvent| {
             let _ = usb_tx.send(ev);
@@ -770,18 +863,33 @@ async fn run_rdp_loop(
     let mut upgraded_framed = TokioFramed::new(upgraded_stream);
     let mut network_client = NoopNetworkClient;
 
-    let connection_result = match connect_finalize(
+// === START: [2026-11-27] Финализация RDP-подключения с диагностикой этапа ===
+    let outcome = match connect_finalize_with_diag(
         upgraded,
         connector,
         &mut upgraded_framed,
         &mut network_client,
         ServerName::new(&profile.host),
         server_public_key,
-        None,
     )
     .await
-    .and_then(|outcome| outcome.into_connected())
     {
+        Ok(res) => res,
+        Err((stage, e)) => {
+            let mut detail = format!("{e}");
+            if let Some(src) = std::error::Error::source(&e) {
+                detail.push_str(&format!(" ({src})"));
+            }
+            *status.lock().unwrap() =
+                RdpStatus::Error(format!("Ошибка авторизации RDP [{stage}]: {detail}"));
+            if let Some(ctx) = repaint_ctx {
+                ctx.request_repaint();
+            }
+            return;
+        }
+    };
+
+    let connection_result = match outcome.into_connected() {
         Ok(res) => res,
         Err(e) => {
             let mut detail = format!("{e}");
@@ -795,6 +903,7 @@ async fn run_rdp_loop(
             return;
         }
     };
+// === END: [2026-11-27] Финализация RDP-подключения с диагностикой этапа ===
 
     *status.lock().unwrap() = RdpStatus::Connected;
     if let Some(ctx) = &repaint_ctx {

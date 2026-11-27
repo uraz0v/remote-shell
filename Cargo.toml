@@ -43,6 +43,9 @@ ironrdp-input = "0.9"
 ironrdp-dvc = "0.10"
 ironrdp-svc = "0.10"
 ironrdp-displaycontrol = "0.10"
+# === START: [2026-11-27] Поддержка MS-RDPEGFX + H.264 для совместимости с Fedora (GNOME Remote Desktop) ===
+ironrdp-egfx = { version = "0.5", features = ["openh264-bundled"] }
+# === END: [2026-11-27] Поддержка MS-RDPEGFX + H.264 для совместимости с Fedora (GNOME Remote Desktop) ===
 ironrdp-cliprdr = "0.9"
 ironrdp-rdpdr = "0.9"
 ironrdp-rdpdr-native = "0.9"
