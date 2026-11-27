@@ -715,6 +715,24 @@ async fn run_rdp_loop(
         Some(profile.rdp_domain.trim().to_string())
     };
 
+// === START: [2026-11-27] Расчёт физических размеров экрана и device_scale_factor ===
+fn calc_physical_mm(w: u16, h: u16, scale_pct: u32) -> (u32, u32) {
+    let eff_dpi = 96.0 * (scale_pct.max(100) as f64 / 100.0);
+    let pw = ((f64::from(w) * 25.4) / eff_dpi).round().clamp(100.0, 2000.0) as u32;
+    let ph = ((f64::from(h) * 25.4) / eff_dpi).round().clamp(100.0, 2000.0) as u32;
+    (pw, ph)
+}
+// === END: [2026-11-27] Расчёт физических размеров экрана и device_scale_factor ===
+
+    let dev_scale = if scale_pct >= 180 {
+        180
+    } else if scale_pct >= 140 {
+        140
+    } else {
+        100
+    };
+    let init_phys = calc_physical_mm(init_w, init_h, scale_pct);
+
     let config = connector::Config {
         credentials: Credentials::UsernamePassword {
             username: profile.username.clone(),
@@ -735,11 +753,21 @@ async fn run_rdp_loop(
             width: init_w,
             height: init_h,
         },
-        monitor_layout: None,
+// === START: [2026-11-27] Передача monitor_layout при подключении ===
+        monitor_layout: Some(ironrdp_pdu::gcc::ClientMonitorData {
+            monitors: vec![ironrdp_pdu::gcc::Monitor {
+                left: 0,
+                top: 0,
+                right: i32::from(init_w).saturating_sub(1),
+                bottom: i32::from(init_h).saturating_sub(1),
+                flags: ironrdp_pdu::gcc::MonitorFlags::PRIMARY,
+            }],
+        }),
+// === END: [2026-11-27] Передача monitor_layout при подключении ===
         monitor_extended_layout: None,
         desktop_orientation: None,
-        desktop_physical_size: None,
-        device_scale_factor: None,
+        desktop_physical_size: Some(init_phys),
+        device_scale_factor: Some(dev_scale),
         relative_mouse_input: false,
         bitmap: None,
         client_build: 0,
@@ -951,9 +979,30 @@ async fn run_rdp_loop(
 // === START: [2026-11-27] Автоотправка DisplayControl MonitorLayout после готовности канала ===
     let mut desired_size = adjust_rdp_dimensions(init_w, init_h);
     let mut display_control_ready = false;
+    let mut post_frame_deadline: Option<tokio::time::Instant> = None;
+    let mut post_frame_resize_scheduled = false;
 
     loop {
         tokio::select! {
+            _ = async {
+                match post_frame_deadline {
+                    Some(dl) => tokio::time::sleep_until(dl).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                post_frame_deadline = None;
+                if profile.rdp_auto_resize && display_control_ready {
+                    let (w, h) = desired_size;
+                    if let Some(Ok(frame_bytes)) = active_stage.encode_resize(
+                        u32::from(w),
+                        u32::from(h),
+                        Some(scale_pct),
+                        Some(calc_physical_mm(w, h, scale_pct)),
+                    ) {
+                        let _ = framed_write.write_all(&frame_bytes).await;
+                    }
+                }
+            }
             Some(()) = disp_ready_rx.recv() => {
                 display_control_ready = true;
                 if profile.rdp_auto_resize {
@@ -961,7 +1010,7 @@ async fn run_rdp_loop(
                         u32::from(desired_size.0),
                         u32::from(desired_size.1),
                         Some(scale_pct),
-                        None,
+                        Some(calc_physical_mm(desired_size.0, desired_size.1, scale_pct)),
                     ) {
                         let _ = framed_write.write_all(&frame_bytes).await;
                     }
@@ -1001,8 +1050,14 @@ async fn run_rdp_loop(
                                 }
                                 if need_repaint {
                                     let mut fb = frame.lock().unwrap();
-                                    fb.width = image.width();
-                                    fb.height = image.height();
+                                    let iw = image.width();
+                                    let ih = image.height();
+                                    if !post_frame_resize_scheduled && (iw, ih) != desired_size {
+                                        post_frame_resize_scheduled = true;
+                                        post_frame_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(800));
+                                    }
+                                    fb.width = iw;
+                                    fb.height = ih;
                                     let data = image.data();
                                     if fb.rgba.len() == data.len() {
                                         fb.rgba.copy_from_slice(data);
@@ -1089,7 +1144,7 @@ async fn run_rdp_loop(
                                 u32::from(w),
                                 u32::from(h),
                                 Some(scale_pct),
-                                None,
+                                Some(calc_physical_mm(w, h, scale_pct)),
                             ) {
                                 let _ = framed_write.write_all(&frame_bytes).await;
                             }
