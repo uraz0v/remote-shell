@@ -13,19 +13,27 @@ use ironrdp_cliprdr::pdu::{
     OwnedFormatDataResponse,
 };
 use ironrdp_cliprdr::CliprdrClient;
+use ironrdp_connector::connection_activation::{
+    ConnectionActivationFactory, ConnectionActivationState,
+};
 use ironrdp_connector::credssp::CredsspSequence;
 use ironrdp_connector::{
     self as connector, ClientConnector, ClientConnectorState, ConnectionOutcome, ConnectorError,
-    ConnectorErrorExt, ConnectorResult, Credentials, DesktopSize, MultitransportResult,
+    ConnectorErrorExt, ConnectorResult, Credentials, DesktopSize, MultitransportResult, Sequence as _,
     ServerName,
 };
 use ironrdp_core::{impl_as_any, WriteBuf};
 use ironrdp_displaycontrol::client::DisplayControlClient;
 use ironrdp_dvc::{encode_dvc_messages, DrdynvcClient};
-// === START: [2026-11-27] Импорты MS-RDPEGFX (EGFX + OpenH264) ===
+// === START: [2026-11-27] Импорты MS-RDPEGFX (EGFX + OpenH264 + PersistentCache) ===
+use ironrdp_egfx::cache::{
+    CachedBitmap, PersistentCacheEntry, PersistentCacheError, PersistentCacheStore,
+    MAX_CACHE_IMPORT_ENTRY_BYTES, SMALL_CACHE_BYTES, SMALL_CACHE_SLOTS,
+};
 use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler};
 use ironrdp_egfx::decode::{H264Decoder, OpenH264Decoder};
-// === END: [2026-11-27] Импорты MS-RDPEGFX (EGFX + OpenH264) ===
+use ironrdp_egfx::pdu::CacheEntryMetadata;
+// === END: [2026-11-27] Импорты MS-RDPEGFX (EGFX + OpenH264 + PersistentCache) ===
 use ironrdp_svc::ChannelFlags;
 use ironrdp_graphics::image_processing::PixelFormat;
 use ironrdp_input::{
@@ -69,6 +77,7 @@ pub struct RdpFrameBuffer {
     pub height: u16,
     pub rgba: Vec<u8>,
     pub dirty: bool,
+    pub dirty_rect: Option<[u16; 4]>,
 }
 
 impl RdpFrameBuffer {
@@ -78,6 +87,7 @@ impl RdpFrameBuffer {
             height,
             rgba: vec![0; (width as usize) * (height as usize) * 4],
             dirty: false,
+            dirty_rect: None,
         }
     }
 }
@@ -601,9 +611,181 @@ impl NetworkClient for NoopNetworkClient {
     }
 }
 
-// === START: [2026-11-27] Обработчик EGFX (MS-RDPEGFX) и диагностика этапов connect_finalize ===
+// === START: [2026-11-27] Обработчик EGFX (MS-RDPEGFX), дисковый кеш и реактивация DeactivateAll ===
 struct NoopGfxHandler;
 impl GraphicsPipelineHandler for NoopGfxHandler {}
+
+struct DiskPersistentCache {
+    path: PathBuf,
+    loaded: std::collections::HashMap<u64, PersistentCacheEntry>,
+}
+
+impl DiskPersistentCache {
+    fn open() -> Self {
+        let dir = dirs::cache_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("urazov-ssh");
+        Self {
+            path: dir.join("egfx_cache.bin"),
+            loaded: std::collections::HashMap::new(),
+        }
+    }
+}
+
+impl PersistentCacheStore for DiskPersistentCache {
+    fn entries(&mut self) -> Result<Vec<CacheEntryMetadata>, PersistentCacheError> {
+        self.loaded.clear();
+        let data = match std::fs::read(&self.path) {
+            Ok(d) => d,
+            Err(_) => return Ok(Vec::new()),
+        };
+        if data.len() < 9 || &data[..5] != b"EGFX1" {
+            return Ok(Vec::new());
+        }
+        let count = u32::from_le_bytes([data[5], data[6], data[7], data[8]]) as usize;
+        let max_count = count.min(SMALL_CACHE_SLOTS as usize);
+        let mut pos = 9usize;
+        let mut meta = Vec::new();
+        let mut total_bytes = 0usize;
+
+        for _ in 0..max_count {
+            if pos + 16 > data.len() {
+                break;
+            }
+            let cache_key = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+            let width = u16::from_le_bytes([data[pos + 8], data[pos + 9]]);
+            let height = u16::from_le_bytes([data[pos + 10], data[pos + 11]]);
+            let len = u32::from_le_bytes(data[pos + 12..pos + 16].try_into().unwrap()) as usize;
+            pos += 16;
+            if pos + len > data.len() {
+                break;
+            }
+            let expected = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+            if len > 0 && len == expected && len <= MAX_CACHE_IMPORT_ENTRY_BYTES && total_bytes + len <= SMALL_CACHE_BYTES {
+                let pixels = data[pos..pos + len].to_vec();
+                total_bytes += len;
+                meta.push(CacheEntryMetadata {
+                    cache_key,
+                    bitmap_len: len as u32,
+                });
+                self.loaded.insert(
+                    cache_key,
+                    PersistentCacheEntry {
+                        cache_key,
+                        width,
+                        height,
+                        data: pixels,
+                    },
+                );
+            }
+            pos += len;
+        }
+        Ok(meta)
+    }
+
+    fn load(&mut self, cache_key: u64) -> Result<Option<PersistentCacheEntry>, PersistentCacheError> {
+        Ok(self.loaded.remove(&cache_key))
+    }
+
+    fn import_finished(&mut self) {
+        self.loaded.clear();
+        self.loaded.shrink_to_fit();
+    }
+
+    fn save(&mut self, entries: &[CachedBitmap<'_>]) -> Result<(), PersistentCacheError> {
+        use std::io::Write as _;
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut valid: Vec<&CachedBitmap<'_>> = Vec::new();
+        let mut total = 0usize;
+        for e in entries {
+            let expected = (e.width as usize).saturating_mul(e.height as usize).saturating_mul(4);
+            if !e.data.is_empty()
+                && e.data.len() == expected
+                && e.data.len() <= MAX_CACHE_IMPORT_ENTRY_BYTES
+                && valid.len() < SMALL_CACHE_SLOTS as usize
+                && total + e.data.len() <= SMALL_CACHE_BYTES
+            {
+                total += e.data.len();
+                valid.push(e);
+            }
+        }
+        let tmp = self.path.with_extension("bin.tmp");
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(b"EGFX1")?;
+        f.write_all(&(valid.len() as u32).to_le_bytes())?;
+        for e in valid {
+            f.write_all(&e.cache_key.to_le_bytes())?;
+            f.write_all(&e.width.to_le_bytes())?;
+            f.write_all(&e.height.to_le_bytes())?;
+            f.write_all(&(e.data.len() as u32).to_le_bytes())?;
+            f.write_all(e.data)?;
+        }
+        f.flush()?;
+        drop(f);
+        std::fs::rename(&tmp, &self.path)?;
+        Ok(())
+    }
+}
+
+struct ReactivationResult {
+    desktop_size: DesktopSize,
+    share_id: u32,
+    enable_server_pointer: bool,
+    pointer_software_rendering: bool,
+    static_channel_chunk_size: usize,
+}
+
+async fn run_reactivation<R, W>(
+    factory: &ConnectionActivationFactory,
+    framed_read: &mut Framed<R>,
+    framed_write: &mut Framed<W>,
+) -> ConnectorResult<Option<ReactivationResult>>
+where
+    R: FramedRead,
+    W: FramedWrite,
+{
+    let mut seq = factory.create();
+    let mut buf = WriteBuf::new();
+    loop {
+        let input_bytes = match seq.next_pdu_hint() {
+            Some(hint) => framed_read
+                .read_by_hint(hint)
+                .await
+                .map_err(|e| ironrdp_connector::custom_err!("reactivation read", e))?,
+            None => ironrdp_tokio::bytes::Bytes::new(),
+        };
+        buf.clear();
+        let written = seq.step(&input_bytes, None, &mut buf)?;
+        if let Some(len) = written.size() {
+            framed_write
+                .write_all(&buf[..len])
+                .await
+                .map_err(|e| ironrdp_connector::custom_err!("reactivation write", e))?;
+        }
+        match seq.connection_activation_state() {
+            ConnectionActivationState::Finalized {
+                desktop_size,
+                share_id,
+                enable_server_pointer,
+                pointer_software_rendering,
+                static_channel_chunk_size,
+                ..
+            } => {
+                return Ok(Some(ReactivationResult {
+                    desktop_size,
+                    share_id,
+                    enable_server_pointer,
+                    pointer_software_rendering,
+                    static_channel_chunk_size,
+                }));
+            }
+            ConnectionActivationState::Redirected { .. } => return Ok(None),
+            _ => {}
+        }
+    }
+}
 
 async fn connect_finalize_with_diag<S, N>(
     _: Upgraded,
@@ -857,10 +1039,10 @@ fn calc_physical_mm(w: u16, h: u16, scale_pct: u32) -> (u32, u32) {
             let _ = disp_ready_tx.send(());
             Ok(Vec::new())
         }))
-        .with_dynamic_channel(GraphicsPipelineClient::new(
-            Box::new(NoopGfxHandler),
-            h264_decoder,
-        ));
+        .with_dynamic_channel(
+            GraphicsPipelineClient::new(Box::new(NoopGfxHandler), h264_decoder)
+                .with_persistent_cache(Box::new(DiskPersistentCache::open())),
+        );
 // === END: [2026-11-27] Подключение канала GraphicsPipelineClient (MS-RDPEGFX + OpenH264) и сигнала готовности DisplayControl ===
     if profile.rdp_redirect_devices {
         let sink = Arc::new(move |ev: UrbdrcEvent| {
@@ -956,6 +1138,10 @@ fn calc_physical_mm(w: u16, h: u16, scale_pct: u32) -> (u32, u32) {
         ctx.request_repaint();
     }
 
+    let activation_factory = connection_result.activation_factory;
+    let io_channel_id = connection_result.io_channel_id;
+    let user_channel_id = connection_result.user_channel_id;
+
     let mut image = DecodedImage::new(
         PixelFormat::RgbA32,
         connection_result.desktop_size.width,
@@ -964,8 +1150,8 @@ fn calc_physical_mm(w: u16, h: u16, scale_pct: u32) -> (u32, u32) {
 
     let mut active_stage: ActiveStage = ActiveStageBuilder {
         static_channels: connection_result.static_channels,
-        user_channel_id: connection_result.user_channel_id,
-        io_channel_id: connection_result.io_channel_id,
+        user_channel_id,
+        io_channel_id,
         message_channel_id: connection_result.message_channel_id,
         share_id: connection_result.share_id,
         compression_type: connection_result.compression_type,
@@ -1022,7 +1208,10 @@ fn calc_physical_mm(w: u16, h: u16, scale_pct: u32) -> (u32, u32) {
                     Ok((action, payload)) => {
                         match active_stage.process(&mut image, action, &payload, None) {
                             Ok(outputs) => {
+// === START: [2026-11-27] Частичное обновление кадра (dirty_rect) и реактивация DeactivateAll без разрыва сокета ===
                                 let mut need_repaint = false;
+                                let mut dirty_bounds: Option<[u16; 4]> = None;
+                                let mut need_reactivate = false;
                                 for out in outputs {
                                     match out {
                                         ActiveStageOutput::ResponseFrame(bytes) => {
@@ -1031,14 +1220,20 @@ fn calc_physical_mm(w: u16, h: u16, scale_pct: u32) -> (u32, u32) {
                                                 return;
                                             }
                                         }
-                                        ActiveStageOutput::GraphicsUpdate(_) => {
+                                        ActiveStageOutput::GraphicsUpdate(r) => {
                                             need_repaint = true;
+                                            dirty_bounds = Some(match dirty_bounds {
+                                                Some([l, t, ri, b]) => [
+                                                    l.min(r.left),
+                                                    t.min(r.top),
+                                                    ri.max(r.right),
+                                                    b.max(r.bottom),
+                                                ],
+                                                None => [r.left, r.top, r.right, r.bottom],
+                                            });
                                         }
                                         ActiveStageOutput::DeactivateAll => {
-                                            // Сервер инициировал реконфигурацию экрана/сессии — мягко переподключаемся с новым размером
-                                            *status.lock().unwrap() = RdpStatus::NeedReconnect;
-                                            if let Some(ctx) = repaint_ctx { ctx.request_repaint(); }
-                                            return;
+                                            need_reactivate = true;
                                         }
                                         ActiveStageOutput::Terminate(_) => {
                                             *status.lock().unwrap() = RdpStatus::Closed;
@@ -1056,20 +1251,93 @@ fn calc_physical_mm(w: u16, h: u16, scale_pct: u32) -> (u32, u32) {
                                         post_frame_resize_scheduled = true;
                                         post_frame_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(800));
                                     }
+                                    let data = image.data();
+                                    let size_changed = fb.width != iw || fb.height != ih || fb.rgba.len() != data.len();
                                     fb.width = iw;
                                     fb.height = ih;
-                                    let data = image.data();
-                                    if fb.rgba.len() == data.len() {
-                                        fb.rgba.copy_from_slice(data);
+
+                                    let patch = if !size_changed {
+                                        dirty_bounds.and_then(|[l, t, r, b]| {
+                                            let l = l.min(iw.saturating_sub(1));
+                                            let r = r.min(iw.saturating_sub(1));
+                                            let t = t.min(ih.saturating_sub(1));
+                                            let b = b.min(ih.saturating_sub(1));
+                                            if l <= r && t <= b && iw > 0 && ih > 0 {
+                                                let area = (usize::from(r - l + 1)) * (usize::from(b - t + 1));
+                                                let total = (usize::from(iw)) * (usize::from(ih));
+                                                if area * 100 <= total * 65 {
+                                                    Some([l, t, r, b])
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
+                                        })
                                     } else {
-                                        fb.rgba.resize(data.len(), 0);
+                                        None
+                                    };
+
+                                    if let Some([l, t, r, b]) = patch {
+                                        let stride = usize::from(iw) * 4;
+                                        let row_off = usize::from(l) * 4;
+                                        let row_bytes = usize::from(r - l + 1) * 4;
+                                        for y in usize::from(t)..=usize::from(b) {
+                                            let start = y * stride + row_off;
+                                            let end = start + row_bytes;
+                                            fb.rgba[start..end].copy_from_slice(&data[start..end]);
+                                        }
+                                        if fb.dirty {
+                                            if let Some([ol, ot, or, ob]) = fb.dirty_rect {
+                                                fb.dirty_rect = Some([ol.min(l), ot.min(t), or.max(r), ob.max(b)]);
+                                            }
+                                        } else {
+                                            fb.dirty_rect = Some([l, t, r, b]);
+                                        }
+                                    } else {
+                                        if fb.rgba.len() != data.len() {
+                                            fb.rgba.resize(data.len(), 0);
+                                        }
                                         fb.rgba.copy_from_slice(data);
+                                        fb.dirty_rect = None;
                                     }
                                     fb.dirty = true;
                                     if let Some(ctx) = &repaint_ctx {
                                         ctx.request_repaint();
                                     }
                                 }
+                                if need_reactivate {
+                                    match run_reactivation(&activation_factory, &mut framed_read, &mut framed_write).await {
+                                        Ok(Some(re)) => {
+                                            if active_stage.reactivate(
+                                                io_channel_id,
+                                                user_channel_id,
+                                                re.share_id,
+                                                re.enable_server_pointer,
+                                                re.pointer_software_rendering,
+                                                re.static_channel_chunk_size,
+                                            ) {
+                                                if image.width() != re.desktop_size.width || image.height() != re.desktop_size.height {
+                                                    image = DecodedImage::new(
+                                                        PixelFormat::RgbA32,
+                                                        re.desktop_size.width,
+                                                        re.desktop_size.height,
+                                                    );
+                                                }
+                                            } else {
+                                                *status.lock().unwrap() = RdpStatus::NeedReconnect;
+                                                if let Some(ctx) = repaint_ctx { ctx.request_repaint(); }
+                                                return;
+                                            }
+                                        }
+                                        _ => {
+                                            *status.lock().unwrap() = RdpStatus::NeedReconnect;
+                                            if let Some(ctx) = repaint_ctx { ctx.request_repaint(); }
+                                            return;
+                                        }
+                                    }
+                                }
+// === END: [2026-11-27] Частичное обновление кадра (dirty_rect) и реактивация DeactivateAll без разрыва сокета ===
                             }
                             Err(e) => {
                                 *status.lock().unwrap() = RdpStatus::Error(format!("Ошибка обработки RDP PDU: {e}"));

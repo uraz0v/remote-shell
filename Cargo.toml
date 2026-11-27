@@ -58,7 +58,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "
 # === END: [2026-11-27] Актуальные прямые подкрейты IronRDP (единая ветка + USB-проброс RDPEUSB) ===
 
 [profile.release]
-opt-level = "s"
+opt-level = 3
 lto = true
 codegen-units = 1
 strip = true

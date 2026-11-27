@@ -4393,16 +4393,45 @@ fn render_rdp_pane(
         }
         rdp.tick(is_active && !rcx.modal_open);
 
-        // Обновляем OpenGL-текстуру только когда пришёл новый кадр
+// === START: [2026-11-27] Частичное обновление OpenGL-текстуры (set_partial) по dirty_rect ===
+        let tex_size_opt = texture.as_ref().map(|t| t.size());
         let (fb_w, fb_h, new_img) = {
             let mut fb = rdp.frame.lock().unwrap();
-            if fb.dirty && fb.width > 0 && fb.height > 0 && fb.rgba.len() == (fb.width as usize) * (fb.height as usize) * 4 {
+            let fw = fb.width as usize;
+            let fh = fb.height as usize;
+            let tex_matches_size = tex_size_opt == Some([fw, fh]);
+            if fb.dirty && fw > 0 && fh > 0 && fb.rgba.len() == fw * fh * 4 {
+                let patch_opt = if tex_matches_size {
+                    fb.dirty_rect.and_then(|[l, t, r, b]| {
+                        let (l, t, r, b) = (l as usize, t as usize, r as usize, b as usize);
+                        if l <= r && r < fw && t <= b && b < fh {
+                            Some((l, t, r, b))
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                };
                 fb.dirty = false;
-                let img = egui::ColorImage::from_rgba_unmultiplied(
-                    [fb.width as usize, fb.height as usize],
-                    &fb.rgba,
-                );
-                (fb.width, fb.height, Some(img))
+                fb.dirty_rect = None;
+                if let Some((l, t, r, b)) = patch_opt {
+                    let pw = r - l + 1;
+                    let ph = b - t + 1;
+                    let stride = fw * 4;
+                    let row_off = l * 4;
+                    let row_bytes = pw * 4;
+                    let mut patch = Vec::with_capacity(pw * ph * 4);
+                    for y in t..=b {
+                        let start = y * stride + row_off;
+                        patch.extend_from_slice(&fb.rgba[start..start + row_bytes]);
+                    }
+                    let img = egui::ColorImage::from_rgba_unmultiplied([pw, ph], &patch);
+                    (fb.width, fb.height, Some((Some([l, t]), img)))
+                } else {
+                    let img = egui::ColorImage::from_rgba_unmultiplied([fw, fh], &fb.rgba);
+                    (fb.width, fb.height, Some((None, img)))
+                }
             } else {
                 (fb.width, fb.height, None)
             }
@@ -4432,9 +4461,13 @@ fn render_rdp_pane(
             egui::TextureOptions::LINEAR
         };
 
-        if let Some(img) = new_img {
+        if let Some((pos_opt, img)) = new_img {
             if let Some(tex) = texture.as_mut() {
-                tex.set(img, tex_opts);
+                if let Some(pos) = pos_opt {
+                    tex.set_partial(pos, img, tex_opts);
+                } else {
+                    tex.set(img, tex_opts);
+                }
             } else {
                 *texture = Some(ui.ctx().load_texture(
                     format!("rdp_tex_{pane_idx}"),
@@ -4443,6 +4476,7 @@ fn render_rdp_pane(
                 ));
             }
         }
+// === END: [2026-11-27] Частичное обновление OpenGL-текстуры (set_partial) по dirty_rect ===
 
         ui.painter().rect_filled(canvas_rect, 0.0, Color32::BLACK);
 
