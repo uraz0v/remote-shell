@@ -583,8 +583,9 @@ fn try_match_number_unit(chars: &[char], pos: usize) -> Option<usize> {
     }
     let mut matched_end: Option<usize> = None;
     for unit in [
-        "KiB", "MiB", "GiB", "TiB", "kbps", "Mbps", "Gbps", "bps", "sec", "min", "ms", "us", "ns",
-        "KB", "MB", "GB", "TB", "hr", "B",
+        "bytes", "byte", "bits", "bit", "KiB", "MiB", "GiB", "TiB", "kbps", "Mbps", "Gbps", "bps",
+        "pps", "fps", "GHz", "MHz", "kHz", "Hz", "sec", "min", "ms", "us", "ns", "KB", "MB", "GB",
+        "TB", "hr", "B",
     ] {
         let ub = unit.as_bytes();
         if unit_start + ub.len() <= chars.len() {
