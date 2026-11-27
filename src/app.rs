@@ -1,8 +1,8 @@
 // === START: [2026-11-27] Обновлённый UI: единая верхняя панель, PureBlack тема, масштаб UI, настройки тем/шрифтов, без сетки в mc, Finder/DragDrop SFTP ===
 // === START: [2026-11-27] Подключение chrono, HashSet и полей для улучшенного SFTP и UI-шрифта ===
 use crate::profile::{
-    resolve_from_ssh_config, uuid_simple, AuthType, HighlightSettings, Profile, ProfileStore,
-    SavedSplitNode, SavedTab, TerminalTheme,
+    resolve_from_ssh_config, uuid_simple, AuthType, HighlightSettings, HotkeyBinding,
+    HotkeySettings, Profile, ProfileStore, SavedSplitNode, SavedTab, TerminalTheme,
 };
 use crate::session::{RemoteFileEntry, Session};
 use crate::terminal::{
@@ -22,6 +22,7 @@ use std::collections::HashSet;
 pub enum SettingsTab {
     Appearance,
     Highlight,
+    Hotkeys,
     Profiles,
 }
 
@@ -320,6 +321,7 @@ pub struct SshApp {
     // Окно Настроек и Профилей
     pub show_settings_modal: bool,
     pub settings_tab: SettingsTab,
+    pub capturing_hotkey: Option<&'static str>,
 
     // Редактор профиля
     pub editing_profile: Option<Profile>,
@@ -378,6 +380,7 @@ impl SshApp {
             quick_connect_selected_idx: 0,
             show_settings_modal: false,
             settings_tab: SettingsTab::Appearance,
+            capturing_hotkey: None,
             editing_profile: None,
             editing_key_path: String::new(),
             editing_port_str: "22".to_string(),
@@ -615,6 +618,9 @@ impl SshApp {
     }
 
     fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.capturing_hotkey.is_some() {
+            return;
+        }
         let input = ctx.input(|i| i.clone());
         let cmd_key = if cfg!(target_os = "macos") {
             input.modifiers.mac_cmd || input.modifiers.command
@@ -622,7 +628,7 @@ impl SshApp {
             input.modifiers.ctrl
         };
 
-        if cmd_key {
+        if cmd_key && !input.modifiers.shift && !input.modifiers.alt {
             let digit_keys = [
                 Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5,
                 Key::Num6, Key::Num7, Key::Num8, Key::Num9,
@@ -633,80 +639,90 @@ impl SshApp {
                     self.clear_selection();
                 }
             }
+        }
 
-            if input.key_pressed(Key::T) {
-                self.open_local_tab();
-            }
-
-// === START: [2026-11-27] Горячие клавиши сплита (Cmd+D / Cmd+Shift+D) и переключения панелей (Cmd+]/[) ===
-            if input.key_pressed(Key::D) {
-                if self.tabs.is_empty() {
-                    self.pending_split = None;
-                } else {
-                    self.pending_split = Some(!input.modifiers.shift);
+        let hk = self.profile_store.hotkeys.clone();
+        if hotkey_matches(&input, &hk.new_local_tab) {
+            self.open_local_tab();
+        }
+        if hotkey_matches(&input, &hk.quick_connect) {
+            self.pending_split = None;
+            self.open_quick_connect();
+        }
+        if hotkey_matches(&input, &hk.split_right) {
+            self.pending_split = if self.tabs.is_empty() { None } else { Some(true) };
+            self.open_quick_connect();
+        }
+        if hotkey_matches(&input, &hk.split_down) {
+            self.pending_split = if self.tabs.is_empty() { None } else { Some(false) };
+            self.open_quick_connect();
+        }
+        if hotkey_matches(&input, &hk.next_pane) {
+            if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
+                if tab.panes.len() > 1 {
+                    tab.active_pane = (tab.active_pane + 1) % tab.panes.len();
+                    self.clear_selection();
                 }
-                self.open_quick_connect();
             }
-
-            if input.key_pressed(Key::CloseBracket) {
-                if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
-                    if tab.panes.len() > 1 {
-                        tab.active_pane = (tab.active_pane + 1) % tab.panes.len();
-                        self.clear_selection();
+        }
+        if hotkey_matches(&input, &hk.prev_pane) {
+            if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
+                if tab.panes.len() > 1 {
+                    tab.active_pane = if tab.active_pane == 0 {
+                        tab.panes.len() - 1
+                    } else {
+                        tab.active_pane - 1
+                    };
+                    self.clear_selection();
+                }
+            }
+        }
+        if hotkey_matches(&input, &hk.close_pane_or_tab) && !self.tabs.is_empty() {
+            self.close_active_pane_or_tab();
+        }
+        if hotkey_matches(&input, &hk.copy_selection) {
+            self.copy_selection_to_clipboard(ctx);
+        }
+        if hotkey_matches(&input, &hk.move_tab_left) && self.active_tab_index > 0 {
+            self.tabs.swap(self.active_tab_index, self.active_tab_index - 1);
+            self.active_tab_index -= 1;
+            self.save_tabs_state();
+        }
+        if hotkey_matches(&input, &hk.move_tab_right) && self.active_tab_index + 1 < self.tabs.len() {
+            self.tabs.swap(self.active_tab_index, self.active_tab_index + 1);
+            self.active_tab_index += 1;
+            self.save_tabs_state();
+        }
+        if hotkey_matches(&input, &hk.font_increase)
+            || (hk.font_increase.key == "="
+                && hotkey_matches(
+                    &input,
+                    &HotkeyBinding::new(hk.font_increase.cmd, hk.font_increase.shift, hk.font_increase.alt, "+"),
+                ))
+        {
+            self.profile_store.font_size = (self.profile_store.font_size + 1.0).min(28.0);
+            let _ = self.profile_store.save();
+        }
+        if hotkey_matches(&input, &hk.font_decrease) {
+            self.profile_store.font_size = (self.profile_store.font_size - 1.0).max(10.0);
+            let _ = self.profile_store.save();
+        }
+        if hotkey_matches(&input, &hk.reconnect_pane) {
+            if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
+                let idx = tab.active_pane;
+                tab.reconnect_pane(idx);
+            }
+        }
+        if hotkey_matches(&input, &hk.toggle_broadcast) {
+            if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
+                if tab.panes.len() > 1 {
+                    if tab.broadcast_mode == BroadcastMode::Off {
+                        tab.broadcast_mode = BroadcastMode::All;
+                        tab.broadcast_targets = (0..tab.panes.len()).collect();
+                    } else {
+                        tab.broadcast_mode = BroadcastMode::Off;
                     }
                 }
-            }
-            if input.key_pressed(Key::OpenBracket) {
-                if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
-                    if tab.panes.len() > 1 {
-                        tab.active_pane = if tab.active_pane == 0 {
-                            tab.panes.len() - 1
-                        } else {
-                            tab.active_pane - 1
-                        };
-                        self.clear_selection();
-                    }
-                }
-            }
-// === END: [2026-11-27] Горячие клавиши сплита (Cmd+D / Cmd+Shift+D) и переключения панелей (Cmd+]/[) ===
-
-// === START: [2026-11-27] Вызов open_quick_connect по Cmd+E ===
-            if input.key_pressed(Key::E) {
-                self.pending_split = None;
-                self.open_quick_connect();
-            }
-// === END: [2026-11-27] Вызов open_quick_connect по Cmd+E ===
-
-// === START: [2026-11-27] Поддержка Event::Copy, Cmd+Shift+Arrows (порядок вкладок) и copy_text ===
-            if input.key_pressed(Key::W) && !self.tabs.is_empty() {
-                self.close_active_pane_or_tab();
-            }
-
-            if input.key_pressed(Key::C) {
-                self.copy_selection_to_clipboard(ctx);
-            }
-
-            if input.modifiers.shift && input.key_pressed(Key::ArrowLeft) && self.active_tab_index > 0 {
-                self.tabs.swap(self.active_tab_index, self.active_tab_index - 1);
-                self.active_tab_index -= 1;
-                self.save_tabs_state();
-            }
-            if input.modifiers.shift
-                && input.key_pressed(Key::ArrowRight)
-                && self.active_tab_index + 1 < self.tabs.len()
-            {
-                self.tabs.swap(self.active_tab_index, self.active_tab_index + 1);
-                self.active_tab_index += 1;
-                self.save_tabs_state();
-            }
-
-            if input.key_pressed(Key::Equals) || input.key_pressed(Key::Plus) {
-                self.profile_store.font_size = (self.profile_store.font_size + 1.0).min(28.0);
-                let _ = self.profile_store.save();
-            }
-            if input.key_pressed(Key::Minus) {
-                self.profile_store.font_size = (self.profile_store.font_size - 1.0).max(10.0);
-                let _ = self.profile_store.save();
             }
         }
 
@@ -1644,7 +1660,7 @@ impl eframe::App for SshApp {
         // Окно Настроек и Профилей (закрывается по Esc)
         if self.show_settings_modal {
             let esc_pressed = ctx.input(|i| i.key_pressed(Key::Escape));
-            if esc_pressed && self.editing_profile.is_none() {
+            if esc_pressed && self.editing_profile.is_none() && self.capturing_hotkey.is_none() {
                 self.show_settings_modal = false;
                 self.suppress_terminal_input_frames = 2;
             } else {
@@ -1676,6 +1692,15 @@ impl eframe::App for SshApp {
                                 .clicked()
                             {
                                 self.settings_tab = SettingsTab::Highlight;
+                            }
+                            if ui
+                                .selectable_label(
+                                    self.settings_tab == SettingsTab::Hotkeys,
+                                    "⌨ Хоткеи",
+                                )
+                                .clicked()
+                            {
+                                self.settings_tab = SettingsTab::Hotkeys;
                             }
                             if ui
                                 .selectable_label(
@@ -1983,6 +2008,115 @@ impl eframe::App for SshApp {
                                 }
                             }
 // === END: [2026-11-27] Вкладка настроек семантической подсветки ===
+// === START: [2026-11-27] Вкладка настроек горячих клавиш (переназначение и сброс) ===
+                            SettingsTab::Hotkeys => {
+                                if let Some(target_id) = self.capturing_hotkey {
+                                    let captured = ctx.input(|i| {
+                                        for ev in &i.events {
+                                            if let egui::Event::Key {
+                                                key,
+                                                pressed: true,
+                                                modifiers,
+                                                ..
+                                            } = ev
+                                            {
+                                                if *key == Key::Escape {
+                                                    return Some(None);
+                                                }
+                                                if let Some(kname) = key_to_str(*key) {
+                                                    let cmd = if cfg!(target_os = "macos") {
+                                                        modifiers.mac_cmd || modifiers.command
+                                                    } else {
+                                                        modifiers.ctrl
+                                                    };
+                                                    return Some(Some(HotkeyBinding::new(
+                                                        cmd,
+                                                        modifiers.shift,
+                                                        modifiers.alt,
+                                                        kname,
+                                                    )));
+                                                }
+                                            }
+                                        }
+                                        None
+                                    });
+                                    if let Some(res) = captured {
+                                        if let Some(new_hb) = res {
+                                            let hk = &mut self.profile_store.hotkeys;
+                                            match target_id {
+                                                "new_local_tab" => hk.new_local_tab = new_hb,
+                                                "quick_connect" => hk.quick_connect = new_hb,
+                                                "split_right" => hk.split_right = new_hb,
+                                                "split_down" => hk.split_down = new_hb,
+                                                "next_pane" => hk.next_pane = new_hb,
+                                                "prev_pane" => hk.prev_pane = new_hb,
+                                                "close_pane_or_tab" => hk.close_pane_or_tab = new_hb,
+                                                "copy_selection" => hk.copy_selection = new_hb,
+                                                "move_tab_left" => hk.move_tab_left = new_hb,
+                                                "move_tab_right" => hk.move_tab_right = new_hb,
+                                                "font_increase" => hk.font_increase = new_hb,
+                                                "font_decrease" => hk.font_decrease = new_hb,
+                                                "reconnect_pane" => hk.reconnect_pane = new_hb,
+                                                "toggle_broadcast" => hk.toggle_broadcast = new_hb,
+                                                _ => {}
+                                            }
+                                            let _ = self.profile_store.save();
+                                        }
+                                        self.capturing_hotkey = None;
+                                    }
+                                }
+
+                                ui.horizontal(|ui| {
+                                    ui.label("Нажмите на комбинацию, затем нажмите новое сочетание клавиш (Cmd+1..9 всегда переключают вкладки):");
+                                    if ui.button("↺ Сбросить по умолчанию").clicked() {
+                                        self.profile_store.hotkeys = HotkeySettings::default();
+                                        self.capturing_hotkey = None;
+                                        let _ = self.profile_store.save();
+                                    }
+                                });
+                                ui.separator();
+
+                                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                                    let hk = &self.profile_store.hotkeys;
+                                    let items: [(&'static str, &str, String); 14] = [
+                                        ("new_local_tab", "Новая локальная вкладка", hk.new_local_tab.display_label()),
+                                        ("quick_connect", "Быстрое подключение", hk.quick_connect.display_label()),
+                                        ("split_right", "Разделить панель вправо", hk.split_right.display_label()),
+                                        ("split_down", "Разделить панель вниз", hk.split_down.display_label()),
+                                        ("next_pane", "Следующая панель", hk.next_pane.display_label()),
+                                        ("prev_pane", "Предыдущая панель", hk.prev_pane.display_label()),
+                                        ("close_pane_or_tab", "Закрыть панель / вкладку", hk.close_pane_or_tab.display_label()),
+                                        ("copy_selection", "Копировать выделение", hk.copy_selection.display_label()),
+                                        ("move_tab_left", "Сдвинуть вкладку влево", hk.move_tab_left.display_label()),
+                                        ("move_tab_right", "Сдвинуть вкладку вправо", hk.move_tab_right.display_label()),
+                                        ("font_increase", "Увеличить шрифт", hk.font_increase.display_label()),
+                                        ("font_decrease", "Уменьшить шрифт", hk.font_decrease.display_label()),
+                                        ("reconnect_pane", "Переподключить активное окно", hk.reconnect_pane.display_label()),
+                                        ("toggle_broadcast", "Вкл/Выкл Broadcast (Во все)", hk.toggle_broadcast.display_label()),
+                                    ];
+                                    egui::Grid::new("hotkeys_grid")
+                                        .num_columns(2)
+                                        .spacing([16.0, 6.0])
+                                        .show(ui, |ui| {
+                                            for (id, label, cur_lbl) in items {
+                                                ui.label(label);
+                                                let is_cap = self.capturing_hotkey == Some(id);
+                                                let btn_txt = if is_cap {
+                                                    RichText::new("Нажмите клавиши (Esc — отмена)...")
+                                                        .color(Color32::from_rgb(251, 191, 36))
+                                                        .strong()
+                                                } else {
+                                                    RichText::new(cur_lbl).strong()
+                                                };
+                                                if ui.button(btn_txt).clicked() {
+                                                    self.capturing_hotkey = if is_cap { None } else { Some(id) };
+                                                }
+                                                ui.end_row();
+                                            }
+                                        });
+                                });
+                            }
+// === END: [2026-11-27] Вкладка настроек горячих клавиш (переназначение и сброс) ===
                             SettingsTab::Profiles => {
                                 ui.horizontal(|ui| {
                                     ui.label("Пользователь по умолчанию:");
@@ -3609,4 +3743,165 @@ fn key_to_ctrl_byte(key: Key) -> Option<u8> {
         _ => None,
     }
 }
+
+// === START: [2026-11-27] Маппинг и проверка настраиваемых горячих клавиш ===
+fn key_to_str(key: Key) -> Option<&'static str> {
+    Some(match key {
+        Key::A => "A",
+        Key::B => "B",
+        Key::C => "C",
+        Key::D => "D",
+        Key::E => "E",
+        Key::F => "F",
+        Key::G => "G",
+        Key::H => "H",
+        Key::I => "I",
+        Key::J => "J",
+        Key::K => "K",
+        Key::L => "L",
+        Key::M => "M",
+        Key::N => "N",
+        Key::O => "O",
+        Key::P => "P",
+        Key::Q => "Q",
+        Key::R => "R",
+        Key::S => "S",
+        Key::T => "T",
+        Key::U => "U",
+        Key::V => "V",
+        Key::W => "W",
+        Key::X => "X",
+        Key::Y => "Y",
+        Key::Z => "Z",
+        Key::Num0 => "0",
+        Key::Num1 => "1",
+        Key::Num2 => "2",
+        Key::Num3 => "3",
+        Key::Num4 => "4",
+        Key::Num5 => "5",
+        Key::Num6 => "6",
+        Key::Num7 => "7",
+        Key::Num8 => "8",
+        Key::Num9 => "9",
+        Key::ArrowLeft => "Left",
+        Key::ArrowRight => "Right",
+        Key::ArrowUp => "Up",
+        Key::ArrowDown => "Down",
+        Key::OpenBracket => "[",
+        Key::CloseBracket => "]",
+        Key::Equals => "=",
+        Key::Plus => "+",
+        Key::Minus => "-",
+        Key::Slash => "/",
+        Key::Backslash => "\\",
+        Key::Comma => ",",
+        Key::Period => ".",
+        Key::Semicolon => ";",
+        Key::Enter => "Enter",
+        Key::Space => "Space",
+        Key::Tab => "Tab",
+        Key::Backspace => "Backspace",
+        Key::F1 => "F1",
+        Key::F2 => "F2",
+        Key::F3 => "F3",
+        Key::F4 => "F4",
+        Key::F5 => "F5",
+        Key::F6 => "F6",
+        Key::F7 => "F7",
+        Key::F8 => "F8",
+        Key::F9 => "F9",
+        Key::F10 => "F10",
+        Key::F11 => "F11",
+        Key::F12 => "F12",
+        _ => return None,
+    })
+}
+
+fn str_to_key(s: &str) -> Option<Key> {
+    Some(match s {
+        "A" => Key::A,
+        "B" => Key::B,
+        "C" => Key::C,
+        "D" => Key::D,
+        "E" => Key::E,
+        "F" => Key::F,
+        "G" => Key::G,
+        "H" => Key::H,
+        "I" => Key::I,
+        "J" => Key::J,
+        "K" => Key::K,
+        "L" => Key::L,
+        "M" => Key::M,
+        "N" => Key::N,
+        "O" => Key::O,
+        "P" => Key::P,
+        "Q" => Key::Q,
+        "R" => Key::R,
+        "S" => Key::S,
+        "T" => Key::T,
+        "U" => Key::U,
+        "V" => Key::V,
+        "W" => Key::W,
+        "X" => Key::X,
+        "Y" => Key::Y,
+        "Z" => Key::Z,
+        "0" => Key::Num0,
+        "1" => Key::Num1,
+        "2" => Key::Num2,
+        "3" => Key::Num3,
+        "4" => Key::Num4,
+        "5" => Key::Num5,
+        "6" => Key::Num6,
+        "7" => Key::Num7,
+        "8" => Key::Num8,
+        "9" => Key::Num9,
+        "Left" => Key::ArrowLeft,
+        "Right" => Key::ArrowRight,
+        "Up" => Key::ArrowUp,
+        "Down" => Key::ArrowDown,
+        "[" => Key::OpenBracket,
+        "]" => Key::CloseBracket,
+        "=" => Key::Equals,
+        "+" => Key::Plus,
+        "-" => Key::Minus,
+        "/" => Key::Slash,
+        "\\" => Key::Backslash,
+        "," => Key::Comma,
+        "." => Key::Period,
+        ";" => Key::Semicolon,
+        "Enter" => Key::Enter,
+        "Space" => Key::Space,
+        "Tab" => Key::Tab,
+        "Backspace" => Key::Backspace,
+        "F1" => Key::F1,
+        "F2" => Key::F2,
+        "F3" => Key::F3,
+        "F4" => Key::F4,
+        "F5" => Key::F5,
+        "F6" => Key::F6,
+        "F7" => Key::F7,
+        "F8" => Key::F8,
+        "F9" => Key::F9,
+        "F10" => Key::F10,
+        "F11" => Key::F11,
+        "F12" => Key::F12,
+        _ => return None,
+    })
+}
+
+fn hotkey_matches(input: &egui::InputState, hb: &HotkeyBinding) -> bool {
+    let Some(k) = str_to_key(&hb.key) else {
+        return false;
+    };
+    let cmd_held = if cfg!(target_os = "macos") {
+        input.modifiers.mac_cmd || input.modifiers.command
+    } else {
+        input.modifiers.ctrl
+    };
+    cmd_held == hb.cmd
+        && input.modifiers.shift == hb.shift
+        && input.modifiers.alt == hb.alt
+        && input.key_pressed(k)
+}
+// === END: [2026-11-27] Маппинг и проверка настраиваемых горячих клавиш ===
 // === END: [2026-11-27] Обновлённый UI: единая верхняя панель, PureBlack тема, масштаб UI, настройки тем/шрифтов, без сетки в mc, Finder/DragDrop SFTP ===

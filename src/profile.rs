@@ -224,6 +224,8 @@ pub struct ProfileStore {
     pub highlight_terminal_syntax: bool,
     #[serde(default)]
     pub highlight_settings: HighlightSettings,
+    #[serde(default)]
+    pub hotkeys: HotkeySettings,
     #[serde(default = "default_scrollback_lines")]
     pub scrollback_lines: usize,
     #[serde(default)]
@@ -294,6 +296,96 @@ impl Default for HighlightSettings {
 }
 // === END: [2026-11-27] Подробные настройки семантической подсветки (HighlightSettings) ===
 
+// === START: [2026-11-27] Настраиваемые горячие клавиши (HotkeyBinding, HotkeySettings) ===
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HotkeyBinding {
+    pub cmd: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub key: String,
+}
+
+impl Default for HotkeyBinding {
+    fn default() -> Self {
+        Self {
+            cmd: true,
+            shift: false,
+            alt: false,
+            key: String::new(),
+        }
+    }
+}
+
+impl HotkeyBinding {
+    pub fn new(cmd: bool, shift: bool, alt: bool, key: &str) -> Self {
+        Self {
+            cmd,
+            shift,
+            alt,
+            key: key.to_string(),
+        }
+    }
+
+    pub fn display_label(&self) -> String {
+        let mut parts = Vec::new();
+        if self.cmd {
+            parts.push(if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" });
+        }
+        if self.alt {
+            parts.push(if cfg!(target_os = "macos") { "Opt" } else { "Alt" });
+        }
+        if self.shift {
+            parts.push("Shift");
+        }
+        if !self.key.is_empty() {
+            parts.push(&self.key);
+        }
+        parts.join("+")
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HotkeySettings {
+    pub new_local_tab: HotkeyBinding,
+    pub quick_connect: HotkeyBinding,
+    pub split_right: HotkeyBinding,
+    pub split_down: HotkeyBinding,
+    pub next_pane: HotkeyBinding,
+    pub prev_pane: HotkeyBinding,
+    pub close_pane_or_tab: HotkeyBinding,
+    pub copy_selection: HotkeyBinding,
+    pub move_tab_left: HotkeyBinding,
+    pub move_tab_right: HotkeyBinding,
+    pub font_increase: HotkeyBinding,
+    pub font_decrease: HotkeyBinding,
+    pub reconnect_pane: HotkeyBinding,
+    pub toggle_broadcast: HotkeyBinding,
+}
+
+impl Default for HotkeySettings {
+    fn default() -> Self {
+        Self {
+            new_local_tab: HotkeyBinding::new(true, false, false, "T"),
+            quick_connect: HotkeyBinding::new(true, false, false, "E"),
+            split_right: HotkeyBinding::new(true, false, false, "D"),
+            split_down: HotkeyBinding::new(true, true, false, "D"),
+            next_pane: HotkeyBinding::new(true, false, false, "]"),
+            prev_pane: HotkeyBinding::new(true, false, false, "["),
+            close_pane_or_tab: HotkeyBinding::new(true, false, false, "W"),
+            copy_selection: HotkeyBinding::new(true, false, false, "C"),
+            move_tab_left: HotkeyBinding::new(true, true, false, "Left"),
+            move_tab_right: HotkeyBinding::new(true, true, false, "Right"),
+            font_increase: HotkeyBinding::new(true, false, false, "="),
+            font_decrease: HotkeyBinding::new(true, false, false, "-"),
+            reconnect_pane: HotkeyBinding::new(true, false, false, "R"),
+            toggle_broadcast: HotkeyBinding::new(true, true, false, "B"),
+        }
+    }
+}
+// === END: [2026-11-27] Настраиваемые горячие клавиши (HotkeyBinding, HotkeySettings) ===
+
 pub struct NotifyConfig<'a> {
     pub output_lines: usize,
     pub min_duration_secs: u64,
@@ -363,6 +455,7 @@ impl Default for ProfileStore {
             notify_error_keywords: default_notify_error_keywords(),
             highlight_terminal_syntax: true,
             highlight_settings: HighlightSettings::default(),
+            hotkeys: HotkeySettings::default(),
             scrollback_lines: default_scrollback_lines(),
             saved_tabs: Vec::new(),
             saved_active_tab: 0,
@@ -440,6 +533,7 @@ impl ProfileStore {
             notify_error_keywords: default_notify_error_keywords(),
             highlight_terminal_syntax: true,
             highlight_settings: HighlightSettings::default(),
+            hotkeys: HotkeySettings::default(),
             scrollback_lines: default_scrollback_lines(),
             saved_tabs: Vec::new(),
             saved_active_tab: 0,
