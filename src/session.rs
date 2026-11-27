@@ -1008,11 +1008,49 @@ impl Session {
         let _ = self.tx_cmd.send(SessionCommand::Input(data.to_vec()));
     }
 
+// === START: [2026-11-27] Умное распознавание промпта (с исключениями из настроек) и ошибок в выводе ===
+fn is_shell_prompt(line: &str, exclude_csv: &str) -> bool {
+    let t = line.trim_end();
+    if t.is_empty() || t.chars().count() > 80 {
+        return false;
+    }
+    for ex in exclude_csv.split(',') {
+        let ex = ex.trim();
+        if !ex.is_empty() && t.ends_with(ex) {
+            return false;
+        }
+    }
+    let last_char = match t.chars().last() {
+        Some(c) if matches!(c, '#' | '$' | '>' | '%') => c,
+        _ => return false,
+    };
+    if last_char == '%' {
+        let prev = t[..t.len() - 1].chars().last();
+        if prev.map(|c| c.is_ascii_digit()).unwrap_or(false) {
+            return false;
+        }
+    }
+    t.contains('@')
+        || t.contains(']')
+        || t.contains('~')
+        || t.contains(":/")
+        || t.starts_with("bash-")
+        || (t.chars().count() <= 40 && !t.contains(' '))
+}
+
+fn has_error_keyword(text: &str, keywords_csv: &str) -> bool {
+    let lower = text.to_lowercase();
+    keywords_csv
+        .split(',')
+        .map(|k| k.trim().to_lowercase())
+        .any(|k| !k.is_empty() && lower.contains(&k))
+}
+
     pub fn poll_activity_and_notify(
         &mut self,
         is_active: bool,
         suppress_notify: bool,
-        notify_output_lines: usize,
+        cfg: &crate::profile::NotifyConfig<'_>,
     ) {
         let seq = self.terminal.output_seq();
         if is_active {
@@ -1025,19 +1063,16 @@ impl Session {
         if self.notify_on_finish {
             if let Some(started) = self.command_started_at {
                 if seq > self.command_start_seq
-                    && started.elapsed().as_secs() >= 3
-                    && self.terminal.last_output_elapsed_ms() >= 2200
+                    && started.elapsed().as_secs() >= cfg.min_duration_secs
+                    && self.terminal.last_output_elapsed_ms() >= cfg.idle_ms
                 {
-                    let fetch_count = notify_output_lines.saturating_add(2).max(4);
+                    let fetch_count = cfg.output_lines.saturating_add(3).max(5);
                     let recent = self.terminal.get_recent_lines(fetch_count);
                     if let Some(last_line) = recent.last() {
                         let t = last_line.trim_end();
                         let is_closed = t.contains("[Соединение закрыто")
                             || (t.contains("Connection to ") && t.contains("closed"));
-                        let is_prompt = t.ends_with('#')
-                            || t.ends_with('$')
-                            || t.ends_with('>')
-                            || t.ends_with('%');
+                        let is_prompt = Self::is_shell_prompt(t, cfg.prompt_exclude);
 
                         if is_prompt || is_closed {
                             self.command_started_at = None;
@@ -1048,21 +1083,36 @@ impl Session {
                                     .last_command
                                     .take()
                                     .unwrap_or_else(|| "Команда".to_string());
+
+                                let full_tail = if recent.len() >= 2 {
+                                    recent[..recent.len() - 1].join("\n")
+                                } else {
+                                    String::new()
+                                };
+                                let is_error = !is_closed
+                                    && Self::has_error_keyword(&full_tail, cfg.error_keywords);
+
                                 let notif_title = if is_closed {
                                     format!("⚠️ {}: {}", self.title, truncate_str(&cmd_label, 50))
+                                } else if is_error {
+                                    format!("❌ {}: {}", self.title, truncate_str(&cmd_label, 50))
                                 } else {
                                     format!("✅ {}: {}", self.title, truncate_str(&cmd_label, 50))
                                 };
 
                                 let notif_body = if is_closed {
                                     "Соединение завершено / оборвалось".to_string()
-                                } else if notify_output_lines == 0 {
-                                    "Завершено успешно".to_string()
+                                } else if cfg.output_lines == 0 {
+                                    if is_error {
+                                        "Завершено с ошибкой".to_string()
+                                    } else {
+                                        "Завершено успешно".to_string()
+                                    }
                                 } else if recent.len() >= 2 {
                                     let preview_lines: Vec<String> = recent[..recent.len() - 1]
                                         .iter()
                                         .rev()
-                                        .take(notify_output_lines)
+                                        .take(cfg.output_lines)
                                         .rev()
                                         .map(|l| truncate_str(l.trim(), 90))
                                         .collect();
@@ -1081,6 +1131,7 @@ impl Session {
             }
         }
     }
+// === END: [2026-11-27] Умное распознавание промпта (с исключениями из настроек) и ошибок в выводе ===
 // === END: [2026-11-27] Умный трекинг имени запущенной команды и краткого вывода для уведомления ===
 
     pub fn resize(&self, cols: u16, rows: u16) {

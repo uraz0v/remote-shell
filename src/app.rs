@@ -259,10 +259,15 @@ impl Tab {
         }
     }
 
-    pub fn poll_all(&mut self, is_tab_active: bool, app_focused: bool, notify_output_lines: usize) {
+    pub fn poll_all(
+        &mut self,
+        is_tab_active: bool,
+        app_focused: bool,
+        cfg: &crate::profile::NotifyConfig<'_>,
+    ) {
         let suppress = is_tab_active && app_focused;
         for p in &mut self.panes {
-            p.poll_activity_and_notify(is_tab_active, suppress, notify_output_lines);
+            p.poll_activity_and_notify(is_tab_active, suppress, cfg);
         }
     }
 
@@ -981,9 +986,10 @@ impl eframe::App for SshApp {
 // === START: [2026-11-27] Масштаб интерфейса относительно нативного Retina DPI ===
 // === START: [2026-11-27] Опрос активности и уведомлений для всех вкладок и панелей ===
         let app_focused = ctx.input(|i| i.focused);
+        let notify_cfg = self.profile_store.notify_config();
         for i in 0..self.tabs.len() {
             let is_active = i == self.active_tab_index;
-            self.tabs[i].poll_all(is_active, app_focused, self.profile_store.notify_output_lines);
+            self.tabs[i].poll_all(is_active, app_focused, &notify_cfg);
         }
 // === END: [2026-11-27] Опрос активности и уведомлений для всех вкладок и панелей ===
 
@@ -1774,7 +1780,7 @@ impl eframe::App for SshApp {
                                         }
                                         ui.end_row();
 
-// === START: [2026-11-27] Настройка количества строк вывода в системном уведомлении ===
+// === START: [2026-11-27] Расширенные настройки уведомлений (строки, длительность, пауза, исключения, ошибки) ===
                                         ui.label("Строк вывода в уведомлении:");
                                         if ui
                                             .add(
@@ -1789,7 +1795,65 @@ impl eframe::App for SshApp {
                                             let _ = self.profile_store.save();
                                         }
                                         ui.end_row();
-// === END: [2026-11-27] Настройка количества строк вывода в системном уведомлении ===
+
+                                        ui.label("Мин. длительность команды (сек):");
+                                        if ui
+                                            .add(
+                                                egui::DragValue::new(
+                                                    &mut self.profile_store.notify_min_duration_secs,
+                                                )
+                                                .range(1..=120)
+                                                .speed(0.2),
+                                            )
+                                            .changed()
+                                        {
+                                            let _ = self.profile_store.save();
+                                        }
+                                        ui.end_row();
+
+                                        ui.label("Пауза тишины перед проверкой (мс):");
+                                        if ui
+                                            .add(
+                                                egui::DragValue::new(
+                                                    &mut self.profile_store.notify_idle_ms,
+                                                )
+                                                .range(300..=30000)
+                                                .speed(50.0),
+                                            )
+                                            .changed()
+                                        {
+                                            let _ = self.profile_store.save();
+                                        }
+                                        ui.end_row();
+
+                                        ui.label("Исключения промпта (через запятую):");
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(
+                                                    &mut self.profile_store.notify_prompt_exclude,
+                                                )
+                                                .desired_width(220.0),
+                                            )
+                                            .changed()
+                                        {
+                                            let _ = self.profile_store.save();
+                                        }
+                                        ui.end_row();
+
+                                        ui.label("Ключевые слова ошибок (для ❌):");
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(
+                                                    &mut self.profile_store.notify_error_keywords,
+                                                )
+                                                .desired_width(220.0),
+                                            )
+                                            .changed()
+                                        {
+                                            let _ = self.profile_store.save();
+                                        }
+                                        ui.end_row();
+// === END: [2026-11-27] Расширенные настройки уведомлений (строки, длительность, пауза, исключения, ошибки) ===
                                     });
 // === END: [2026-11-27] Настройка восстановления вкладок при открытии программы ===
                             }

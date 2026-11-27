@@ -207,21 +207,53 @@ pub struct ProfileStore {
     pub default_username: String,
     #[serde(default)]
     pub window_state: WindowState,
-// === START: [2026-11-27] Настройка количества строк вывода в системном уведомлении (notify_output_lines) ===
+// === START: [2026-11-27] Настройки уведомлений (длительность, пауза, исключения промпта, ключевые слова ошибок) ===
     #[serde(default = "default_true")]
     pub restore_tabs_on_startup: bool,
     #[serde(default = "default_notify_output_lines")]
     pub notify_output_lines: usize,
+    #[serde(default = "default_notify_min_secs")]
+    pub notify_min_duration_secs: u64,
+    #[serde(default = "default_notify_idle_ms")]
+    pub notify_idle_ms: u64,
+    #[serde(default = "default_notify_prompt_exclude")]
+    pub notify_prompt_exclude: String,
+    #[serde(default = "default_notify_error_keywords")]
+    pub notify_error_keywords: String,
     #[serde(default)]
     pub saved_tabs: Vec<SavedTab>,
     #[serde(default)]
     pub saved_active_tab: usize,
 }
 
+pub struct NotifyConfig<'a> {
+    pub output_lines: usize,
+    pub min_duration_secs: u64,
+    pub idle_ms: u64,
+    pub prompt_exclude: &'a str,
+    pub error_keywords: &'a str,
+}
+
 fn default_notify_output_lines() -> usize {
     2
 }
-// === END: [2026-11-27] Настройка количества строк вывода в системном уведомлении (notify_output_lines) ===
+
+fn default_notify_min_secs() -> u64 {
+    3
+}
+
+fn default_notify_idle_ms() -> u64 {
+    2200
+}
+
+fn default_notify_prompt_exclude() -> String {
+    "->,=>,>>".to_string()
+}
+
+fn default_notify_error_keywords() -> String {
+    "ERROR:,FAILED,No space left,fatal:,command not found,Permission denied".to_string()
+}
+// === END: [2026-11-27] Настройки уведомлений (длительность, пауза, исключения промпта, ключевые слова ошибок) ===
 
 fn default_font_size() -> f32 {
     15.0
@@ -253,6 +285,10 @@ impl Default for ProfileStore {
             window_state: WindowState::default(),
             restore_tabs_on_startup: true,
             notify_output_lines: default_notify_output_lines(),
+            notify_min_duration_secs: default_notify_min_secs(),
+            notify_idle_ms: default_notify_idle_ms(),
+            notify_prompt_exclude: default_notify_prompt_exclude(),
+            notify_error_keywords: default_notify_error_keywords(),
             saved_tabs: Vec::new(),
             saved_active_tab: 0,
         }
@@ -262,6 +298,16 @@ impl Default for ProfileStore {
 // === END: [2026-11-27] Добавление тем оформления, масштаба UI и выбора шрифта в ProfileStore ===
 
 impl ProfileStore {
+    pub fn notify_config(&self) -> NotifyConfig<'_> {
+        NotifyConfig {
+            output_lines: self.notify_output_lines,
+            min_duration_secs: self.notify_min_duration_secs,
+            idle_ms: self.notify_idle_ms,
+            prompt_exclude: &self.notify_prompt_exclude,
+            error_keywords: &self.notify_error_keywords,
+        }
+    }
+
     pub fn config_path() -> PathBuf {
         let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
         base.join("antigravity-ssh-client").join("profiles.json")
@@ -285,6 +331,12 @@ impl ProfileStore {
                 if store.notify_output_lines > 10 {
                     store.notify_output_lines = default_notify_output_lines();
                 }
+                if store.notify_min_duration_secs == 0 || store.notify_min_duration_secs > 120 {
+                    store.notify_min_duration_secs = default_notify_min_secs();
+                }
+                if store.notify_idle_ms < 300 || store.notify_idle_ms > 30000 {
+                    store.notify_idle_ms = default_notify_idle_ms();
+                }
                 store.window_state = store.window_state.sanitized();
                 return store;
             }
@@ -304,6 +356,10 @@ impl ProfileStore {
             window_state: WindowState::default(),
             restore_tabs_on_startup: true,
             notify_output_lines: default_notify_output_lines(),
+            notify_min_duration_secs: default_notify_min_secs(),
+            notify_idle_ms: default_notify_idle_ms(),
+            notify_prompt_exclude: default_notify_prompt_exclude(),
+            notify_error_keywords: default_notify_error_keywords(),
             saved_tabs: Vec::new(),
             saved_active_tab: 0,
         };
