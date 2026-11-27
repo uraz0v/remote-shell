@@ -307,6 +307,7 @@ impl SharedTerminal {
     }
 
     /// Получение последних видимых непустых строк экрана для сохранения между сессиями
+// === START: [2026-11-27] Склейка перенесённых строк (row_wrapped) в get_recent_lines ===
     pub fn get_recent_lines(&self, max_lines: usize) -> Vec<String> {
         let Ok(parser) = self.parser.lock() else {
             return Vec::new();
@@ -314,21 +315,28 @@ impl SharedTerminal {
         let screen = parser.screen();
         let (rows, cols) = screen.size();
         let mut lines = Vec::new();
+        let mut current = String::new();
         for r in 0..rows {
-            let mut line = String::new();
+            let mut row_str = String::new();
             for c in 0..cols {
                 if let Some(cell) = screen.cell(r, c) {
                     let t = cell.contents();
                     if t.is_empty() {
-                        line.push(' ');
+                        row_str.push(' ');
                     } else {
-                        line.push_str(&t);
+                        row_str.push_str(&t);
                     }
                 }
             }
-            let trimmed = line.trim_end().to_string();
-            if !trimmed.is_empty() {
-                lines.push(trimmed);
+            if screen.row_wrapped(r) && r + 1 < rows {
+                current.push_str(&row_str);
+            } else {
+                current.push_str(&row_str);
+                let trimmed = current.trim_end().to_string();
+                if !trimmed.is_empty() {
+                    lines.push(trimmed);
+                }
+                current.clear();
             }
         }
         if lines.len() > max_lines {
@@ -337,6 +345,7 @@ impl SharedTerminal {
             lines
         }
     }
+// === END: [2026-11-27] Склейка перенесённых строк (row_wrapped) в get_recent_lines ===
 // === END: [2026-11-27] Реализация Reflow при изменении ширины и сохранения истории экрана ===
 
     pub fn get_selected_text(&self, start: (usize, usize), end: (usize, usize)) -> String {
