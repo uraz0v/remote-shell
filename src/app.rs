@@ -1878,10 +1878,12 @@ impl eframe::App for SshApp {
                 let mut edit_prof: Option<Profile> = None;
                 let mut delete_id: Option<String> = None;
 
+// === START: [2026-11-27] Адаптивный размер окна настроек ===
+                let max_scroll_h = (ctx.screen_rect().height() - 180.0).max(240.0);
                 egui::Window::new("⚙ Настройки и профили")
                     .open(&mut open_flag)
-                    .resizable(true)
-                    .default_width(540.0)
+                    .auto_sized()
+// === END: [2026-11-27] Адаптивный размер окна настроек ===
                     .show(ctx, |ui| {
                         ui.horizontal(|ui| {
                             if ui
@@ -2295,7 +2297,9 @@ impl eframe::App for SshApp {
                                 });
                                 ui.separator();
 
-                                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+// === START: [2026-11-27] Динамическая высота списка хоткеев ===
+                                egui::ScrollArea::vertical().max_height(max_scroll_h).show(ui, |ui| {
+// === END: [2026-11-27] Динамическая высота списка хоткеев ===
                                     let hk = &self.profile_store.hotkeys;
                                     let items: [(&'static str, &str, String); 15] = [
                                         ("new_local_tab", "Новая локальная вкладка", hk.new_local_tab.display_label()),
@@ -2379,46 +2383,51 @@ impl eframe::App for SshApp {
                                     .collect();
                                 sorted.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
 
-                                egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
-                                    for p in &sorted {
-                                        ui.horizontal(|ui| {
-                                            if p.protocol == ProtocolKind::Rdp {
-                                                ui.label(
-                                                    RichText::new(" 🖥 RDP ")
-                                                        .small()
-                                                        .strong()
-                                                        .color(Color32::from_rgb(56, 189, 248)),
-                                                );
-                                            } else {
-                                                ui.label(
-                                                    RichText::new(" 🔌 SSH ")
-                                                        .small()
-                                                        .strong()
-                                                        .color(Color32::from_rgb(74, 222, 128)),
-                                                );
-                                            }
-                                            let mode_badge = if p.cisco_mode { " [Cisco]" } else { "" };
-                                            ui.label(format!(
-                                                "{} — {}@{}:{}{}",
-                                                p.name, p.username, p.host, p.port, mode_badge
-                                            ));
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    if ui.small_button("🗑").clicked() {
-                                                        delete_id = Some(p.id.clone());
-                                                    }
-                                                    if ui.small_button("✏").clicked() {
-                                                        edit_prof = Some(p.clone());
-                                                    }
-                                                    if ui.small_button("🔌").clicked() {
+// === START: [2026-11-27] Сетка профилей и динамическая высота ===
+                                egui::ScrollArea::vertical().max_height(max_scroll_h).show(ui, |ui| {
+                                    egui::Grid::new("profiles_grid")
+                                        .striped(true)
+                                        .min_col_width(0.0)
+                                        .spacing([12.0, 4.0])
+                                        .show(ui, |ui| {
+                                            for p in &sorted {
+                                                if p.protocol == ProtocolKind::Rdp {
+                                                    ui.label(
+                                                        RichText::new("🖥 RDP")
+                                                            .small()
+                                                            .strong()
+                                                            .color(Color32::from_rgb(56, 189, 248)),
+                                                    );
+                                                } else {
+                                                    ui.label(
+                                                        RichText::new("🔌 SSH")
+                                                            .small()
+                                                            .strong()
+                                                            .color(Color32::from_rgb(74, 222, 128)),
+                                                    );
+                                                }
+                                                ui.label(RichText::new(&p.name).strong());
+                                                let mode_badge = if p.cisco_mode { " [Cisco]" } else { "" };
+                                                ui.label(format!(
+                                                    "{}@{}:{}{}",
+                                                    p.username, p.host, p.port, mode_badge
+                                                ));
+                                                ui.horizontal(|ui| {
+                                                    if ui.small_button("🔌").on_hover_text("Подключиться").clicked() {
                                                         connect_prof = Some(p.clone());
                                                     }
-                                                },
-                                            );
+                                                    if ui.small_button("✏").on_hover_text("Редактировать").clicked() {
+                                                        edit_prof = Some(p.clone());
+                                                    }
+                                                    if ui.small_button("🗑").on_hover_text("Удалить").clicked() {
+                                                        delete_id = Some(p.id.clone());
+                                                    }
+                                                });
+                                                ui.end_row();
+                                            }
                                         });
-                                    }
                                 });
+// === END: [2026-11-27] Сетка профилей и динамическая высота ===
                             }
                             SettingsTab::Credentials => {
                                 ui.label(
