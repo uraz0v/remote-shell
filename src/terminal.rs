@@ -471,12 +471,12 @@ fn is_ident_char(c: char) -> bool {
 
 fn match_ascii_ci(chars: &[char], pos: usize, pattern: &str) -> Option<usize> {
     let pb = pattern.as_bytes();
-    if pos + pb.len() > chars.len() {
+    if pb.is_empty() || pos + pb.len() > chars.len() {
         return None;
     }
     for (k, &b) in pb.iter().enumerate() {
         let c = chars[pos + k];
-        if !c.is_ascii() || (c as u8).to_ascii_uppercase() != b {
+        if !c.is_ascii() || (c as u8).to_ascii_uppercase() != b.to_ascii_uppercase() {
             return None;
         }
     }
@@ -487,6 +487,80 @@ fn match_ascii_ci(chars: &[char], pos: usize, pattern: &str) -> Option<usize> {
     } else {
         None
     }
+}
+
+fn try_match_path_or_flag(chars: &[char], pos: usize) -> Option<usize> {
+    let left_ok = pos == 0 || chars[pos - 1].is_whitespace() || matches!(chars[pos - 1], '(' | '[' | '"' | '\'' | '=');
+    if !left_ok {
+        return None;
+    }
+    let c = chars[pos];
+    if c == '/' && pos + 1 < chars.len() && (chars[pos + 1].is_ascii_alphanumeric() || matches!(chars[pos + 1], '.' | '_' | '-')) {
+        let mut end = pos + 1;
+        while end < chars.len()
+            && !chars[end].is_whitespace()
+            && !matches!(chars[end], ')' | ']' | '"' | '\'' | '>' | ',' | ';')
+        {
+            end += 1;
+        }
+        if end - pos >= 3 {
+            return Some(end);
+        }
+    } else if c == '-' && pos + 1 < chars.len() && (chars[pos + 1] == '-' || chars[pos + 1].is_ascii_alphabetic()) {
+        let mut end = pos + 1;
+        while end < chars.len()
+            && (chars[end].is_ascii_alphanumeric() || matches!(chars[end], '-' | '_'))
+        {
+            end += 1;
+        }
+        if end - pos >= 2 {
+            return Some(end);
+        }
+    }
+    None
+}
+
+fn try_match_number_unit(chars: &[char], pos: usize) -> Option<usize> {
+    if pos > 0 && (chars[pos - 1].is_ascii_alphanumeric() || matches!(chars[pos - 1], '.' | ':' | '-' | '/')) {
+        return None;
+    }
+    let mut cur = pos;
+    let mut saw_dot = false;
+    while cur < chars.len() {
+        if chars[cur].is_ascii_digit() {
+            cur += 1;
+        } else if chars[cur] == '.' && !saw_dot && cur + 1 < chars.len() && chars[cur + 1].is_ascii_digit() {
+            saw_dot = true;
+            cur += 1;
+        } else {
+            break;
+        }
+    }
+    if cur == pos {
+        return None;
+    }
+    // Check unit immediately or after 1 space
+    let mut unit_start = cur;
+    if unit_start < chars.len() && chars[unit_start] == ' ' {
+        unit_start += 1;
+    }
+    if unit_start < chars.len() && chars[unit_start] == '%' && unit_start == cur {
+        return Some(unit_start + 1);
+    }
+    for unit in ["ms", "us", "ns", "KiB", "MiB", "GiB", "TiB", "KB", "MB", "GB", "TB", "kbps", "Mbps", "Gbps"] {
+        let ub = unit.as_bytes();
+        if unit_start + ub.len() <= chars.len() {
+            let matches_u = ub.iter().enumerate().all(|(k, &b)| {
+                chars[unit_start + k].is_ascii()
+                    && (chars[unit_start + k] as u8).eq_ignore_ascii_case(&b)
+            });
+            let end = unit_start + ub.len();
+            if matches_u && (end == chars.len() || !chars[end].is_ascii_alphanumeric()) {
+                return Some(end);
+            }
+        }
+    }
+    None
 }
 
 fn try_match_mac(chars: &[char], pos: usize) -> Option<usize> {
@@ -614,15 +688,24 @@ fn try_match_ipv6(chars: &[char], pos: usize) -> Option<usize> {
     Some(cur)
 }
 
-pub fn compute_row_highlights(chars: &[char]) -> Vec<Option<Color32>> {
+pub fn compute_row_highlights(
+    chars: &[char],
+    cfg: &crate::profile::HighlightSettings,
+) -> Vec<Option<Color32>> {
     let mut out = vec![None; chars.len()];
-    let col_err = Color32::from_rgb(248, 113, 113);
-    let col_warn = Color32::from_rgb(251, 191, 36);
-    let col_ok = Color32::from_rgb(74, 222, 128);
-    let col_ipv4 = Color32::from_rgb(56, 189, 248);
-    let col_ipv6 = Color32::from_rgb(167, 139, 250);
-    let col_mac = Color32::from_rgb(244, 114, 182);
-    let col_url = Color32::from_rgb(96, 165, 250);
+    if !cfg.enabled {
+        return out;
+    }
+    let to_col = |rgb: [u8; 3]| Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+    let col_err = to_col(cfg.errors_color);
+    let col_warn = to_col(cfg.warnings_color);
+    let col_ok = to_col(cfg.ok_color);
+    let col_ipv4 = to_col(cfg.ipv4_color);
+    let col_ipv6 = to_col(cfg.ipv6_color);
+    let col_mac = to_col(cfg.mac_color);
+    let col_url = to_col(cfg.url_color);
+    let col_pf = to_col(cfg.paths_flags_color);
+    let col_num = to_col(cfg.numbers_units_color);
 
     let mut i = 0usize;
     while i < chars.len() {
@@ -633,7 +716,8 @@ pub fn compute_row_highlights(chars: &[char]) -> Vec<Option<Color32>> {
         }
 
         // 1. URL (http:// or https://)
-        if (c == 'h' || c == 'H')
+        if cfg.url_enabled
+            && (c == 'h' || c == 'H')
             && (match_ascii_ci_prefix(chars, i, "https://")
                 || match_ascii_ci_prefix(chars, i, "http://"))
         {
@@ -650,7 +734,7 @@ pub fn compute_row_highlights(chars: &[char]) -> Vec<Option<Color32>> {
         }
 
         // 2. MAC address
-        if c.is_ascii_hexdigit() {
+        if cfg.mac_enabled && c.is_ascii_hexdigit() {
             if let Some(end) = try_match_mac(chars, i) {
                 out[i..end].fill(Some(col_mac));
                 i = end;
@@ -659,7 +743,7 @@ pub fn compute_row_highlights(chars: &[char]) -> Vec<Option<Color32>> {
         }
 
         // 3. IPv4
-        if c.is_ascii_digit() {
+        if cfg.ipv4_enabled && c.is_ascii_digit() {
             if let Some(end) = try_match_ipv4(chars, i) {
                 out[i..end].fill(Some(col_ipv4));
                 i = end;
@@ -668,7 +752,7 @@ pub fn compute_row_highlights(chars: &[char]) -> Vec<Option<Color32>> {
         }
 
         // 4. IPv6
-        if c.is_ascii_hexdigit() || c == ':' {
+        if cfg.ipv6_enabled && (c.is_ascii_hexdigit() || c == ':') {
             if let Some(end) = try_match_ipv6(chars, i) {
                 out[i..end].fill(Some(col_ipv6));
                 i = end;
@@ -676,50 +760,26 @@ pub fn compute_row_highlights(chars: &[char]) -> Vec<Option<Color32>> {
             }
         }
 
-        // 5. Semantic keywords (errors / warnings / ok)
+        // 5. Semantic keywords (errors / warnings / ok from settings)
         let mut matched_kw: Option<(usize, Color32)> = None;
-        for kw in [
-            "NO SPACE LEFT",
-            "100% PACKET LOSS",
-            "ERROR",
-            "ERR",
-            "FAILED",
-            "FAIL",
-            "FATAL",
-            "CRITICAL",
-            "PANIC",
-            "DENIED",
-            "REFUSED",
-            "UNREACHABLE",
-            "TIMEOUT",
-            "DOWN",
-            "LOST",
-        ] {
-            if let Some(end) = match_ascii_ci(chars, i, kw) {
-                matched_kw = Some((end, col_err));
-                break;
+        if cfg.errors_enabled {
+            for kw in cfg.errors_keywords.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                if let Some(end) = match_ascii_ci(chars, i, kw) {
+                    matched_kw = Some((end, col_err));
+                    break;
+                }
             }
         }
-        if matched_kw.is_none() {
-            for kw in ["WARNING", "WARN", "RETRY", "DEPRECATED", "EXPIRED", "UNKNOWN"] {
+        if matched_kw.is_none() && cfg.warnings_enabled {
+            for kw in cfg.warnings_keywords.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
                 if let Some(end) = match_ascii_ci(chars, i, kw) {
                     matched_kw = Some((end, col_warn));
                     break;
                 }
             }
         }
-        if matched_kw.is_none() {
-            for kw in [
-                "0% PACKET LOSS",
-                "OK",
-                "UP",
-                "ACTIVE",
-                "RUNNING",
-                "CONNECTED",
-                "ESTABLISHED",
-                "SUCCESS",
-                "PASSED",
-            ] {
+        if matched_kw.is_none() && cfg.ok_enabled {
+            for kw in cfg.ok_keywords.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
                 if let Some(end) = match_ascii_ci(chars, i, kw) {
                     matched_kw = Some((end, col_ok));
                     break;
@@ -730,6 +790,24 @@ pub fn compute_row_highlights(chars: &[char]) -> Vec<Option<Color32>> {
             out[i..end].fill(Some(col));
             i = end;
             continue;
+        }
+
+        // 6. Paths & CLI flags
+        if cfg.paths_flags_enabled && (c == '/' || c == '-') {
+            if let Some(end) = try_match_path_or_flag(chars, i) {
+                out[i..end].fill(Some(col_pf));
+                i = end;
+                continue;
+            }
+        }
+
+        // 7. Numbers with units (ms, MiB, %)
+        if cfg.numbers_units_enabled && c.is_ascii_digit() {
+            if let Some(end) = try_match_number_unit(chars, i) {
+                out[i..end].fill(Some(col_num));
+                i = end;
+                continue;
+            }
         }
 
         i += 1;

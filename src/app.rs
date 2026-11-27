@@ -1,8 +1,8 @@
 // === START: [2026-11-27] Обновлённый UI: единая верхняя панель, PureBlack тема, масштаб UI, настройки тем/шрифтов, без сетки в mc, Finder/DragDrop SFTP ===
 // === START: [2026-11-27] Подключение chrono, HashSet и полей для улучшенного SFTP и UI-шрифта ===
 use crate::profile::{
-    resolve_from_ssh_config, uuid_simple, AuthType, Profile, ProfileStore, SavedSplitNode,
-    SavedTab, TerminalTheme,
+    resolve_from_ssh_config, uuid_simple, AuthType, HighlightSettings, Profile, ProfileStore,
+    SavedSplitNode, SavedTab, TerminalTheme,
 };
 use crate::session::{RemoteFileEntry, Session};
 use crate::terminal::{compute_row_highlights, get_theme_palette, vt_color_to_egui};
@@ -19,6 +19,7 @@ use std::collections::HashSet;
 #[derive(PartialEq, Eq)]
 pub enum SettingsTab {
     Appearance,
+    Highlight,
     Profiles,
 }
 
@@ -1655,11 +1656,20 @@ impl eframe::App for SshApp {
                             if ui
                                 .selectable_label(
                                     self.settings_tab == SettingsTab::Appearance,
-                                    "🎨 Внешний вид, масштаб и шрифты",
+                                    "🎨 Внешний вид и уведомления",
                                 )
                                 .clicked()
                             {
                                 self.settings_tab = SettingsTab::Appearance;
+                            }
+                            if ui
+                                .selectable_label(
+                                    self.settings_tab == SettingsTab::Highlight,
+                                    "🖍 Подсветка",
+                                )
+                                .clicked()
+                            {
+                                self.settings_tab = SettingsTab::Highlight;
                             }
                             if ui
                                 .selectable_label(
@@ -1853,21 +1863,97 @@ impl eframe::App for SshApp {
                                             let _ = self.profile_store.save();
                                         }
                                         ui.end_row();
-// === END: [2026-11-27] Расширенные настройки уведомлений (строки, длительность, пауза, исключения, ошибки) ===
-                                        ui.label("Семантическая подсветка:");
-                                        if ui
-                                            .checkbox(
-                                                &mut self.profile_store.highlight_terminal_syntax,
-                                                "🎨 Подсветка IP, MAC, URL, ошибок и статусов",
-                                            )
-                                            .changed()
-                                        {
-                                            let _ = self.profile_store.save();
-                                        }
-                                        ui.end_row();
                                     });
 // === END: [2026-11-27] Настройка восстановления вкладок при открытии программы ===
                             }
+// === START: [2026-11-27] Вкладка настроек семантической подсветки ===
+                            SettingsTab::Highlight => {
+                                let hs = &mut self.profile_store.highlight_settings;
+                                let mut changed = false;
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .checkbox(&mut hs.enabled, "Включить семантическую подсветку (вне mc/vim)")
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                    if ui.button("↺ Сбросить по умолчанию").clicked() {
+                                        *hs = HighlightSettings::default();
+                                        changed = true;
+                                    }
+                                });
+                                ui.separator();
+
+                                ui.add_enabled_ui(hs.enabled, |ui| {
+                                    egui::Grid::new("highlight_settings_grid")
+                                        .num_columns(3)
+                                        .spacing([10.0, 6.0])
+                                        .show(ui, |ui| {
+                                            fn row_toggle(
+                                                ui: &mut egui::Ui,
+                                                changed: &mut bool,
+                                                label: &str,
+                                                en: &mut bool,
+                                                col: &mut [u8; 3],
+                                            ) {
+                                                if ui.checkbox(en, label).changed() {
+                                                    *changed = true;
+                                                }
+                                                if ui.color_edit_button_srgb(col).changed() {
+                                                    *changed = true;
+                                                }
+                                            }
+
+                                            row_toggle(ui, &mut changed, "IPv4 / CIDR:", &mut hs.ipv4_enabled, &mut hs.ipv4_color);
+                                            ui.label("192.168.1.1, 10.0.0.0/24");
+                                            ui.end_row();
+
+                                            row_toggle(ui, &mut changed, "IPv6:", &mut hs.ipv6_enabled, &mut hs.ipv6_color);
+                                            ui.label("2a01:540::1, fe80::1/64");
+                                            ui.end_row();
+
+                                            row_toggle(ui, &mut changed, "MAC-адреса:", &mut hs.mac_enabled, &mut hs.mac_color);
+                                            ui.label("aa:bb:cc:dd:ee:ff, aabb.ccdd.eeff");
+                                            ui.end_row();
+
+                                            row_toggle(ui, &mut changed, "URL:", &mut hs.url_enabled, &mut hs.url_color);
+                                            ui.label("http://..., https://...");
+                                            ui.end_row();
+
+                                            row_toggle(ui, &mut changed, "Пути и флаги:", &mut hs.paths_flags_enabled, &mut hs.paths_flags_color);
+                                            ui.label("/etc/..., --flag, -rf");
+                                            ui.end_row();
+
+                                            row_toggle(ui, &mut changed, "Числа / единицы:", &mut hs.numbers_units_enabled, &mut hs.numbers_units_color);
+                                            ui.label("72ms, 19.9 MiB, 45%");
+                                            ui.end_row();
+
+                                            row_toggle(ui, &mut changed, "Ошибки:", &mut hs.errors_enabled, &mut hs.errors_color);
+                                            if ui.add(egui::TextEdit::singleline(&mut hs.errors_keywords).desired_width(240.0)).changed() {
+                                                changed = true;
+                                            }
+                                            ui.end_row();
+
+                                            row_toggle(ui, &mut changed, "Предупреждения:", &mut hs.warnings_enabled, &mut hs.warnings_color);
+                                            if ui.add(egui::TextEdit::singleline(&mut hs.warnings_keywords).desired_width(240.0)).changed() {
+                                                changed = true;
+                                            }
+                                            ui.end_row();
+
+                                            row_toggle(ui, &mut changed, "Успех / статусы:", &mut hs.ok_enabled, &mut hs.ok_color);
+                                            if ui.add(egui::TextEdit::singleline(&mut hs.ok_keywords).desired_width(240.0)).changed() {
+                                                changed = true;
+                                            }
+                                            ui.end_row();
+                                        });
+                                });
+
+                                if changed {
+                                    self.profile_store.highlight_terminal_syntax = hs.enabled;
+                                    let _ = self.profile_store.save();
+                                }
+                            }
+// === END: [2026-11-27] Вкладка настроек семантической подсветки ===
                             SettingsTab::Profiles => {
                                 ui.horizontal(|ui| {
                                     ui.label("Пользователь по умолчанию:");
@@ -2434,7 +2520,7 @@ impl eframe::App for SshApp {
                     modal_open,
                     wants_kb_elsewhere,
                     suppress_input,
-                    highlight_syntax: self.profile_store.highlight_terminal_syntax,
+                    highlight_settings: &self.profile_store.highlight_settings,
                     term_id,
                     sel_start: &mut sel_start,
                     sel_end: &mut sel_end,
@@ -2565,7 +2651,7 @@ struct PaneRenderCtx<'a> {
     modal_open: bool,
     wants_kb_elsewhere: bool,
     suppress_input: bool,
-    highlight_syntax: bool,
+    highlight_settings: &'a HighlightSettings,
     term_id: Id,
     sel_start: &'a mut Option<(usize, usize)>,
     sel_end: &'a mut Option<(usize, usize)>,
@@ -3169,7 +3255,7 @@ fn render_single_pane(
             }
 
             // 2. Затем рисуем текст и подчёркивание поверх сплошного фона
-            let row_hl = if rcx.highlight_syntax && !screen.alternate_screen() {
+            let row_hl = if rcx.highlight_settings.enabled && !screen.alternate_screen() {
                 let mut row_chars = Vec::with_capacity(cols as usize);
                 let mut has_non_space = false;
                 for c in 0..cols as usize {
@@ -3183,7 +3269,7 @@ fn render_single_pane(
                     row_chars.push(ch);
                 }
                 if has_non_space {
-                    Some(compute_row_highlights(&row_chars))
+                    Some(compute_row_highlights(&row_chars, rcx.highlight_settings))
                 } else {
                     None
                 }

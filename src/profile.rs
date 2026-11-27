@@ -223,10 +223,70 @@ pub struct ProfileStore {
     #[serde(default = "default_true")]
     pub highlight_terminal_syntax: bool,
     #[serde(default)]
+    pub highlight_settings: HighlightSettings,
+    #[serde(default)]
     pub saved_tabs: Vec<SavedTab>,
     #[serde(default)]
     pub saved_active_tab: usize,
 }
+
+// === START: [2026-11-27] Подробные настройки семантической подсветки (HighlightSettings) ===
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HighlightSettings {
+    pub enabled: bool,
+    pub ipv4_enabled: bool,
+    pub ipv4_color: [u8; 3],
+    pub ipv6_enabled: bool,
+    pub ipv6_color: [u8; 3],
+    pub mac_enabled: bool,
+    pub mac_color: [u8; 3],
+    pub url_enabled: bool,
+    pub url_color: [u8; 3],
+    pub paths_flags_enabled: bool,
+    pub paths_flags_color: [u8; 3],
+    pub numbers_units_enabled: bool,
+    pub numbers_units_color: [u8; 3],
+    pub errors_enabled: bool,
+    pub errors_color: [u8; 3],
+    pub errors_keywords: String,
+    pub warnings_enabled: bool,
+    pub warnings_color: [u8; 3],
+    pub warnings_keywords: String,
+    pub ok_enabled: bool,
+    pub ok_color: [u8; 3],
+    pub ok_keywords: String,
+}
+
+impl Default for HighlightSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            ipv4_enabled: true,
+            ipv4_color: [56, 189, 248],
+            ipv6_enabled: true,
+            ipv6_color: [167, 139, 250],
+            mac_enabled: true,
+            mac_color: [244, 114, 182],
+            url_enabled: true,
+            url_color: [96, 165, 250],
+            paths_flags_enabled: true,
+            paths_flags_color: [148, 163, 184],
+            numbers_units_enabled: true,
+            numbers_units_color: [45, 212, 191],
+            errors_enabled: true,
+            errors_color: [248, 113, 113],
+            errors_keywords: "NO SPACE LEFT,100% PACKET LOSS,ERROR,ERR,FAILED,FAIL,FATAL,CRITICAL,PANIC,DENIED,REFUSED,UNREACHABLE,TIMEOUT,DOWN,LOST".to_string(),
+            warnings_enabled: true,
+            warnings_color: [251, 191, 36],
+            warnings_keywords: "WARNING,WARN,RETRY,DEPRECATED,EXPIRED,UNKNOWN".to_string(),
+            ok_enabled: true,
+            ok_color: [74, 222, 128],
+            ok_keywords: "0% PACKET LOSS,OK,UP,ACTIVE,RUNNING,CONNECTED,ESTABLISHED,SUCCESS,PASSED".to_string(),
+        }
+    }
+}
+// === END: [2026-11-27] Подробные настройки семантической подсветки (HighlightSettings) ===
 
 pub struct NotifyConfig<'a> {
     pub output_lines: usize,
@@ -292,6 +352,7 @@ impl Default for ProfileStore {
             notify_prompt_exclude: default_notify_prompt_exclude(),
             notify_error_keywords: default_notify_error_keywords(),
             highlight_terminal_syntax: true,
+            highlight_settings: HighlightSettings::default(),
             saved_tabs: Vec::new(),
             saved_active_tab: 0,
         }
@@ -364,6 +425,7 @@ impl ProfileStore {
             notify_prompt_exclude: default_notify_prompt_exclude(),
             notify_error_keywords: default_notify_error_keywords(),
             highlight_terminal_syntax: true,
+            highlight_settings: HighlightSettings::default(),
             saved_tabs: Vec::new(),
             saved_active_tab: 0,
         };
