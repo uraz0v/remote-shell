@@ -87,7 +87,7 @@ pub enum RdpCmd {
     Resize { width: u16, height: u16 },
     LocalClipboardText(String),
     CtrlAltDel,
-    CtrlShiftEnd,
+    CtrlShiftEsc,
     Close,
 }
 
@@ -297,8 +297,8 @@ impl RdpSession {
         let _ = self.tx.send(RdpCmd::CtrlAltDel);
     }
 
-    pub fn send_ctrl_shift_end(&self) {
-        let _ = self.tx.send(RdpCmd::CtrlShiftEnd);
+    pub fn send_ctrl_shift_esc(&self) {
+        let _ = self.tx.send(RdpCmd::CtrlShiftEsc);
     }
 
     pub fn request_resize(&mut self, width: u16, height: u16) {
@@ -1117,15 +1117,17 @@ fn calc_physical_mm(w: u16, h: u16, scale_pct: u32) -> (u32, u32) {
                             }
                         }
                     }
-                    RdpCmd::CtrlShiftEnd => {
+// === START: [2026-11-27] Отправка Ctrl+Shift+Esc (0x1D + 0x2A + 0x01) ===
+                    RdpCmd::CtrlShiftEsc => {
                         let ops = [
-                            InputOp::KeyPressed(Scancode::from_u16(0x1D)),   // Left Ctrl
-                            InputOp::KeyPressed(Scancode::from_u16(0x2A)),   // Left Shift
-                            InputOp::KeyPressed(Scancode::from_u16(0xE04F)), // End
-                            InputOp::KeyReleased(Scancode::from_u16(0xE04F)),
+                            InputOp::KeyPressed(Scancode::from_u16(0x1D)), // Left Ctrl
+                            InputOp::KeyPressed(Scancode::from_u16(0x2A)), // Left Shift
+                            InputOp::KeyPressed(Scancode::from_u16(0x01)), // Esc
+                            InputOp::KeyReleased(Scancode::from_u16(0x01)),
                             InputOp::KeyReleased(Scancode::from_u16(0x2A)),
                             InputOp::KeyReleased(Scancode::from_u16(0x1D)),
                         ];
+// === END: [2026-11-27] Отправка Ctrl+Shift+Esc (0x1D + 0x2A + 0x01) ===
                         let events: Vec<_> = input_db.apply(ops).into_iter().collect();
                         if let Ok(outputs) = active_stage.process_fastpath_input(&mut image, &events) {
                             for out in outputs {

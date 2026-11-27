@@ -1032,7 +1032,7 @@ impl Session {
     pub fn rdp_mut(
         &mut self,
     ) -> Option<(
-        &Profile,
+        &mut Profile,
         &mut RdpSession,
         &mut Option<eframe::egui::TextureHandle>,
         &mut String,

@@ -80,6 +80,10 @@ pub struct Profile {
     pub rdp_ignore_cert: bool,
     #[serde(default)]
     pub rdp_credential_id: Option<String>,
+// === START: [2026-11-27] Растягивание RDP-картинки на всё окно без чёрных полей ===
+    #[serde(default)]
+    pub rdp_stretch_to_fit: bool,
+// === END: [2026-11-27] Растягивание RDP-картинки на всё окно без чёрных полей ===
 // === END: [2026-11-27] Поля RDP-профиля (протокол, домен, авторазмер, буфер обмена, папки, внешний клиент) ===
     /// Пароль для текущей сессии (не сериализуется в открытый файл)
     #[serde(skip)]
@@ -118,6 +122,7 @@ impl Default for Profile {
             rdp_redirect_devices: false,
             rdp_ignore_cert: true,
             rdp_credential_id: None,
+            rdp_stretch_to_fit: false,
             session_password: None,
         }
     }

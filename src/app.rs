@@ -2801,6 +2801,7 @@ impl eframe::App for SshApp {
 // === START: [2026-11-27] Настройки RDP и проброса папок в редакторе профиля ===
                         ui.checkbox(&mut prof.rdp_open_external, "🖥 Открывать во внешнем клиенте (Windows App / mstsc / xfreerdp)");
                         ui.checkbox(&mut prof.rdp_auto_resize, "📐 Авторазмер экрана под размер вкладки");
+                        ui.checkbox(&mut prof.rdp_stretch_to_fit, "↔ Растягивать изображение на всё окно (без чёрных полей)");
                         ui.checkbox(&mut prof.rdp_clipboard, "📋 Синхронизировать буфер обмена");
                         ui.checkbox(&mut prof.rdp_redirect_devices, "🔌 Проброс дисков и устройств");
                         ui.checkbox(&mut prof.rdp_ignore_cert, "🔓 Принимать самоподписанные сертификаты");
@@ -2913,6 +2914,7 @@ impl eframe::App for SshApp {
         let mut split_local_after: Option<bool> = None;
         let mut split_ssh_after: Option<bool> = None;
         let mut dup_ssh_after: Option<(Profile, bool)> = None;
+        let mut save_rdp_stretch_after: Option<(String, bool)> = None;
 
         if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
             // Боковая SFTP-панель для активной панели вкладки
@@ -3297,6 +3299,7 @@ impl eframe::App for SshApp {
                     split_local_req: &mut split_local_after,
                     split_ssh_req: &mut split_ssh_after,
                     dup_ssh_req: &mut dup_ssh_after,
+                    save_rdp_stretch_req: &mut save_rdp_stretch_after,
                     pending_input: &mut pending_input,
                     pending_paste: &mut pending_paste,
                     rdp_fullscreen: &mut self.rdp_fullscreen,
@@ -3403,6 +3406,12 @@ impl eframe::App for SshApp {
             self.pending_split = Some(horiz);
             self.connect_with_profile(prof);
         }
+        if let Some((prof_id, stretch)) = save_rdp_stretch_after {
+            if let Some(p) = self.profile_store.profiles.iter_mut().find(|p| p.id == prof_id) {
+                p.rdp_stretch_to_fit = stretch;
+                let _ = self.profile_store.save();
+            }
+        }
 // === END: [2026-11-27] Отрисовка Split-дерева панелей терминала и рассылка ввода (Broadcast) ===
 
 // === START: [2026-11-27] Всплывающее уведомление запуска внешнего RDP-клиента ===
@@ -3462,6 +3471,7 @@ struct PaneRenderCtx<'a> {
     split_local_req: &'a mut Option<bool>,
     split_ssh_req: &'a mut Option<bool>,
     dup_ssh_req: &'a mut Option<(Profile, bool)>,
+    save_rdp_stretch_req: &'a mut Option<(String, bool)>,
     pending_input: &'a mut Vec<u8>,
     pending_paste: &'a mut Option<String>,
     rdp_fullscreen: &'a mut bool,
@@ -4245,6 +4255,7 @@ fn render_rdp_pane(
     let mut trigger_external = false;
     let mut trigger_reconnect = false;
     let mut toggle_fullscreen = false;
+    let mut toggle_stretch = false;
     let mut ext_err: Option<String> = None;
 
     if let Some((profile, rdp, texture, user_buf, pass_buf)) = session.rdp_mut() {
@@ -4310,6 +4321,19 @@ fn render_rdp_pane(
                         {
                             trigger_reconnect = true;
                         }
+// === START: [2026-11-27] Кнопка режима масштабирования (Пропорции/Заполнить) и Ctrl+Shift+Esc ===
+                        let stretch_label = if prof_clone.rdp_stretch_to_fit {
+                            "↔ Заполнить"
+                        } else {
+                            "📐 Пропорции"
+                        };
+                        if ui
+                            .small_button(stretch_label)
+                            .on_hover_text("Переключить: сохранять пропорции или растянуть изображение на всё окно")
+                            .clicked()
+                        {
+                            toggle_stretch = true;
+                        }
                         if ui
                             .small_button("🖥 Внешний клиент")
                             .on_hover_text("Открыть во внешнем RDP-клиенте (Windows App / mstsc / xfreerdp)")
@@ -4318,12 +4342,13 @@ fn render_rdp_pane(
                             trigger_external = true;
                         }
                         if ui
-                            .small_button("⌨ Ctrl+Shift+End")
-                            .on_hover_text("Отправить Ctrl+Shift+End")
+                            .small_button("⌨ Ctrl+Shift+Esc")
+                            .on_hover_text("Отправить Ctrl+Shift+Esc (Диспетчер задач Windows)")
                             .clicked()
                         {
                             trigger_cse = true;
                         }
+// === END: [2026-11-27] Кнопка режима масштабирования (Пропорции/Заполнить) и Ctrl+Shift+Esc ===
                         if ui
                             .small_button("⌨ Ctrl+Alt+Del")
                             .on_hover_text("Отправить Ctrl+Alt+Del на удалённый стол")
@@ -4336,6 +4361,12 @@ fn render_rdp_pane(
             });
         }
 
+        if toggle_stretch {
+            profile.rdp_stretch_to_fit = !profile.rdp_stretch_to_fit;
+            rdp.profile.rdp_stretch_to_fit = profile.rdp_stretch_to_fit;
+            *rcx.save_rdp_stretch_req = Some((profile.id.clone(), profile.rdp_stretch_to_fit));
+        }
+        let stretch_to_fit = profile.rdp_stretch_to_fit;
         if toggle_fullscreen {
             *rcx.rdp_fullscreen = !*rcx.rdp_fullscreen;
             rcx.ctx
@@ -4345,7 +4376,7 @@ fn render_rdp_pane(
             rdp.send_ctrl_alt_del();
         }
         if trigger_cse {
-            rdp.send_ctrl_shift_end();
+            rdp.send_ctrl_shift_esc();
         }
         if trigger_external {
             if let Err(e) = launch_external_rdp(&prof_clone) {
@@ -4377,8 +4408,10 @@ fn render_rdp_pane(
             }
         };
 
-        // Вычисляем область отрисовки с сохранением пропорций, чтобы картинка не сжималась
-        let draw_rect = if fb_w > 0 && fb_h > 0 {
+        // Вычисляем область отрисовки: либо растягиваем на всё окно, либо сохраняем пропорции (aspect-fit)
+        let draw_rect = if stretch_to_fit {
+            canvas_rect
+        } else if fb_w > 0 && fb_h > 0 {
             let cw = canvas_rect.width().max(1.0);
             let ch = canvas_rect.height().max(1.0);
             let fw = fb_w as f32;
@@ -4644,8 +4677,8 @@ fn render_rdp_pane(
                                     if ui.small_button("🔄 Переподкл.").clicked() {
                                         rdp.reconnect(target_w, target_h);
                                     }
-                                    if ui.small_button("⌨ Ctrl+Shift+End").clicked() {
-                                        rdp.send_ctrl_shift_end();
+                                    if ui.small_button("⌨ Ctrl+Shift+Esc").clicked() {
+                                        rdp.send_ctrl_shift_esc();
                                     }
                                     if ui.small_button("⌨ Ctrl+Alt+Del").clicked() {
                                         rdp.send_ctrl_alt_del();
