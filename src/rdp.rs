@@ -819,17 +819,21 @@ async fn run_rdp_loop(
     }
 
     let (usb_tx, mut usb_rx) = mpsc::unbounded_channel::<UrbdrcEvent>();
-// === START: [2026-11-27] Подключение канала GraphicsPipelineClient (MS-RDPEGFX + OpenH264) ===
+// === START: [2026-11-27] Подключение канала GraphicsPipelineClient (MS-RDPEGFX + OpenH264) и сигнала готовности DisplayControl ===
+    let (disp_ready_tx, mut disp_ready_rx) = mpsc::unbounded_channel::<()>();
     let h264_decoder: Option<Box<dyn H264Decoder>> = OpenH264Decoder::new()
         .ok()
         .map(|d| Box::new(d) as Box<dyn H264Decoder>);
     let mut dvc = DrdynvcClient::new()
-        .with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())))
+        .with_dynamic_channel(DisplayControlClient::new(move |_| {
+            let _ = disp_ready_tx.send(());
+            Ok(Vec::new())
+        }))
         .with_dynamic_channel(GraphicsPipelineClient::new(
             Box::new(NoopGfxHandler),
             h264_decoder,
         ));
-// === END: [2026-11-27] Подключение канала GraphicsPipelineClient (MS-RDPEGFX + OpenH264) ===
+// === END: [2026-11-27] Подключение канала GraphicsPipelineClient (MS-RDPEGFX + OpenH264) и сигнала готовности DisplayControl ===
     if profile.rdp_redirect_devices {
         let sink = Arc::new(move |ev: UrbdrcEvent| {
             let _ = usb_tx.send(ev);
@@ -944,9 +948,26 @@ async fn run_rdp_loop(
 
     let (mut framed_read, mut framed_write) = split_tokio_framed(upgraded_framed);
     let mut input_db = InputDatabase::new();
+// === START: [2026-11-27] Автоотправка DisplayControl MonitorLayout после готовности канала ===
+    let mut desired_size = adjust_rdp_dimensions(init_w, init_h);
+    let mut display_control_ready = false;
 
     loop {
         tokio::select! {
+            Some(()) = disp_ready_rx.recv() => {
+                display_control_ready = true;
+                if profile.rdp_auto_resize {
+                    if let Some(Ok(frame_bytes)) = active_stage.encode_resize(
+                        u32::from(desired_size.0),
+                        u32::from(desired_size.1),
+                        Some(scale_pct),
+                        None,
+                    ) {
+                        let _ = framed_write.write_all(&frame_bytes).await;
+                    }
+                }
+            }
+// === END: [2026-11-27] Автоотправка DisplayControl MonitorLayout после готовности канала ===
             pdu_res = framed_read.read_pdu() => {
                 match pdu_res {
                     Ok((action, payload)) => {
@@ -1059,12 +1080,22 @@ async fn run_rdp_loop(
                             }
                         }
                     }
+// === START: [2026-11-27] Обновление desired_size и передача scale_pct при DisplayControl resize ===
                     RdpCmd::Resize { width, height } => {
                         let (w, h) = adjust_rdp_dimensions(width, height);
-                        if let Some(Ok(frame_bytes)) = active_stage.encode_resize(u32::from(w), u32::from(h), None, None) {
-                            let _ = framed_write.write_all(&frame_bytes).await;
+                        desired_size = (w, h);
+                        if display_control_ready {
+                            if let Some(Ok(frame_bytes)) = active_stage.encode_resize(
+                                u32::from(w),
+                                u32::from(h),
+                                Some(scale_pct),
+                                None,
+                            ) {
+                                let _ = framed_write.write_all(&frame_bytes).await;
+                            }
                         }
                     }
+// === END: [2026-11-27] Обновление desired_size и передача scale_pct при DisplayControl resize ===
                     RdpCmd::LocalClipboardText(txt) => {
                         *local_clip_text.lock().unwrap() = txt;
                         let msgs = active_stage
