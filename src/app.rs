@@ -8,9 +8,7 @@ use crate::profile::{
 };
 use crate::rdp::{egui_key_to_scancode, launch_external_rdp, RdpStatus};
 use crate::session::{RemoteFileEntry, Session};
-use crate::terminal::{
-    compute_row_highlights, get_theme_palette, set_global_scrollback, vt_color_to_egui,
-};
+use crate::terminal::{get_theme_palette, set_global_scrollback, vt_color_to_egui};
 use chrono::{DateTime, Local};
 use eframe::egui::{
     self,
@@ -3443,7 +3441,7 @@ impl eframe::App for SshApp {
         let repaint_ms = if recently_active_output || has_input_events || modal_open {
             25
         } else {
-            350
+            1000
         };
         ctx.request_repaint_after(std::time::Duration::from_millis(repaint_ms));
 // === END: [2026-11-27] Адаптивный repaint (25 мс при активности, 350 мс в простое) для экономии CPU и ОЗУ ===
@@ -3612,7 +3610,7 @@ fn render_single_pane(
         BroadcastMode::Selected => broadcast_targets.contains(&active_pane),
     };
 
-    let mut term_rect = pane_rect;
+    let term_rect;
     if total_panes > 1 {
         let header_h = 22.0f32;
         let header_rect = Rect::from_min_max(
@@ -3717,6 +3715,7 @@ fn render_single_pane(
         render_rdp_pane(ui, session, pane_idx, is_active, term_rect, rcx);
         return;
     }
+    session.terminal.set_repaint_ctx(rcx.ctx);
 // === END: [2026-11-27] Рендер встроенной RDP-панели ===
 
     let font_id = FontId::monospace(rcx.font_size);
@@ -4027,6 +4026,19 @@ fn render_single_pane(
             None
         };
 
+        let cached_hl = if rcx.highlight_settings.enabled && !is_alt_screen {
+            Some(session.terminal.get_or_compute_highlights(
+                screen,
+                rows,
+                cols,
+                scrollback_offset,
+                rcx.highlight_settings,
+            ))
+        } else {
+            None
+        };
+        let mut run_text = String::with_capacity(cols as usize);
+
         for r in 0..rows as usize {
             let y = term_rect.min.y + (r as f32) * line_h;
             let y_min = y.floor();
@@ -4081,28 +4093,15 @@ fn render_single_pane(
                 }
             }
 
-            // 2. Затем рисуем текст и подчёркивание поверх сплошного фона
-            let row_hl = if rcx.highlight_settings.enabled && !screen.alternate_screen() {
-                let mut row_chars = Vec::with_capacity(cols as usize);
-                let mut has_non_space = false;
-                for c in 0..cols as usize {
-                    let ch = screen
-                        .cell(r as u16, c as u16)
-                        .and_then(|cell| cell.contents().chars().next())
-                        .unwrap_or(' ');
-                    if ch != ' ' {
-                        has_non_space = true;
-                    }
-                    row_chars.push(ch);
-                }
-                if has_non_space {
-                    Some(compute_row_highlights(&row_chars, rcx.highlight_settings))
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
+// === START: [2026-11-27] Пакетный (run-length) рендер текста терминала и чтение из кеша подсветки ===
+            let row_hl = cached_hl
+                .as_ref()
+                .and_then(|v| v.get(r))
+                .and_then(|o| o.as_ref());
+
+            run_text.clear();
+            let mut run_text_start_col: usize = 0;
+            let mut run_text_fg = palette.fg;
 
             for c in 0..cols as usize {
                 let x = term_rect.min.x + (c as f32) * char_w;
@@ -4113,7 +4112,7 @@ fn render_single_pane(
                     if cell.inverse() {
                         std::mem::swap(&mut fg, &mut bg);
                     } else if matches!(cell.fgcolor(), vt100::Color::Default) {
-                        if let Some(hl_vec) = &row_hl {
+                        if let Some(hl_vec) = row_hl {
                             if let Some(hl_col) = hl_vec.get(c).and_then(|v| *v) {
                                 fg = hl_col;
                             }
@@ -4127,14 +4126,50 @@ fn render_single_pane(
                     }
 
                     let text = cell.contents();
-                    if !text.is_empty() && text != " " {
-                        painter.text(
-                            Pos2::new(x, y + line_h * 0.05),
-                            egui::Align2::LEFT_TOP,
-                            text,
-                            font_id.clone(),
-                            fg,
-                        );
+                    let is_ascii_run = !is_cursor
+                        && text.len() == 1
+                        && text.as_bytes()[0].is_ascii_graphic();
+
+                    if is_ascii_run {
+                        if !run_text.is_empty() && run_text_fg == fg {
+                            run_text.push(text.as_bytes()[0] as char);
+                        } else {
+                            if !run_text.is_empty() {
+                                let rx = term_rect.min.x + (run_text_start_col as f32) * char_w;
+                                painter.text(
+                                    Pos2::new(rx, y + line_h * 0.05),
+                                    egui::Align2::LEFT_TOP,
+                                    &run_text,
+                                    font_id.clone(),
+                                    run_text_fg,
+                                );
+                                run_text.clear();
+                            }
+                            run_text_start_col = c;
+                            run_text_fg = fg;
+                            run_text.push(text.as_bytes()[0] as char);
+                        }
+                    } else {
+                        if !run_text.is_empty() {
+                            let rx = term_rect.min.x + (run_text_start_col as f32) * char_w;
+                            painter.text(
+                                Pos2::new(rx, y + line_h * 0.05),
+                                egui::Align2::LEFT_TOP,
+                                &run_text,
+                                font_id.clone(),
+                                run_text_fg,
+                            );
+                            run_text.clear();
+                        }
+                        if !text.is_empty() && text != " " {
+                            painter.text(
+                                Pos2::new(x, y + line_h * 0.05),
+                                egui::Align2::LEFT_TOP,
+                                text,
+                                font_id.clone(),
+                                fg,
+                            );
+                        }
                     }
 
                     if cell.underline() {
@@ -4146,8 +4181,30 @@ fn render_single_pane(
                             Stroke::new(1.0_f32, fg),
                         );
                     }
+                } else if !run_text.is_empty() {
+                    let rx = term_rect.min.x + (run_text_start_col as f32) * char_w;
+                    painter.text(
+                        Pos2::new(rx, y + line_h * 0.05),
+                        egui::Align2::LEFT_TOP,
+                        &run_text,
+                        font_id.clone(),
+                        run_text_fg,
+                    );
+                    run_text.clear();
                 }
             }
+            if !run_text.is_empty() {
+                let rx = term_rect.min.x + (run_text_start_col as f32) * char_w;
+                painter.text(
+                    Pos2::new(rx, y + line_h * 0.05),
+                    egui::Align2::LEFT_TOP,
+                    &run_text,
+                    font_id.clone(),
+                    run_text_fg,
+                );
+                run_text.clear();
+            }
+// === END: [2026-11-27] Пакетный (run-length) рендер текста терминала и чтение из кеша подсветки ===
         }
         if scrollback_offset > 0 {
             let badge_text = format!("↑ {}", scrollback_offset);
@@ -4393,48 +4450,12 @@ fn render_rdp_pane(
         }
         rdp.tick(is_active && !rcx.modal_open);
 
-// === START: [2026-11-27] Частичное обновление OpenGL-текстуры (set_partial) по dirty_rect ===
-        let tex_size_opt = texture.as_ref().map(|t| t.size());
-        let (fb_w, fb_h, new_img) = {
+// === START: [2026-11-27] Zero-buffer обновление OpenGL-текстуры (full_frame + patches) ===
+        let (fb_w, fb_h, full_frame, patches) = {
             let mut fb = rdp.frame.lock().unwrap();
-            let fw = fb.width as usize;
-            let fh = fb.height as usize;
-            let tex_matches_size = tex_size_opt == Some([fw, fh]);
-            if fb.dirty && fw > 0 && fh > 0 && fb.rgba.len() == fw * fh * 4 {
-                let patch_opt = if tex_matches_size {
-                    fb.dirty_rect.and_then(|[l, t, r, b]| {
-                        let (l, t, r, b) = (l as usize, t as usize, r as usize, b as usize);
-                        if l <= r && r < fw && t <= b && b < fh {
-                            Some((l, t, r, b))
-                        } else {
-                            None
-                        }
-                    })
-                } else {
-                    None
-                };
-                fb.dirty = false;
-                fb.dirty_rect = None;
-                if let Some((l, t, r, b)) = patch_opt {
-                    let pw = r - l + 1;
-                    let ph = b - t + 1;
-                    let stride = fw * 4;
-                    let row_off = l * 4;
-                    let row_bytes = pw * 4;
-                    let mut patch = Vec::with_capacity(pw * ph * 4);
-                    for y in t..=b {
-                        let start = y * stride + row_off;
-                        patch.extend_from_slice(&fb.rgba[start..start + row_bytes]);
-                    }
-                    let img = egui::ColorImage::from_rgba_unmultiplied([pw, ph], &patch);
-                    (fb.width, fb.height, Some((Some([l, t]), img)))
-                } else {
-                    let img = egui::ColorImage::from_rgba_unmultiplied([fw, fh], &fb.rgba);
-                    (fb.width, fb.height, Some((None, img)))
-                }
-            } else {
-                (fb.width, fb.height, None)
-            }
+            let ff = fb.full_frame.take();
+            let ps = std::mem::take(&mut fb.patches);
+            (fb.width, fb.height, ff, ps)
         };
 
         // Вычисляем область отрисовки: либо растягиваем на всё окно, либо сохраняем пропорции (aspect-fit)
@@ -4461,22 +4482,30 @@ fn render_rdp_pane(
             egui::TextureOptions::LINEAR
         };
 
-        if let Some((pos_opt, img)) = new_img {
+        if let Some((_, _, full_img)) = full_frame {
             if let Some(tex) = texture.as_mut() {
-                if let Some(pos) = pos_opt {
-                    tex.set_partial(pos, img, tex_opts);
-                } else {
-                    tex.set(img, tex_opts);
-                }
+                tex.set(full_img, tex_opts);
             } else {
                 *texture = Some(ui.ctx().load_texture(
                     format!("rdp_tex_{pane_idx}"),
-                    img,
+                    full_img,
                     tex_opts,
                 ));
             }
         }
-// === END: [2026-11-27] Частичное обновление OpenGL-текстуры (set_partial) по dirty_rect ===
+        if !patches.is_empty() {
+            if let Some(tex) = texture.as_mut() {
+                let ts = tex.size();
+                if ts == [fb_w as usize, fb_h as usize] {
+                    for (pos, patch) in patches {
+                        if pos[0] + patch.width() <= ts[0] && pos[1] + patch.height() <= ts[1] {
+                            tex.set_partial(pos, patch, tex_opts);
+                        }
+                    }
+                }
+            }
+        }
+// === END: [2026-11-27] Zero-buffer обновление OpenGL-текстуры (full_frame + patches) ===
 
         ui.painter().rect_filled(canvas_rect, 0.0, Color32::BLACK);
 

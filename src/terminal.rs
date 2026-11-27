@@ -144,6 +144,25 @@ fn now_millis() -> u64 {
         .unwrap_or(0)
 }
 
+// === START: [2026-11-27] Кеш семантической подсветки и прямое пробуждение UI из SharedTerminal ===
+#[derive(Default)]
+struct HighlightCache {
+    seq: u64,
+    scrollback: usize,
+    cols: u16,
+    rows: u16,
+    settings_sig: u64,
+    rows_hl: Arc<Vec<Option<Vec<Option<Color32>>>>>,
+}
+
+fn highlight_settings_sig(cfg: &crate::profile::HighlightSettings) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    cfg.hash(&mut hasher);
+    hasher.finish()
+}
+// === END: [2026-11-27] Кеш семантической подсветки и прямое пробуждение UI из SharedTerminal ===
+
 #[derive(Clone)]
 pub struct SharedTerminal {
     pub parser: Arc<Mutex<Parser>>,
@@ -151,6 +170,8 @@ pub struct SharedTerminal {
     output_seq: Arc<AtomicU64>,
     last_output_ms: Arc<AtomicU64>,
     progress: Arc<Mutex<Option<(f32, Instant)>>>,
+    repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
+    hl_cache: Arc<Mutex<HighlightCache>>,
 }
 
 impl SharedTerminal {
@@ -162,7 +183,72 @@ impl SharedTerminal {
             output_seq: Arc::new(AtomicU64::new(0)),
             last_output_ms: Arc::new(AtomicU64::new(now_millis())),
             progress: Arc::new(Mutex::new(None)),
+            repaint_ctx: Arc::new(Mutex::new(None)),
+            hl_cache: Arc::new(Mutex::new(HighlightCache::default())),
         }
+    }
+
+    pub fn set_repaint_ctx(&self, ctx: &egui::Context) {
+        if let Ok(mut guard) = self.repaint_ctx.try_lock() {
+            if guard.is_none() {
+                *guard = Some(ctx.clone());
+            }
+        }
+    }
+
+    pub fn get_or_compute_highlights(
+        &self,
+        screen: &vt100::Screen,
+        rows: u16,
+        cols: u16,
+        scrollback: usize,
+        cfg: &crate::profile::HighlightSettings,
+    ) -> Arc<Vec<Option<Vec<Option<Color32>>>>> {
+        let seq = self.output_seq();
+        let sig = highlight_settings_sig(cfg);
+        if let Ok(cache) = self.hl_cache.lock() {
+            if cache.seq == seq
+                && cache.scrollback == scrollback
+                && cache.cols == cols
+                && cache.rows == rows
+                && cache.settings_sig == sig
+                && cache.rows_hl.len() == rows as usize
+            {
+                return Arc::clone(&cache.rows_hl);
+            }
+        }
+
+        let mut rows_hl = Vec::with_capacity(rows as usize);
+        let mut row_chars = Vec::with_capacity(cols as usize);
+        for r in 0..rows {
+            row_chars.clear();
+            let mut has_non_space = false;
+            for c in 0..cols {
+                let ch = screen
+                    .cell(r, c)
+                    .and_then(|cell| cell.contents().chars().next())
+                    .unwrap_or(' ');
+                if ch != ' ' {
+                    has_non_space = true;
+                }
+                row_chars.push(ch);
+            }
+            if has_non_space {
+                rows_hl.push(Some(compute_row_highlights(&row_chars, cfg)));
+            } else {
+                rows_hl.push(None);
+            }
+        }
+        let arc_rows = Arc::new(rows_hl);
+        if let Ok(mut cache) = self.hl_cache.lock() {
+            cache.seq = seq;
+            cache.scrollback = scrollback;
+            cache.cols = cols;
+            cache.rows = rows;
+            cache.settings_sig = sig;
+            cache.rows_hl = Arc::clone(&arc_rows);
+        }
+        arc_rows
     }
 
 // === START: [2026-11-27] Поддержка ответов на ANSI-запросы терминала (DSR ESC[6n, ESC[5n, DA ESC[c) для MikroTik RouterOS ===
@@ -237,6 +323,14 @@ impl SharedTerminal {
         if let Some(p_update) = parse_terminal_progress(bytes) {
             if let Ok(mut pr) = self.progress.lock() {
                 *pr = p_update.map(|v| (v, Instant::now()));
+            }
+        }
+
+        if !bytes.is_empty() {
+            if let Ok(ctx_guard) = self.repaint_ctx.try_lock() {
+                if let Some(ctx) = ctx_guard.as_ref() {
+                    ctx.request_repaint();
+                }
             }
         }
 

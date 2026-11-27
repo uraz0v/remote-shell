@@ -72,12 +72,12 @@ pub enum RdpStatus {
     Closed,
 }
 
+// === START: [2026-11-27] Zero-buffer очередь патчей/кадров RDP и поддержка картинок в буфере обмена ===
 pub struct RdpFrameBuffer {
     pub width: u16,
     pub height: u16,
-    pub rgba: Vec<u8>,
-    pub dirty: bool,
-    pub dirty_rect: Option<[u16; 4]>,
+    pub full_frame: Option<(u16, u16, egui::ColorImage)>,
+    pub patches: Vec<([usize; 2], egui::ColorImage)>,
 }
 
 impl RdpFrameBuffer {
@@ -85,9 +85,8 @@ impl RdpFrameBuffer {
         Self {
             width,
             height,
-            rgba: vec![0; (width as usize) * (height as usize) * 4],
-            dirty: false,
-            dirty_rect: None,
+            full_frame: None,
+            patches: Vec::new(),
         }
     }
 }
@@ -96,10 +95,12 @@ pub enum RdpCmd {
     Ops(Vec<InputOp>),
     Resize { width: u16, height: u16 },
     LocalClipboardText(String),
+    LocalClipboardImage(Vec<u8>),
     CtrlAltDel,
     CtrlShiftEsc,
     Close,
 }
+// === END: [2026-11-27] Zero-buffer очередь патчей/кадров RDP и поддержка картинок в буфере обмена ===
 
 pub struct RdpSession {
     pub profile: Profile,
@@ -111,6 +112,7 @@ pub struct RdpSession {
     pending_resize: Option<((u16, u16), Instant)>,
     last_clipboard_check: Instant,
     last_clipboard_text: String,
+    last_clipboard_img_sig: u64,
     repaint_ctx: Option<egui::Context>,
 }
 
@@ -179,6 +181,7 @@ impl RdpSession {
             pending_resize: None,
             last_clipboard_check: Instant::now(),
             last_clipboard_text: String::new(),
+            last_clipboard_img_sig: 0,
             repaint_ctx,
         }
     }
@@ -205,6 +208,7 @@ impl RdpSession {
             pending_resize: None,
             last_clipboard_check: Instant::now(),
             last_clipboard_text: String::new(),
+            last_clipboard_img_sig: 0,
             repaint_ctx,
         }
     }
@@ -224,6 +228,7 @@ impl RdpSession {
             pending_resize: None,
             last_clipboard_check: Instant::now(),
             last_clipboard_text: String::new(),
+            last_clipboard_img_sig: 0,
             repaint_ctx,
         }
     }
@@ -361,6 +366,14 @@ impl RdpSession {
                         self.last_clipboard_text = txt.clone();
                         let _ = self.tx.send(RdpCmd::LocalClipboardText(txt));
                     }
+                } else if let Ok(img) = cb.get_image() {
+                    let sig = fast_img_sig(img.width, img.height, &img.bytes);
+                    if sig != self.last_clipboard_img_sig && sig != 0 {
+                        self.last_clipboard_img_sig = sig;
+                        if let Some(dib) = encode_rgba_to_dib(img.width, img.height, &img.bytes) {
+                            let _ = self.tx.send(RdpCmd::LocalClipboardImage(dib));
+                        }
+                    }
                 }
             }
         }
@@ -491,23 +504,139 @@ async fn connect_tcp_ipv4_first(host: &str, port: u16) -> Result<TcpStream, Stri
     Err(format!("Не удалось подключиться к {host}:{port}: {last_err}"))
 }
 
-// === Буфер обмена (CLIPRDR поверх arboard) ===
+// === START: [2026-11-27] Буфер обмена (CLIPRDR поверх arboard: текст и изображения CF_DIB) ===
+fn fast_img_sig(w: usize, h: usize, bytes: &[u8]) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    if w == 0 || h == 0 || bytes.is_empty() {
+        return 0;
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    w.hash(&mut hasher);
+    h.hash(&mut hasher);
+    bytes.len().hash(&mut hasher);
+    let step = (bytes.len() / 64).max(1);
+    for &b in bytes.iter().step_by(step) {
+        b.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn encode_rgba_to_dib(w: usize, h: usize, rgba: &[u8]) -> Option<Vec<u8>> {
+    if w == 0 || h == 0 || rgba.len() < w * h * 4 || w > 8192 || h > 8192 {
+        return None;
+    }
+    let img_bytes = w * h * 4;
+    let mut dib = Vec::with_capacity(40 + img_bytes);
+    dib.extend_from_slice(&40u32.to_le_bytes()); // biSize
+    dib.extend_from_slice(&(w as i32).to_le_bytes()); // biWidth
+    dib.extend_from_slice(&(h as i32).to_le_bytes()); // biHeight (>0 = bottom-up)
+    dib.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    dib.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biCompression = BI_RGB
+    dib.extend_from_slice(&(img_bytes as u32).to_le_bytes()); // biSizeImage
+    dib.extend_from_slice(&0i32.to_le_bytes());
+    dib.extend_from_slice(&0i32.to_le_bytes());
+    dib.extend_from_slice(&0u32.to_le_bytes());
+    dib.extend_from_slice(&0u32.to_le_bytes());
+
+    let stride = w * 4;
+    for y in (0..h).rev() {
+        let row = &rgba[y * stride..(y + 1) * stride];
+        for px in row.chunks_exact(4) {
+            dib.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+        }
+    }
+    Some(dib)
+}
+
+fn decode_dib_to_rgba(dib: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
+    if dib.len() < 40 {
+        return None;
+    }
+    let bi_size = u32::from_le_bytes(dib[0..4].try_into().ok()?) as usize;
+    if bi_size < 40 || bi_size > dib.len() {
+        return None;
+    }
+    let w_raw = i32::from_le_bytes(dib[4..8].try_into().ok()?);
+    let h_raw = i32::from_le_bytes(dib[8..12].try_into().ok()?);
+    if w_raw <= 0 || h_raw == 0 || w_raw > 8192 || h_raw.abs() > 8192 {
+        return None;
+    }
+    let w = w_raw as usize;
+    let top_down = h_raw < 0;
+    let h = h_raw.unsigned_abs() as usize;
+    let bpp = u16::from_le_bytes(dib[14..16].try_into().ok()?);
+    let comp = u32::from_le_bytes(dib[16..20].try_into().ok()?);
+    let clr_used = u32::from_le_bytes(dib[32..36].try_into().ok()?) as usize;
+    let bitfields_extra = if comp == 3 && bi_size == 40 { 12 } else { 0 };
+    let px_off = bi_size + bitfields_extra + clr_used * 4;
+    if px_off >= dib.len() || (comp != 0 && comp != 3) {
+        return None;
+    }
+    let pixels = &dib[px_off..];
+    let mut rgba = vec![0u8; w * h * 4];
+    match bpp {
+        32 => {
+            let row_stride = w * 4;
+            if pixels.len() < row_stride * h {
+                return None;
+            }
+            for row in 0..h {
+                let src_y = if top_down { row } else { h - 1 - row };
+                let src = &pixels[src_y * row_stride..(src_y + 1) * row_stride];
+                let dst = &mut rgba[row * row_stride..(row + 1) * row_stride];
+                for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = if comp == 0 && s[3] == 0 { 255 } else { s[3] };
+                }
+            }
+        }
+        24 => {
+            let row_stride = (w * 3 + 3) & !3;
+            if pixels.len() < row_stride * h {
+                return None;
+            }
+            for row in 0..h {
+                let src_y = if top_down { row } else { h - 1 - row };
+                let src = &pixels[src_y * row_stride..src_y * row_stride + w * 3];
+                let dst = &mut rgba[row * w * 4..(row + 1) * w * 4];
+                for (s, d) in src.chunks_exact(3).zip(dst.chunks_exact_mut(4)) {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = 255;
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some((w, h, rgba))
+}
+
 #[derive(Debug)]
 struct ArboardCliprdrBackend {
     tx: mpsc::UnboundedSender<ClipboardMessage>,
     local_text: Arc<Mutex<String>>,
+    local_image_dib: Arc<Mutex<Option<Vec<u8>>>>,
     temp_dir: String,
-    remote_has_unicode: bool,
+    remote_requested_fmt: Option<ClipboardFormatId>,
 }
 
 impl ArboardCliprdrBackend {
-    fn new(tx: mpsc::UnboundedSender<ClipboardMessage>, local_text: Arc<Mutex<String>>) -> Self {
+    fn new(
+        tx: mpsc::UnboundedSender<ClipboardMessage>,
+        local_text: Arc<Mutex<String>>,
+        local_image_dib: Arc<Mutex<Option<Vec<u8>>>>,
+    ) -> Self {
         let temp_dir = std::env::temp_dir().to_string_lossy().to_string();
         Self {
             tx,
             local_text,
+            local_image_dib,
             temp_dir,
-            remote_has_unicode: false,
+            remote_requested_fmt: None,
         }
     }
 }
@@ -532,6 +661,14 @@ impl CliprdrBackend for ArboardCliprdrBackend {
                     *self.local_text.lock().unwrap() = txt;
                     let formats = vec![ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)];
                     let _ = self.tx.send(ClipboardMessage::SendInitiateCopy(formats));
+                    return;
+                }
+            }
+            if let Ok(img) = cb.get_image() {
+                if let Some(dib) = encode_rgba_to_dib(img.width, img.height, &img.bytes) {
+                    *self.local_image_dib.lock().unwrap() = Some(dib);
+                    let formats = vec![ClipboardFormat::new(ClipboardFormatId::CF_DIB)];
+                    let _ = self.tx.send(ClipboardMessage::SendInitiateCopy(formats));
                 }
             }
         }
@@ -540,13 +677,24 @@ impl CliprdrBackend for ArboardCliprdrBackend {
     fn on_process_negotiated_capabilities(&mut self, _caps: ClipboardGeneralCapabilityFlags) {}
 
     fn on_remote_copy(&mut self, available_formats: &[ClipboardFormat]) {
-        self.remote_has_unicode = available_formats
+        if available_formats
             .iter()
-            .any(|f| f.id == ClipboardFormatId::CF_UNICODETEXT);
-        if self.remote_has_unicode {
+            .any(|f| f.id == ClipboardFormatId::CF_UNICODETEXT)
+        {
+            self.remote_requested_fmt = Some(ClipboardFormatId::CF_UNICODETEXT);
             let _ = self
                 .tx
                 .send(ClipboardMessage::SendInitiatePaste(ClipboardFormatId::CF_UNICODETEXT));
+        } else if available_formats
+            .iter()
+            .any(|f| f.id == ClipboardFormatId::CF_DIB)
+        {
+            self.remote_requested_fmt = Some(ClipboardFormatId::CF_DIB);
+            let _ = self
+                .tx
+                .send(ClipboardMessage::SendInitiatePaste(ClipboardFormatId::CF_DIB));
+        } else {
+            self.remote_requested_fmt = None;
         }
     }
 
@@ -560,6 +708,15 @@ impl CliprdrBackend for ArboardCliprdrBackend {
             bytes.extend_from_slice(&[0u8, 0u8]);
             let resp = OwnedFormatDataResponse::new_data(bytes);
             let _ = self.tx.send(ClipboardMessage::SendFormatData(resp));
+        } else if request.format == ClipboardFormatId::CF_DIB {
+            if let Some(dib) = self.local_image_dib.lock().unwrap().clone() {
+                let resp = OwnedFormatDataResponse::new_data(dib);
+                let _ = self.tx.send(ClipboardMessage::SendFormatData(resp));
+            } else {
+                let _ = self
+                    .tx
+                    .send(ClipboardMessage::SendFormatData(OwnedFormatDataResponse::new_error()));
+            }
         } else {
             let _ = self
                 .tx
@@ -572,6 +729,18 @@ impl CliprdrBackend for ArboardCliprdrBackend {
             return;
         }
         let data = response.data();
+        if self.remote_requested_fmt == Some(ClipboardFormatId::CF_DIB) {
+            if let Some((width, height, rgba)) = decode_dib_to_rgba(data) {
+                if let Ok(mut cb) = arboard::Clipboard::new() {
+                    let _ = cb.set_image(arboard::ImageData {
+                        width,
+                        height,
+                        bytes: std::borrow::Cow::Owned(rgba),
+                    });
+                }
+            }
+            return;
+        }
         if data.len() >= 2 {
             let u16s: Vec<u16> = data
                 .chunks_exact(2)
@@ -600,6 +769,7 @@ impl CliprdrBackend for ArboardCliprdrBackend {
             .as_millis() as u64
     }
 }
+// === END: [2026-11-27] Буфер обмена (CLIPRDR поверх arboard: текст и изображения CF_DIB) ===
 
 struct NoopNetworkClient;
 impl NetworkClient for NoopNetworkClient {
@@ -988,10 +1158,12 @@ fn calc_physical_mm(w: u16, h: u16, scale_pct: u32) -> (u32, u32) {
     // Подключаем каналы: буфер обмена, проброс папок (RDPDR + RDPSND) и динамический ресайз (DVC)
     let (clip_tx, mut clip_rx) = mpsc::unbounded_channel();
     let local_clip_text = Arc::new(Mutex::new(String::new()));
+    let local_clip_image = Arc::new(Mutex::new(None));
     if profile.rdp_clipboard {
         let clip_backend = Box::new(ArboardCliprdrBackend::new(
             clip_tx,
             Arc::clone(&local_clip_text),
+            Arc::clone(&local_clip_image),
         ));
         connector.attach_static_channel(CliprdrClient::new(clip_backend));
     }
@@ -1167,6 +1339,7 @@ fn calc_physical_mm(w: u16, h: u16, scale_pct: u32) -> (u32, u32) {
     let mut display_control_ready = false;
     let mut post_frame_deadline: Option<tokio::time::Instant> = None;
     let mut post_frame_resize_scheduled = false;
+    let mut sent_first_frame = false;
 
     loop {
         tokio::select! {
@@ -1244,7 +1417,6 @@ fn calc_physical_mm(w: u16, h: u16, scale_pct: u32) -> (u32, u32) {
                                     }
                                 }
                                 if need_repaint {
-                                    let mut fb = frame.lock().unwrap();
                                     let iw = image.width();
                                     let ih = image.height();
                                     if !post_frame_resize_scheduled && (iw, ih) != desired_size {
@@ -1252,58 +1424,68 @@ fn calc_physical_mm(w: u16, h: u16, scale_pct: u32) -> (u32, u32) {
                                         post_frame_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(800));
                                     }
                                     let data = image.data();
-                                    let size_changed = fb.width != iw || fb.height != ih || fb.rgba.len() != data.len();
-                                    fb.width = iw;
-                                    fb.height = ih;
-
-                                    let patch = if !size_changed {
-                                        dirty_bounds.and_then(|[l, t, r, b]| {
-                                            let l = l.min(iw.saturating_sub(1));
-                                            let r = r.min(iw.saturating_sub(1));
-                                            let t = t.min(ih.saturating_sub(1));
-                                            let b = b.min(ih.saturating_sub(1));
-                                            if l <= r && t <= b && iw > 0 && ih > 0 {
-                                                let area = (usize::from(r - l + 1)) * (usize::from(b - t + 1));
-                                                let total = (usize::from(iw)) * (usize::from(ih));
-                                                if area * 100 <= total * 65 {
-                                                    Some([l, t, r, b])
+                                    if iw > 0 && ih > 0 && data.len() == usize::from(iw) * usize::from(ih) * 4 {
+                                        let use_patch = if sent_first_frame {
+                                            dirty_bounds.and_then(|[l, t, r, b]| {
+                                                let l = l.min(iw - 1);
+                                                let r = r.min(iw - 1);
+                                                let t = t.min(ih - 1);
+                                                let b = b.min(ih - 1);
+                                                if l <= r && t <= b {
+                                                    let area = usize::from(r - l + 1) * usize::from(b - t + 1);
+                                                    let total = usize::from(iw) * usize::from(ih);
+                                                    if area * 100 <= total * 65 {
+                                                        Some((l, t, r, b))
+                                                    } else {
+                                                        None
+                                                    }
                                                 } else {
                                                     None
                                                 }
-                                            } else {
-                                                None
-                                            }
-                                        })
-                                    } else {
-                                        None
-                                    };
+                                            })
+                                        } else {
+                                            None
+                                        };
 
-                                    if let Some([l, t, r, b]) = patch {
-                                        let stride = usize::from(iw) * 4;
-                                        let row_off = usize::from(l) * 4;
-                                        let row_bytes = usize::from(r - l + 1) * 4;
-                                        for y in usize::from(t)..=usize::from(b) {
-                                            let start = y * stride + row_off;
-                                            let end = start + row_bytes;
-                                            fb.rgba[start..end].copy_from_slice(&data[start..end]);
-                                        }
-                                        if fb.dirty {
-                                            if let Some([ol, ot, or, ob]) = fb.dirty_rect {
-                                                fb.dirty_rect = Some([ol.min(l), ot.min(t), or.max(r), ob.max(b)]);
+                                        let mut fallback_full = false;
+                                        if let Some((l, t, r, b)) = use_patch {
+                                            let pw = usize::from(r - l + 1);
+                                            let ph = usize::from(b - t + 1);
+                                            let stride = usize::from(iw) * 4;
+                                            let row_off = usize::from(l) * 4;
+                                            let row_bytes = pw * 4;
+                                            let mut patch = Vec::with_capacity(pw * ph * 4);
+                                            for y in usize::from(t)..=usize::from(b) {
+                                                let start = y * stride + row_off;
+                                                patch.extend_from_slice(&data[start..start + row_bytes]);
+                                            }
+                                            let patch_img = egui::ColorImage::from_rgba_unmultiplied([pw, ph], &patch);
+                                            let mut fb = frame.lock().unwrap();
+                                            if fb.width == iw && fb.height == ih && fb.full_frame.is_none() && fb.patches.len() < 16 {
+                                                fb.patches.push(([usize::from(l), usize::from(t)], patch_img));
+                                            } else {
+                                                fallback_full = true;
                                             }
                                         } else {
-                                            fb.dirty_rect = Some([l, t, r, b]);
+                                            fallback_full = true;
                                         }
-                                    } else {
-                                        if fb.rgba.len() != data.len() {
-                                            fb.rgba.resize(data.len(), 0);
+
+                                        if fallback_full {
+                                            let full_img = egui::ColorImage::from_rgba_unmultiplied(
+                                                [usize::from(iw), usize::from(ih)],
+                                                data,
+                                            );
+                                            let mut fb = frame.lock().unwrap();
+                                            fb.width = iw;
+                                            fb.height = ih;
+                                            fb.patches.clear();
+                                            fb.full_frame = Some((iw, ih, full_img));
+                                            sent_first_frame = true;
                                         }
-                                        fb.rgba.copy_from_slice(data);
-                                        fb.dirty_rect = None;
-                                    }
-                                    fb.dirty = true;
-                                    if let Some(ctx) = &repaint_ctx {
-                                        ctx.request_repaint();
+
+                                        if let Some(ctx) = &repaint_ctx {
+                                            ctx.request_repaint();
+                                        }
                                     }
                                 }
                                 if need_reactivate {
@@ -1323,6 +1505,7 @@ fn calc_physical_mm(w: u16, h: u16, scale_pct: u32) -> (u32, u32) {
                                                         re.desktop_size.width,
                                                         re.desktop_size.height,
                                                     );
+                                                    sent_first_frame = false;
                                                 }
                                             } else {
                                                 *status.lock().unwrap() = RdpStatus::NeedReconnect;
@@ -1428,6 +1611,21 @@ fn calc_physical_mm(w: u16, h: u16, scale_pct: u32) -> (u32, u32) {
                             .and_then(|cliprdr| {
                                 cliprdr
                                     .initiate_copy(&[ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)])
+                                    .ok()
+                            });
+                        if let Some(msgs) = msgs {
+                            if let Ok(frame_bytes) = active_stage.process_svc_processor_messages(msgs) {
+                                let _ = framed_write.write_all(&frame_bytes).await;
+                            }
+                        }
+                    }
+                    RdpCmd::LocalClipboardImage(dib) => {
+                        *local_clip_image.lock().unwrap() = Some(dib);
+                        let msgs = active_stage
+                            .get_svc_processor_mut::<CliprdrClient>()
+                            .and_then(|cliprdr| {
+                                cliprdr
+                                    .initiate_copy(&[ClipboardFormat::new(ClipboardFormatId::CF_DIB)])
                                     .ok()
                             });
                         if let Some(msgs) = msgs {

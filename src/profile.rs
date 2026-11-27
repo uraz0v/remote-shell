@@ -329,7 +329,7 @@ pub struct ProfileStore {
 }
 
 // === START: [2026-11-27] Подробные настройки семантической подсветки (HighlightSettings) ===
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Hash, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HighlightSettings {
     pub enabled: bool,
@@ -665,20 +665,6 @@ impl ProfileStore {
         self.profiles
             .iter()
             .find(|p| p.name.to_lowercase() == q || p.host.to_lowercase() == q)
-            .cloned()
-    }
-
-    pub fn find_first_matching(&self, query: &str) -> Option<Profile> {
-        let q = query.trim().to_lowercase();
-        if q.is_empty() {
-            return None;
-        }
-        if let Some(exact) = self.find_by_host_or_name(&q) {
-            return Some(exact);
-        }
-        self.profiles
-            .iter()
-            .find(|p| p.name.to_lowercase().contains(&q) || p.host.to_lowercase().contains(&q))
             .cloned()
     }
 
