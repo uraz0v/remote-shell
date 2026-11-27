@@ -16,6 +16,19 @@ pub struct RdpSharedFolder {
     pub name: String,
     pub path: String,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedCredential {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub domain: String,
+    pub username: String,
+}
+
+pub fn vault_key_for_credential(id: &str) -> String {
+    format!("cred|{id}")
+}
 // === END: [2026-11-27] Поддержка протоколов SSH/RDP и настроек RDP в Profile ===
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +78,8 @@ pub struct Profile {
     pub rdp_redirect_devices: bool,
     #[serde(default = "default_true")]
     pub rdp_ignore_cert: bool,
+    #[serde(default)]
+    pub rdp_credential_id: Option<String>,
 // === END: [2026-11-27] Поля RDP-профиля (протокол, домен, авторазмер, буфер обмена, папки, внешний клиент) ===
     /// Пароль для текущей сессии (не сериализуется в открытый файл)
     #[serde(skip)]
@@ -102,6 +117,7 @@ impl Default for Profile {
             rdp_shared_folders: Vec::new(),
             rdp_redirect_devices: false,
             rdp_ignore_cert: true,
+            rdp_credential_id: None,
             session_password: None,
         }
     }
@@ -261,6 +277,10 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfileStore {
     pub profiles: Vec<Profile>,
+    #[serde(default)]
+    pub saved_credentials: Vec<SavedCredential>,
+    #[serde(default)]
+    pub default_rdp_credential_id: Option<String>,
     pub recent_hosts: Vec<String>,
     #[serde(default = "default_font_size")]
     pub font_size: f32,
@@ -431,6 +451,12 @@ pub struct HotkeySettings {
     pub font_decrease: HotkeyBinding,
     pub reconnect_pane: HotkeyBinding,
     pub toggle_broadcast: HotkeyBinding,
+    #[serde(default = "default_rdp_fullscreen")]
+    pub rdp_fullscreen: HotkeyBinding,
+}
+
+fn default_rdp_fullscreen() -> HotkeyBinding {
+    HotkeyBinding::new(true, true, false, "F")
 }
 
 impl Default for HotkeySettings {
@@ -450,6 +476,7 @@ impl Default for HotkeySettings {
             font_decrease: HotkeyBinding::new(true, false, false, "-"),
             reconnect_pane: HotkeyBinding::new(true, false, false, "R"),
             toggle_broadcast: HotkeyBinding::new(true, true, false, "B"),
+            rdp_fullscreen: default_rdp_fullscreen(),
         }
     }
 }
@@ -508,6 +535,8 @@ impl Default for ProfileStore {
     fn default() -> Self {
         Self {
             profiles: Vec::new(),
+            saved_credentials: Vec::new(),
+            default_rdp_credential_id: None,
             recent_hosts: Vec::new(),
             font_size: default_font_size(),
             ui_font_size: default_ui_font_size(),
@@ -606,6 +635,8 @@ impl ProfileStore {
             scrollback_lines: default_scrollback_lines(),
             saved_tabs: Vec::new(),
             saved_active_tab: 0,
+            saved_credentials: Vec::new(),
+            default_rdp_credential_id: None,
         };
 // === END: [2026-11-27] Обновление ProfileStore::load для restore_tabs_on_startup ===
 // === END: [2026-11-27] Обновление ProfileStore::load для ui_font_size ===

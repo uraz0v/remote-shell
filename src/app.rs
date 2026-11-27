@@ -2,8 +2,9 @@
 // === START: [2026-11-27] Подключение chrono, HashSet и полей для улучшенного SFTP и UI-шрифта ===
 use crate::profile::{
     delete_vault_password, load_vault_password, resolve_from_ssh_config, save_vault_password,
-    uuid_simple, vault_key_for_profile, AuthType, HighlightSettings, HotkeyBinding, HotkeySettings,
-    Profile, ProfileStore, ProtocolKind, RdpSharedFolder, SavedSplitNode, SavedTab, TerminalTheme,
+    uuid_simple, vault_key_for_credential, vault_key_for_profile, AuthType, HighlightSettings,
+    HotkeyBinding, HotkeySettings, Profile, ProfileStore, ProtocolKind, RdpSharedFolder,
+    SavedCredential, SavedSplitNode, SavedTab, TerminalTheme,
 };
 use crate::rdp::{egui_key_to_scancode, launch_external_rdp, RdpStatus};
 use crate::session::{RemoteFileEntry, Session};
@@ -26,6 +27,14 @@ pub enum SettingsTab {
     Highlight,
     Hotkeys,
     Profiles,
+    Credentials,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ProfileFilter {
+    All,
+    Ssh,
+    Rdp,
 }
 
 // === START: [2026-11-27] Поддержка Split Panes (SplitNode, Tab) и рассылки команд (BroadcastMode) ===
@@ -341,6 +350,12 @@ pub struct SshApp {
     pub rdp_notice: Option<(String, std::time::Instant)>,
     pub rdp_fullscreen: bool,
     pub rdp_prev_mods: egui::Modifiers,
+    pub profiles_filter: ProfileFilter,
+    pub new_cred_label: String,
+    pub new_cred_domain: String,
+    pub new_cred_user: String,
+    pub new_cred_pass: String,
+    pub quick_connect_rdp_cred_id: Option<String>,
     pub egui_ctx: egui::Context,
 // === END: [2026-11-27] Поля редактирования RDP-разрешения и уведомления внешнего запуска ===
 
@@ -371,6 +386,7 @@ impl SshApp {
         let store = ProfileStore::load();
         set_global_scrollback(store.scrollback_lines);
         let default_user = store.default_username.clone();
+        let store_default_cred = store.default_rdp_credential_id.clone();
         let font_family = store.font_family.clone();
         Self::setup_fonts(&cc.egui_ctx, &font_family);
 
@@ -408,6 +424,12 @@ impl SshApp {
             rdp_notice: None,
             rdp_fullscreen: false,
             rdp_prev_mods: egui::Modifiers::NONE,
+            profiles_filter: ProfileFilter::All,
+            new_cred_label: String::new(),
+            new_cred_domain: String::new(),
+            new_cred_user: String::new(),
+            new_cred_pass: String::new(),
+            quick_connect_rdp_cred_id: store_default_cred.clone(),
             egui_ctx: cc.egui_ctx.clone(),
             suppress_terminal_input_frames: 0,
             checked_monitor_bounds: false,
@@ -436,6 +458,7 @@ impl SshApp {
                     for sp in &tab.panes {
                         let res = if let Some(prof) = &sp.profile {
                             let mut p = prof.clone();
+                            apply_rdp_credential(&mut p, &app.profile_store);
                             if p.session_password.is_none() {
                                 p.session_password = load_vault_password(&vault_key_for_profile(&p));
                             }
@@ -754,6 +777,18 @@ impl SshApp {
                 tab.reconnect_pane(idx);
             }
         }
+        if hotkey_matches(&input, &hk.rdp_fullscreen) {
+            let is_rdp = self
+                .tabs
+                .get(self.active_tab_index)
+                .and_then(|t| t.active_session())
+                .map(|s| s.is_rdp())
+                .unwrap_or(false);
+            if is_rdp {
+                self.rdp_fullscreen = !self.rdp_fullscreen;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.rdp_fullscreen));
+            }
+        }
         if hotkey_matches(&input, &hk.toggle_broadcast) {
             if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
                 if tab.panes.len() > 1 {
@@ -851,6 +886,9 @@ impl SshApp {
 // === END: [2026-11-27] Надёжное копирование выделения через ctx.copy_text и arboard ===
 
     fn connect_with_profile(&mut self, mut profile: Profile) {
+        if profile.protocol == ProtocolKind::Rdp {
+            apply_rdp_credential(&mut profile, &self.profile_store);
+        }
         if !self.quick_connect_password.is_empty() {
             profile.session_password = Some(self.quick_connect_password.clone());
             if self.quick_connect_save || profile.protocol == ProtocolKind::Rdp {
@@ -940,6 +978,7 @@ impl SshApp {
         self.quick_connect_username = self.profile_store.default_username.clone();
         self.quick_connect_protocol = ProtocolKind::Ssh;
         self.quick_connect_rdp_external = false;
+        self.quick_connect_rdp_cred_id = self.profile_store.default_rdp_credential_id.clone();
         self.quick_connect_port = "22".to_string();
     }
 
@@ -980,6 +1019,7 @@ impl SshApp {
             let mut p = Profile::new_rdp(host_clean, host_clean, user);
             p.port = port;
             p.rdp_open_external = self.quick_connect_rdp_external;
+            p.rdp_credential_id = self.quick_connect_rdp_cred_id.clone();
             p
         } else if is_cisco {
             Profile::new_cisco(host_clean, host_clean, user)
@@ -1638,6 +1678,33 @@ impl eframe::App for SshApp {
                             &mut self.quick_connect_rdp_external,
                             "🖥 Открыть во внешнем клиенте (Windows App / mstsc / xfreerdp)",
                         );
+                        if !self.profile_store.saved_credentials.is_empty() {
+                            ui.horizontal(|ui| {
+                                ui.label("Учётная запись:");
+                                let sel_label = self
+                                    .quick_connect_rdp_cred_id
+                                    .as_deref()
+                                    .and_then(|id| self.profile_store.saved_credentials.iter().find(|c| c.id == id))
+                                    .map(|c| c.label.as_str())
+                                    .unwrap_or("Своя (из полей выше)");
+                                egui::ComboBox::from_id_salt("qc_rdp_cred")
+                                    .selected_text(sel_label)
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut self.quick_connect_rdp_cred_id,
+                                            None,
+                                            "Своя (из полей выше)",
+                                        );
+                                        for c in &self.profile_store.saved_credentials {
+                                            ui.selectable_value(
+                                                &mut self.quick_connect_rdp_cred_id,
+                                                Some(c.id.clone()),
+                                                &c.label,
+                                            );
+                                        }
+                                    });
+                            });
+                        }
                     }
                     ui.checkbox(&mut self.quick_connect_save, "Сохранить в профили");
 
@@ -1852,6 +1919,15 @@ impl eframe::App for SshApp {
                                 .clicked()
                             {
                                 self.settings_tab = SettingsTab::Profiles;
+                            }
+                            if ui
+                                .selectable_label(
+                                    self.settings_tab == SettingsTab::Credentials,
+                                    "🔑 Учётные записи",
+                                )
+                                .clicked()
+                            {
+                                self.settings_tab = SettingsTab::Credentials;
                             }
                         });
                         ui.separator();
@@ -2200,6 +2276,7 @@ impl eframe::App for SshApp {
                                                 "font_decrease" => hk.font_decrease = new_hb,
                                                 "reconnect_pane" => hk.reconnect_pane = new_hb,
                                                 "toggle_broadcast" => hk.toggle_broadcast = new_hb,
+                                                "rdp_fullscreen" => hk.rdp_fullscreen = new_hb,
                                                 _ => {}
                                             }
                                             let _ = self.profile_store.save();
@@ -2220,7 +2297,7 @@ impl eframe::App for SshApp {
 
                                 egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                                     let hk = &self.profile_store.hotkeys;
-                                    let items: [(&'static str, &str, String); 14] = [
+                                    let items: [(&'static str, &str, String); 15] = [
                                         ("new_local_tab", "Новая локальная вкладка", hk.new_local_tab.display_label()),
                                         ("quick_connect", "Быстрое подключение", hk.quick_connect.display_label()),
                                         ("split_right", "Разделить панель вправо", hk.split_right.display_label()),
@@ -2235,6 +2312,7 @@ impl eframe::App for SshApp {
                                         ("font_decrease", "Уменьшить шрифт", hk.font_decrease.display_label()),
                                         ("reconnect_pane", "Переподключить активное окно", hk.reconnect_pane.display_label()),
                                         ("toggle_broadcast", "Вкл/Выкл Broadcast (Во все)", hk.toggle_broadcast.display_label()),
+                                        ("rdp_fullscreen", "RDP: во весь экран / оконный", hk.rdp_fullscreen.display_label()),
                                     ];
                                     egui::Grid::new("hotkeys_grid")
                                         .num_columns(2)
@@ -2267,7 +2345,7 @@ impl eframe::App for SshApp {
                                             egui::TextEdit::singleline(
                                                 &mut self.profile_store.default_username,
                                             )
-                                            .desired_width(150.0),
+                                            .desired_width(140.0),
                                         )
                                         .changed()
                                     {
@@ -2279,15 +2357,49 @@ impl eframe::App for SshApp {
                                         edit_prof = Some(np);
                                     }
                                 });
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.label("Фильтр:");
+                                    ui.selectable_value(&mut self.profiles_filter, ProfileFilter::All, "Все");
+                                    ui.selectable_value(&mut self.profiles_filter, ProfileFilter::Ssh, "🔌 SSH");
+                                    ui.selectable_value(&mut self.profiles_filter, ProfileFilter::Rdp, "🖥 RDP");
+                                });
                                 ui.separator();
 
-                                egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                                    for p in &self.profile_store.profiles {
+                                let mut sorted: Vec<Profile> = self
+                                    .profile_store
+                                    .profiles
+                                    .iter()
+                                    .filter(|p| match self.profiles_filter {
+                                        ProfileFilter::All => true,
+                                        ProfileFilter::Ssh => p.protocol == ProtocolKind::Ssh,
+                                        ProfileFilter::Rdp => p.protocol == ProtocolKind::Rdp,
+                                    })
+                                    .cloned()
+                                    .collect();
+                                sorted.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+
+                                egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                                    for p in &sorted {
                                         ui.horizontal(|ui| {
-                                            let mode_badge =
-                                                if p.cisco_mode { " [Cisco VT100]" } else { "" };
+                                            if p.protocol == ProtocolKind::Rdp {
+                                                ui.label(
+                                                    RichText::new(" 🖥 RDP ")
+                                                        .small()
+                                                        .strong()
+                                                        .color(Color32::from_rgb(56, 189, 248)),
+                                                );
+                                            } else {
+                                                ui.label(
+                                                    RichText::new(" 🔌 SSH ")
+                                                        .small()
+                                                        .strong()
+                                                        .color(Color32::from_rgb(74, 222, 128)),
+                                                );
+                                            }
+                                            let mode_badge = if p.cisco_mode { " [Cisco]" } else { "" };
                                             ui.label(format!(
-                                                "• {} — {}@{}:{}{}",
+                                                "{} — {}@{}:{}{}",
                                                 p.name, p.username, p.host, p.port, mode_badge
                                             ));
                                             ui.with_layout(
@@ -2307,6 +2419,99 @@ impl eframe::App for SshApp {
                                         });
                                     }
                                 });
+                            }
+                            SettingsTab::Credentials => {
+                                ui.label(
+                                    RichText::new("Сохранённые учётные записи (пароли хранятся в зашифрованном vault.dat):")
+                                        .small()
+                                        .weak(),
+                                );
+                                ui.add_space(4.0);
+                                let mut del_cred_id: Option<String> = None;
+                                let mut set_default_id: Option<Option<String>> = None;
+
+                                egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                                    for c in &self.profile_store.saved_credentials {
+                                        let is_def = self.profile_store.default_rdp_credential_id.as_deref() == Some(&c.id);
+                                        ui.horizontal(|ui| {
+                                            let star = if is_def { "★" } else { "☆" };
+                                            if ui
+                                                .small_button(star)
+                                                .on_hover_text("Использовать по умолчанию для RDP")
+                                                .clicked()
+                                            {
+                                                set_default_id = Some(if is_def { None } else { Some(c.id.clone()) });
+                                            }
+                                            let dom = if c.domain.is_empty() {
+                                                c.username.clone()
+                                            } else {
+                                                format!("{}\\{}", c.domain, c.username)
+                                            };
+                                            ui.label(format!("{} ({})", c.label, dom));
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                if ui.small_button("🗑").clicked() {
+                                                    del_cred_id = Some(c.id.clone());
+                                                }
+                                            });
+                                        });
+                                    }
+                                });
+
+                                if let Some(def_opt) = set_default_id {
+                                    self.profile_store.default_rdp_credential_id = def_opt;
+                                    let _ = self.profile_store.save();
+                                }
+                                if let Some(cid) = del_cred_id {
+                                    self.profile_store.saved_credentials.retain(|c| c.id != cid);
+                                    if self.profile_store.default_rdp_credential_id.as_deref() == Some(&cid) {
+                                        self.profile_store.default_rdp_credential_id = None;
+                                    }
+                                    delete_vault_password(&vault_key_for_credential(&cid));
+                                    let _ = self.profile_store.save();
+                                }
+
+                                ui.separator();
+                                ui.label(RichText::new("Добавить учётную запись:").strong());
+                                egui::Grid::new("new_cred_grid").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+                                    ui.label("Название:");
+                                    ui.add(egui::TextEdit::singleline(&mut self.new_cred_label).hint_text("например: Доменный админ"));
+                                    ui.end_row();
+                                    ui.label("Домен (опц.):");
+                                    ui.add(egui::TextEdit::singleline(&mut self.new_cred_domain).hint_text("например: CORP"));
+                                    ui.end_row();
+                                    ui.label("Логин:");
+                                    ui.text_edit_singleline(&mut self.new_cred_user);
+                                    ui.end_row();
+                                    ui.label("Пароль:");
+                                    ui.add(egui::TextEdit::singleline(&mut self.new_cred_pass).password(true));
+                                    ui.end_row();
+                                });
+                                if ui.button("➕ Добавить УЗ").clicked() && !self.new_cred_user.trim().is_empty() {
+                                    let id = uuid_simple();
+                                    let label = if self.new_cred_label.trim().is_empty() {
+                                        self.new_cred_user.trim().to_string()
+                                    } else {
+                                        self.new_cred_label.trim().to_string()
+                                    };
+                                    let cred = SavedCredential {
+                                        id: id.clone(),
+                                        label,
+                                        domain: self.new_cred_domain.trim().to_string(),
+                                        username: self.new_cred_user.trim().to_string(),
+                                    };
+                                    if !self.new_cred_pass.is_empty() {
+                                        save_vault_password(&vault_key_for_credential(&id), &self.new_cred_pass);
+                                    }
+                                    self.profile_store.saved_credentials.push(cred);
+                                    if self.profile_store.default_rdp_credential_id.is_none() {
+                                        self.profile_store.default_rdp_credential_id = Some(id);
+                                    }
+                                    let _ = self.profile_store.save();
+                                    self.new_cred_label.clear();
+                                    self.new_cred_domain.clear();
+                                    self.new_cred_user.clear();
+                                    self.new_cred_pass.clear();
+                                }
                             }
                         }
 
@@ -2455,6 +2660,33 @@ impl eframe::App for SshApp {
                                 ui.text_edit_singleline(&mut self.editing_delay_str);
                                 ui.end_row();
                             } else {
+                                if !self.profile_store.saved_credentials.is_empty() {
+                                    ui.label("Учётная запись:");
+                                    let sel_label = prof
+                                        .rdp_credential_id
+                                        .as_deref()
+                                        .and_then(|id| self.profile_store.saved_credentials.iter().find(|c| c.id == id))
+                                        .map(|c| c.label.as_str())
+                                        .unwrap_or("Своя (из полей выше)");
+                                    egui::ComboBox::from_id_salt("prof_rdp_cred")
+                                        .selected_text(sel_label)
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(
+                                                &mut prof.rdp_credential_id,
+                                                None,
+                                                "Своя (из полей выше)",
+                                            );
+                                            for c in &self.profile_store.saved_credentials {
+                                                ui.selectable_value(
+                                                    &mut prof.rdp_credential_id,
+                                                    Some(c.id.clone()),
+                                                    &c.label,
+                                                );
+                                            }
+                                        });
+                                    ui.end_row();
+                                }
+
                                 ui.label("Домен (опц.):");
                                 ui.text_edit_singleline(&mut prof.rdp_domain);
                                 ui.end_row();
@@ -4042,6 +4274,7 @@ fn render_rdp_pane(
             }
         }
         if trigger_reconnect {
+            *texture = None;
             rdp.reconnect(target_w, target_h);
         }
 
@@ -4346,6 +4579,22 @@ fn render_rdp_pane(
     }
 }
 // === END: [2026-11-27] Функция render_rdp_pane: полотно экрана RDP, тулбар, мышь, клавиатура и авторесайз ===
+
+fn apply_rdp_credential(profile: &mut Profile, store: &ProfileStore) {
+    let cred_id = profile
+        .rdp_credential_id
+        .as_deref()
+        .or(store.default_rdp_credential_id.as_deref());
+    if let Some(cid) = cred_id {
+        if let Some(cred) = store.saved_credentials.iter().find(|c| c.id == cid) {
+            profile.username = cred.username.clone();
+            profile.rdp_domain = cred.domain.clone();
+            if let Some(pw) = load_vault_password(&vault_key_for_credential(cid)) {
+                profile.session_password = Some(pw);
+            }
+        }
+    }
+}
 
 fn join_remote_path(base: &str, name: &str) -> String {
     if base.ends_with('/') {
