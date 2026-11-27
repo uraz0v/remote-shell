@@ -520,17 +520,52 @@ fn try_match_path_or_flag(chars: &[char], pos: usize) -> Option<usize> {
     None
 }
 
+fn try_match_time(chars: &[char], pos: usize) -> Option<usize> {
+    // HH:MM:SS or HH:MM:SS.mmm
+    if pos + 8 > chars.len() {
+        return None;
+    }
+    if pos > 0 && (chars[pos - 1].is_ascii_alphanumeric() || chars[pos - 1] == ':') {
+        return None;
+    }
+    let is_2d = |p: usize| chars[p].is_ascii_digit() && chars[p + 1].is_ascii_digit();
+    if !is_2d(pos) || chars[pos + 2] != ':' || !is_2d(pos + 3) || chars[pos + 5] != ':' || !is_2d(pos + 6) {
+        return None;
+    }
+    let hh = (chars[pos] as u8 - b'0') * 10 + (chars[pos + 1] as u8 - b'0');
+    let mm = (chars[pos + 3] as u8 - b'0') * 10 + (chars[pos + 4] as u8 - b'0');
+    let ss = (chars[pos + 6] as u8 - b'0') * 10 + (chars[pos + 7] as u8 - b'0');
+    if hh > 23 || mm > 59 || ss > 59 {
+        return None;
+    }
+    let mut end = pos + 8;
+    if end + 1 < chars.len() && chars[end] == '.' && chars[end + 1].is_ascii_digit() {
+        end += 1;
+        while end < chars.len() && chars[end].is_ascii_digit() {
+            end += 1;
+        }
+    }
+    if end < chars.len() && (chars[end].is_ascii_alphanumeric() || chars[end] == ':') {
+        return None;
+    }
+    Some(end)
+}
+
 fn try_match_number_unit(chars: &[char], pos: usize) -> Option<usize> {
-    if pos > 0 && (chars[pos - 1].is_ascii_alphanumeric() || matches!(chars[pos - 1], '.' | ':' | '-' | '/')) {
+    if pos > 0 && (chars[pos - 1].is_ascii_alphanumeric() || matches!(chars[pos - 1], '.' | ',' | ':' | '-' | '/')) {
+        return None;
+    }
+    if try_match_time(chars, pos).is_some() {
         return None;
     }
     let mut cur = pos;
-    let mut saw_dot = false;
     while cur < chars.len() {
         if chars[cur].is_ascii_digit() {
             cur += 1;
-        } else if chars[cur] == '.' && !saw_dot && cur + 1 < chars.len() && chars[cur + 1].is_ascii_digit() {
-            saw_dot = true;
+        } else if (chars[cur] == '.' || chars[cur] == ',')
+            && cur + 1 < chars.len()
+            && chars[cur + 1].is_ascii_digit()
+        {
             cur += 1;
         } else {
             break;
@@ -539,15 +574,18 @@ fn try_match_number_unit(chars: &[char], pos: usize) -> Option<usize> {
     if cur == pos {
         return None;
     }
-    // Check unit immediately or after 1 space
     let mut unit_start = cur;
     if unit_start < chars.len() && chars[unit_start] == ' ' {
         unit_start += 1;
     }
-    if unit_start < chars.len() && chars[unit_start] == '%' && unit_start == cur {
+    if unit_start == cur && unit_start < chars.len() && chars[unit_start] == '%' {
         return Some(unit_start + 1);
     }
-    for unit in ["ms", "us", "ns", "KiB", "MiB", "GiB", "TiB", "KB", "MB", "GB", "TB", "kbps", "Mbps", "Gbps"] {
+    let mut matched_end: Option<usize> = None;
+    for unit in [
+        "KiB", "MiB", "GiB", "TiB", "kbps", "Mbps", "Gbps", "bps", "sec", "min", "ms", "us", "ns",
+        "KB", "MB", "GB", "TB", "hr", "B",
+    ] {
         let ub = unit.as_bytes();
         if unit_start + ub.len() <= chars.len() {
             let matches_u = ub.iter().enumerate().all(|(k, &b)| {
@@ -556,11 +594,30 @@ fn try_match_number_unit(chars: &[char], pos: usize) -> Option<usize> {
             });
             let end = unit_start + ub.len();
             if matches_u && (end == chars.len() || !chars[end].is_ascii_alphanumeric()) {
-                return Some(end);
+                matched_end = Some(end);
+                break;
             }
         }
     }
-    None
+    let mut end = matched_end?;
+    // Optional rate suffix: /s, /sec, /min, /h, /hr
+    if end + 1 < chars.len() && chars[end] == '/' {
+        for suf in ["sec", "min", "hr", "s", "m", "h"] {
+            let sb = suf.as_bytes();
+            if end + 1 + sb.len() <= chars.len() {
+                let m = sb.iter().enumerate().all(|(k, &b)| {
+                    chars[end + 1 + k].is_ascii()
+                        && (chars[end + 1 + k] as u8).eq_ignore_ascii_case(&b)
+                });
+                let suf_end = end + 1 + sb.len();
+                if m && (suf_end == chars.len() || !chars[suf_end].is_ascii_alphanumeric()) {
+                    end = suf_end;
+                    break;
+                }
+            }
+        }
+    }
+    Some(end)
 }
 
 fn try_match_mac(chars: &[char], pos: usize) -> Option<usize> {
@@ -611,6 +668,9 @@ fn try_match_ipv4(chars: &[char], pos: usize) -> Option<usize> {
     if pos > 0 && (chars[pos - 1].is_ascii_alphanumeric() || chars[pos - 1] == '.') {
         return None;
     }
+    if try_match_time(chars, pos).is_some() {
+        return None;
+    }
     let mut cur = pos;
     for part in 0..4 {
         let start = cur;
@@ -654,6 +714,9 @@ fn try_match_ipv4(chars: &[char], pos: usize) -> Option<usize> {
 
 fn try_match_ipv6(chars: &[char], pos: usize) -> Option<usize> {
     if pos > 0 && (chars[pos - 1].is_ascii_alphanumeric() || chars[pos - 1] == ':') {
+        return None;
+    }
+    if try_match_time(chars, pos).is_some() {
         return None;
     }
     let mut cur = pos;
@@ -704,6 +767,7 @@ pub fn compute_row_highlights(
     let col_ipv6 = to_col(cfg.ipv6_color);
     let col_mac = to_col(cfg.mac_color);
     let col_url = to_col(cfg.url_color);
+    let col_time = to_col(cfg.time_color);
     let col_pf = to_col(cfg.paths_flags_color);
     let col_num = to_col(cfg.numbers_units_color);
 
@@ -733,7 +797,16 @@ pub fn compute_row_highlights(
             continue;
         }
 
-        // 2. MAC address
+        // 2. Time (HH:MM:SS)
+        if cfg.time_enabled && c.is_ascii_digit() {
+            if let Some(end) = try_match_time(chars, i) {
+                out[i..end].fill(Some(col_time));
+                i = end;
+                continue;
+            }
+        }
+
+        // 3. MAC address
         if cfg.mac_enabled && c.is_ascii_hexdigit() {
             if let Some(end) = try_match_mac(chars, i) {
                 out[i..end].fill(Some(col_mac));

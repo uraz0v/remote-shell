@@ -1920,6 +1920,10 @@ impl eframe::App for SshApp {
                                             ui.label("http://..., https://...");
                                             ui.end_row();
 
+                                            row_toggle(ui, &mut changed, "Время:", &mut hs.time_enabled, &mut hs.time_color);
+                                            ui.label("05:28:03, 12:30:45.123");
+                                            ui.end_row();
+
                                             row_toggle(ui, &mut changed, "Пути и флаги:", &mut hs.paths_flags_enabled, &mut hs.paths_flags_color);
                                             ui.label("/etc/..., --flag, -rf");
                                             ui.end_row();
