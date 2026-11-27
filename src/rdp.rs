@@ -118,6 +118,11 @@ impl RdpSession {
         let frame_clone = Arc::clone(&frame);
         let ctx_clone = repaint_ctx.clone();
 
+        let repaint_scale = repaint_ctx
+            .as_ref()
+            .map(|c| (c.pixels_per_point() * 100.0).round() as u32)
+            .unwrap_or(100);
+
         std::thread::spawn(move || {
             let rt = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -138,6 +143,7 @@ impl RdpSession {
                 prof_clone,
                 w,
                 h,
+                repaint_scale,
                 rx,
                 status_clone,
                 frame_clone,
@@ -560,6 +566,7 @@ async fn run_rdp_loop(
     profile: Profile,
     init_w: u16,
     init_h: u16,
+    scale_pct: u32,
     mut cmd_rx: mpsc::UnboundedReceiver<RdpCmd>,
     status: Arc<Mutex<RdpStatus>>,
     frame: Arc<Mutex<RdpFrameBuffer>>,
@@ -640,7 +647,7 @@ async fn run_rdp_loop(
         pointer_software_rendering: true,
         multitransport_flags: None,
         performance_flags: PerformanceFlags::default(),
-        desktop_scale_factor: 0,
+        desktop_scale_factor: scale_pct,
         hardware_id: None,
         license_cache: None,
         timezone_info: TimezoneInfo::default(),

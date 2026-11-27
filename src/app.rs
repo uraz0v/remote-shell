@@ -340,6 +340,7 @@ pub struct SshApp {
     pub editing_password_str: String,
     pub rdp_notice: Option<(String, std::time::Instant)>,
     pub rdp_fullscreen: bool,
+    pub rdp_prev_mods: egui::Modifiers,
     pub egui_ctx: egui::Context,
 // === END: [2026-11-27] Поля редактирования RDP-разрешения и уведомления внешнего запуска ===
 
@@ -406,6 +407,7 @@ impl SshApp {
             editing_password_str: String::new(),
             rdp_notice: None,
             rdp_fullscreen: false,
+            rdp_prev_mods: egui::Modifiers::NONE,
             egui_ctx: cc.egui_ctx.clone(),
             suppress_terminal_input_frames: 0,
             checked_monitor_bounds: false,
@@ -2987,6 +2989,7 @@ impl eframe::App for SshApp {
                     pending_input: &mut pending_input,
                     pending_paste: &mut pending_paste,
                     rdp_fullscreen: &mut self.rdp_fullscreen,
+                    rdp_prev_mods: &mut self.rdp_prev_mods,
                 };
 
                 render_split_node(
@@ -3151,6 +3154,7 @@ struct PaneRenderCtx<'a> {
     pending_input: &'a mut Vec<u8>,
     pending_paste: &'a mut Option<String>,
     rdp_fullscreen: &'a mut bool,
+    rdp_prev_mods: &'a mut egui::Modifiers,
 }
 
 fn render_split_node(
@@ -3902,9 +3906,15 @@ fn render_rdp_pane(
     let hover_top = rcx
         .ctx
         .input(|i| i.pointer.hover_pos())
-        .map(|p| p.y <= pane_rect.min.y + if is_fs { 28.0 } else { toolbar_h })
+        .map(|p| p.y <= pane_rect.min.y + 40.0)
         .unwrap_or(false);
     let show_toolbar = !is_fs || hover_top;
+
+    if is_fs && rcx.ctx.input(|i| i.modifiers.mac_cmd && i.modifiers.ctrl && i.key_pressed(Key::F)) {
+        *rcx.rdp_fullscreen = false;
+        rcx.ctx
+            .send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+    }
 
     let toolbar_rect = Rect::from_min_max(
         pane_rect.min,
@@ -3937,7 +3947,7 @@ fn render_rdp_pane(
             rdp.reconnect(target_w, target_h);
         }
 
-        if show_toolbar {
+        if show_toolbar && !is_fs {
             ui.painter()
                 .rect_filled(toolbar_rect, 0.0, Color32::from_rgb(16, 20, 28));
             ui.allocate_new_ui(
@@ -4263,39 +4273,24 @@ fn render_rdp_pane(
                         },
                     );
                 });
+                let cur_mods = rcx.ctx.input(|i| i.modifiers);
+                if cur_mods.ctrl != rcx.rdp_prev_mods.ctrl {
+                    rdp.send_key_scancode(ironrdp_input::Scancode::from_u16(0x1D), cur_mods.ctrl);
+                }
+                if cur_mods.shift != rcx.rdp_prev_mods.shift {
+                    rdp.send_key_scancode(ironrdp_input::Scancode::from_u16(0x2A), cur_mods.shift);
+                }
+                if cur_mods.alt != rcx.rdp_prev_mods.alt {
+                    rdp.send_key_scancode(ironrdp_input::Scancode::from_u16(0x38), cur_mods.alt);
+                }
+                *rcx.rdp_prev_mods = cur_mods;
+
                 let events = rcx.ctx.input(|i| i.events.clone());
                 for ev in events {
                     match ev {
-                        egui::Event::Key {
-                            key,
-                            pressed,
-                            modifiers,
-                            ..
-                        } => {
+                        egui::Event::Key { key, pressed, .. } => {
                             if let Some(sc) = egui_key_to_scancode(key) {
-                                if pressed {
-                                    if modifiers.ctrl {
-                                        rdp.send_key_scancode(ironrdp_input::Scancode::from_u16(0x1D), true);
-                                    }
-                                    if modifiers.shift {
-                                        rdp.send_key_scancode(ironrdp_input::Scancode::from_u16(0x2A), true);
-                                    }
-                                    if modifiers.alt {
-                                        rdp.send_key_scancode(ironrdp_input::Scancode::from_u16(0x38), true);
-                                    }
-                                }
                                 rdp.send_key_scancode(sc, pressed);
-                                if !pressed {
-                                    if modifiers.alt {
-                                        rdp.send_key_scancode(ironrdp_input::Scancode::from_u16(0x38), false);
-                                    }
-                                    if modifiers.shift {
-                                        rdp.send_key_scancode(ironrdp_input::Scancode::from_u16(0x2A), false);
-                                    }
-                                    if modifiers.ctrl {
-                                        rdp.send_key_scancode(ironrdp_input::Scancode::from_u16(0x1D), false);
-                                    }
-                                }
                             }
                         }
                         egui::Event::Text(txt) => {
@@ -4309,6 +4304,43 @@ fn render_rdp_pane(
                     }
                 }
             }
+        }
+
+        // Плавающий тулбар в полноэкранном режиме (появляется поверх экрана при наведении на верхние 40px)
+        if is_fs && show_toolbar {
+            egui::Area::new(Id::new("rdp_fs_toolbar"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(Pos2::new(pane_rect.min.x, pane_rect.min.y))
+                .show(rcx.ctx, |ui| {
+                    egui::Frame::none()
+                        .fill(Color32::from_rgba_unmultiplied(16, 20, 28, 235))
+                        .inner_margin(egui::Margin::symmetric(8.0, 4.0))
+                        .show(ui, |ui| {
+                            ui.set_min_width(pane_rect.width());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("🟢 RDP: {}:{} (Cmd+Ctrl+F — выход)", prof_clone.host, prof_clone.port))
+                                        .color(Color32::from_rgb(74, 222, 128))
+                                        .small(),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.small_button("⛶ Выйти").clicked() {
+                                        *rcx.rdp_fullscreen = false;
+                                        rcx.ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                                    }
+                                    if ui.small_button("🔄 Переподкл.").clicked() {
+                                        rdp.reconnect(target_w, target_h);
+                                    }
+                                    if ui.small_button("⌨ Ctrl+Shift+End").clicked() {
+                                        rdp.send_ctrl_shift_end();
+                                    }
+                                    if ui.small_button("⌨ Ctrl+Alt+Del").clicked() {
+                                        rdp.send_ctrl_alt_del();
+                                    }
+                                });
+                            });
+                        });
+                });
         }
     }
 }
