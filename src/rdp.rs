@@ -78,6 +78,7 @@ pub enum RdpCmd {
     Resize { width: u16, height: u16 },
     LocalClipboardText(String),
     CtrlAltDel,
+    CtrlShiftEsc,
     Close,
 }
 
@@ -226,6 +227,10 @@ impl RdpSession {
 
     pub fn send_ctrl_alt_del(&self) {
         let _ = self.tx.send(RdpCmd::CtrlAltDel);
+    }
+
+    pub fn send_ctrl_shift_esc(&self) {
+        let _ = self.tx.send(RdpCmd::CtrlShiftEsc);
     }
 
     pub fn request_resize(&mut self, width: u16, height: u16) {
@@ -832,6 +837,24 @@ async fn run_rdp_loop(
                             InputOp::KeyPressed(Scancode::from_u16(0xE053)), // Delete
                             InputOp::KeyReleased(Scancode::from_u16(0xE053)),
                             InputOp::KeyReleased(Scancode::from_u16(0x38)),
+                            InputOp::KeyReleased(Scancode::from_u16(0x1D)),
+                        ];
+                        let events: Vec<_> = input_db.apply(ops).into_iter().collect();
+                        if let Ok(outputs) = active_stage.process_fastpath_input(&mut image, &events) {
+                            for out in outputs {
+                                if let ActiveStageOutput::ResponseFrame(bytes) = out {
+                                    let _ = framed_write.write_all(&bytes).await;
+                                }
+                            }
+                        }
+                    }
+                    RdpCmd::CtrlShiftEsc => {
+                        let ops = [
+                            InputOp::KeyPressed(Scancode::from_u16(0x1D)), // Left Ctrl
+                            InputOp::KeyPressed(Scancode::from_u16(0x2A)), // Left Shift
+                            InputOp::KeyPressed(Scancode::from_u16(0x01)), // Escape
+                            InputOp::KeyReleased(Scancode::from_u16(0x01)),
+                            InputOp::KeyReleased(Scancode::from_u16(0x2A)),
                             InputOp::KeyReleased(Scancode::from_u16(0x1D)),
                         ];
                         let events: Vec<_> = input_db.apply(ops).into_iter().collect();

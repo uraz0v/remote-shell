@@ -338,6 +338,7 @@ pub struct SshApp {
     pub editing_rdp_width_str: String,
     pub editing_rdp_height_str: String,
     pub rdp_notice: Option<(String, std::time::Instant)>,
+    pub rdp_fullscreen: bool,
     pub egui_ctx: egui::Context,
 // === END: [2026-11-27] Поля редактирования RDP-разрешения и уведомления внешнего запуска ===
 
@@ -402,6 +403,7 @@ impl SshApp {
             editing_rdp_width_str: "1280".to_string(),
             editing_rdp_height_str: "800".to_string(),
             rdp_notice: None,
+            rdp_fullscreen: false,
             egui_ctx: cc.egui_ctx.clone(),
             suppress_terminal_input_frames: 0,
             checked_monitor_bounds: false,
@@ -858,10 +860,19 @@ impl SshApp {
                     }
                 }
             } else {
+                let (init_w, init_h) = if profile.rdp_auto_resize {
+                    let sr = self.egui_ctx.screen_rect();
+                    (
+                        (sr.width() - 6.0).round().max(640.0) as u16,
+                        (sr.height() - 66.0).round().max(400.0) as u16,
+                    )
+                } else {
+                    (profile.rdp_width, profile.rdp_height)
+                };
                 let s = Session::new_rdp(
                     profile.clone(),
-                    profile.rdp_width,
-                    profile.rdp_height,
+                    init_w,
+                    init_h,
                     Some(self.egui_ctx.clone()),
                 );
                 if let Some(horizontal) = split_dir {
@@ -1111,7 +1122,20 @@ impl eframe::App for SshApp {
         }
 // === END: [2026-11-27] Учёт SFTP фильтра и mkdir в focus_lock_filter ===
 
-        // ЕДИНАЯ ВЕРХНЯЯ ПАНЕЛЬ: вкладки слева, кнопки справа
+        // Если активная панель не RDP, автоматически выходим из полноэкранного режима RDP
+        let active_is_rdp = self
+            .tabs
+            .get(self.active_tab_index)
+            .and_then(|t| t.active_session())
+            .map(|s| s.is_rdp())
+            .unwrap_or(false);
+        if self.rdp_fullscreen && !active_is_rdp {
+            self.rdp_fullscreen = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
+
+        // ЕДИНАЯ ВЕРХНЯЯ ПАНЕЛЬ: вкладки слева, кнопки справа (скрывается в полноэкранном режиме RDP)
+        if !self.rdp_fullscreen {
         egui::TopBottomPanel::top("top_unified_bar")
             .frame(
                 egui::Frame::none()
@@ -1470,6 +1494,7 @@ impl eframe::App for SshApp {
                     });
                 });
             });
+        } // end if !self.rdp_fullscreen
 
         // Модальное окно Quick Connect (Cmd+E)
         if self.show_quick_connect {
@@ -2930,6 +2955,7 @@ impl eframe::App for SshApp {
                     dup_ssh_req: &mut dup_ssh_after,
                     pending_input: &mut pending_input,
                     pending_paste: &mut pending_paste,
+                    rdp_fullscreen: &mut self.rdp_fullscreen,
                 };
 
                 render_split_node(
@@ -3093,6 +3119,7 @@ struct PaneRenderCtx<'a> {
     dup_ssh_req: &'a mut Option<(Profile, bool)>,
     pending_input: &'a mut Vec<u8>,
     pending_paste: &'a mut Option<String>,
+    rdp_fullscreen: &'a mut bool,
 }
 
 fn render_split_node(
@@ -3853,13 +3880,16 @@ fn render_rdp_pane(
         .rect_filled(toolbar_rect, 0.0, Color32::from_rgb(16, 20, 28));
 
     let mut trigger_cad = false;
+    let mut trigger_cse = false;
     let mut trigger_external = false;
     let mut trigger_reconnect = false;
+    let mut toggle_fullscreen = false;
     let mut ext_err: Option<String> = None;
 
     if let Some((profile, rdp, texture)) = session.rdp_mut() {
         let status = rdp.get_status();
         let prof_clone = profile.clone();
+        let is_fs = *rcx.rdp_fullscreen;
 
         ui.allocate_new_ui(
             egui::UiBuilder::new().max_rect(toolbar_rect.shrink2(Vec2::new(6.0, 2.0))),
@@ -3890,6 +3920,14 @@ fn render_rdp_pane(
                 ui.label(RichText::new(format!("{dot} {st_text}")).color(st_col).small());
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let fs_label = if is_fs { "⛶ Выйти" } else { "⛶ Весь экран" };
+                    if ui
+                        .small_button(fs_label)
+                        .on_hover_text("Развернуть/свернуть RDP-сессию на весь экран")
+                        .clicked()
+                    {
+                        toggle_fullscreen = true;
+                    }
                     if ui
                         .small_button("🔄 Переподкл.")
                         .on_hover_text("Переподключить RDP-сессию")
@@ -3905,6 +3943,13 @@ fn render_rdp_pane(
                         trigger_external = true;
                     }
                     if ui
+                        .small_button("⌨ Ctrl+Shift+Esc")
+                        .on_hover_text("Отправить Ctrl+Shift+Esc (Диспетчер задач Windows)")
+                        .clicked()
+                    {
+                        trigger_cse = true;
+                    }
+                    if ui
                         .small_button("⌨ Ctrl+Alt+Del")
                         .on_hover_text("Отправить Ctrl+Alt+Del на удалённый стол")
                         .clicked()
@@ -3915,8 +3960,16 @@ fn render_rdp_pane(
             });
         });
 
+        if toggle_fullscreen {
+            *rcx.rdp_fullscreen = !*rcx.rdp_fullscreen;
+            rcx.ctx
+                .send_viewport_cmd(egui::ViewportCommand::Fullscreen(*rcx.rdp_fullscreen));
+        }
         if trigger_cad {
             rdp.send_ctrl_alt_del();
+        }
+        if trigger_cse {
+            rdp.send_ctrl_shift_esc();
         }
         if trigger_external {
             if let Err(e) = launch_external_rdp(&prof_clone) {
@@ -3951,14 +4004,36 @@ fn render_rdp_pane(
             }
         };
 
+        // Вычисляем область отрисовки с сохранением пропорций, чтобы картинка не сжималась
+        let draw_rect = if fb_w > 0 && fb_h > 0 {
+            let cw = canvas_rect.width().max(1.0);
+            let ch = canvas_rect.height().max(1.0);
+            let fw = fb_w as f32;
+            let fh = fb_h as f32;
+            let scale = (cw / fw).min(ch / fh);
+            let dw = (fw * scale).round();
+            let dh = (fh * scale).round();
+            Rect::from_center_size(canvas_rect.center(), Vec2::new(dw, dh))
+        } else {
+            canvas_rect
+        };
+
+        let tex_opts = if (draw_rect.width().round() as i32 - fb_w as i32).abs() <= 2
+            && (draw_rect.height().round() as i32 - fb_h as i32).abs() <= 2
+        {
+            egui::TextureOptions::NEAREST
+        } else {
+            egui::TextureOptions::LINEAR
+        };
+
         if let Some(img) = new_img {
             if let Some(tex) = texture.as_mut() {
-                tex.set(img, egui::TextureOptions::LINEAR);
+                tex.set(img, tex_opts);
             } else {
                 *texture = Some(ui.ctx().load_texture(
                     format!("rdp_tex_{pane_idx}"),
                     img,
-                    egui::TextureOptions::LINEAR,
+                    tex_opts,
                 ));
             }
         }
@@ -3967,7 +4042,7 @@ fn render_rdp_pane(
 
         if let Some(tex) = texture.as_ref() {
             let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-            ui.painter().image(tex.id(), canvas_rect, uv, Color32::WHITE);
+            ui.painter().image(tex.id(), draw_rect, uv, Color32::WHITE);
         }
 
         if status != RdpStatus::Connected {
@@ -4016,8 +4091,8 @@ fn render_rdp_pane(
 
         if !rcx.modal_open && status == RdpStatus::Connected && fb_w > 0 && fb_h > 0 {
             let map_pos = |pos: Pos2| -> (u16, u16) {
-                let nx = ((pos.x - canvas_rect.min.x) / canvas_rect.width().max(1.0)).clamp(0.0, 1.0);
-                let ny = ((pos.y - canvas_rect.min.y) / canvas_rect.height().max(1.0)).clamp(0.0, 1.0);
+                let nx = ((pos.x - draw_rect.min.x) / draw_rect.width().max(1.0)).clamp(0.0, 1.0);
+                let ny = ((pos.y - draw_rect.min.y) / draw_rect.height().max(1.0)).clamp(0.0, 1.0);
                 let rx = (nx * (fb_w as f32)).round().clamp(0.0, (fb_w - 1) as f32) as u16;
                 let ry = (ny * (fb_h as f32)).round().clamp(0.0, (fb_h - 1) as f32) as u16;
                 (rx, ry)
