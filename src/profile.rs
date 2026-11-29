@@ -11,6 +11,49 @@ pub enum ProtocolKind {
     Rdp,
 }
 
+// === START: [2026-11-30] Режим качества и масштабирования RDP (Low / Balanced / Ultra) ===
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum RdpQuality {
+    /// Экономный (до 2560px / ~4.1 Мпикс, отключены обои/анимации)
+    Low,
+    /// Баланс (по умолчанию: до 4096px / ~8.85 Мпикс — 4K и 34" 4096×1544 @ 125%)
+    #[default]
+    Balanced,
+    /// Максимум / Нативный HiDPI (до 8192px / ~20.5 Мпикс — полный 5K/6K Retina)
+    Ultra,
+}
+
+impl RdpQuality {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Low => "⚡ Эконом (до 2.5K)",
+            Self::Balanced => "⚖ Баланс (до 4K, реком.)",
+            Self::Ultra => "💎 Максимум (HiDPI до 8K)",
+        }
+    }
+
+    pub fn short_label(&self) -> &'static str {
+        match self {
+            Self::Low => "⚡ 2.5K",
+            Self::Balanced => "⚖ 4K",
+            Self::Ultra => "💎 HiDPI",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Low => Self::Balanced,
+            Self::Balanced => Self::Ultra,
+            Self::Ultra => Self::Low,
+        }
+    }
+
+    pub fn all() -> &'static [Self] {
+        &[Self::Low, Self::Balanced, Self::Ultra]
+    }
+}
+// === END: [2026-11-30] Режим качества и масштабирования RDP (Low / Balanced / Ultra) ===
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RdpSharedFolder {
     pub name: String,
@@ -84,6 +127,10 @@ pub struct Profile {
     #[serde(default)]
     pub rdp_stretch_to_fit: bool,
 // === END: [2026-11-27] Растягивание RDP-картинки на всё окно без чёрных полей ===
+// === START: [2026-11-30] Качество изображения RDP в Profile ===
+    #[serde(default)]
+    pub rdp_quality: RdpQuality,
+// === END: [2026-11-30] Качество изображения RDP в Profile ===
 // === END: [2026-11-27] Поля RDP-профиля (протокол, домен, авторазмер, буфер обмена, папки, внешний клиент) ===
     /// Пароль для текущей сессии (не сериализуется в открытый файл)
     #[serde(skip)]
@@ -123,6 +170,9 @@ impl Default for Profile {
             rdp_ignore_cert: true,
             rdp_credential_id: None,
             rdp_stretch_to_fit: false,
+// === START: [2026-11-30] Значение по умолчанию rdp_quality ===
+            rdp_quality: RdpQuality::Balanced,
+// === END: [2026-11-30] Значение по умолчанию rdp_quality ===
             session_password: None,
         }
     }
@@ -185,37 +235,36 @@ impl WindowState {
     /// Защита от открытия окна за пределами экрана / в невидимой зоне
     pub fn sanitized(&self) -> Self {
         let mut s = self.clone();
-        if s.width < 500.0 || s.width > 6000.0 {
+// === START: [2026-11-30] Поддержка мультимониторных координат (отрицательные x/y слева/сверху) и HiDPI экранов ===
+        if !s.width.is_finite() || s.width < 500.0 || s.width > 8000.0 {
             s.width = 1180.0;
         }
-        if s.height < 350.0 || s.height > 4000.0 {
+        if !s.height.is_finite() || s.height < 350.0 || s.height > 5000.0 {
             s.height = 760.0;
         }
-        if s.x < -50.0 || s.x > 3800.0 {
+        if !s.x.is_finite() || s.x < -6000.0 || s.x > 8000.0 {
             s.x = 120.0;
         }
-        if s.y < 0.0 || s.y > 2200.0 {
+        if !s.y.is_finite() || s.y < -4000.0 || s.y > 5000.0 {
             s.y = 80.0;
         }
+// === END: [2026-11-30] Поддержка мультимониторных координат (отрицательные x/y слева/сверху) и HiDPI экранов ===
         s
     }
 }
 
 // === START: [2026-11-27] Добавление тем оформления, масштаба UI и выбора шрифта в ProfileStore ===
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+// === START: [2026-11-30] Derive Default для TerminalTheme (clippy) ===
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum TerminalTheme {
+    #[default]
     PureBlack,
     DarkPro,
     Dracula,
     SolarizedDark,
     GruvboxDark,
 }
-
-impl Default for TerminalTheme {
-    fn default() -> Self {
-        Self::PureBlack
-    }
-}
+// === END: [2026-11-30] Derive Default для TerminalTheme (clippy) ===
 
 impl TerminalTheme {
     pub fn label(&self) -> &'static str {
@@ -656,7 +705,11 @@ impl ProfileStore {
             fs::create_dir_all(parent)?;
         }
         let json = serde_json::to_string_pretty(self)?;
-        fs::write(path, json)?;
+// === START: [2026-11-30] Атомарная запись profiles.json через временный файл ===
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, json)?;
+        fs::rename(&tmp, &path)?;
+// === END: [2026-11-30] Атомарная запись profiles.json через временный файл ===
         Ok(())
     }
 
@@ -729,11 +782,13 @@ pub fn resolve_from_ssh_config(host_alias: &str) -> Option<Profile> {
                 "user" => user = Some(val),
                 "port" => port = val.parse().ok(),
                 "identityfile" => {
-                    let expanded = if val.starts_with("~/") {
-                        home.join(&val[2..]).to_string_lossy().to_string()
+// === START: [2026-11-30] Использование strip_prefix для ~/ в resolve_from_ssh_config (clippy) ===
+                    let expanded = if let Some(stripped) = val.strip_prefix("~/") {
+                        home.join(stripped).to_string_lossy().to_string()
                     } else {
                         val
                     };
+// === END: [2026-11-30] Использование strip_prefix для ~/ в resolve_from_ssh_config (clippy) ===
                     identity_file = Some(expanded);
                 }
                 _ => {}
@@ -788,6 +843,28 @@ fn vault_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+// === START: [2026-11-30] Криптостойкая соль/nonce (OsRng), права 0600 и атомарная запись vault.dat ===
+fn set_private_permissions(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+fn generate_and_save_salt(salt_path: &std::path::Path) -> Vec<u8> {
+    use aes_gcm::{aead::OsRng, Aes256Gcm, KeyInit};
+    let new_salt = Aes256Gcm::generate_key(&mut OsRng).to_vec();
+    if fs::write(salt_path, &new_salt).is_ok() {
+        set_private_permissions(salt_path);
+    }
+    new_salt
+}
+
 fn derive_vault_key(dir: &std::path::Path) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let salt_path = dir.join(".vault_salt");
@@ -795,20 +872,11 @@ fn derive_vault_key(dir: &std::path::Path) -> [u8; 32] {
         if bytes.len() >= 16 {
             bytes
         } else {
-            let new_salt = uuid_simple().into_bytes();
-            let _ = fs::write(&salt_path, &new_salt);
-            new_salt
+            generate_and_save_salt(&salt_path)
         }
     } else {
         let _ = fs::create_dir_all(dir);
-        let new_salt = format!("{}_{}", uuid_simple(), whoami()).into_bytes();
-        let _ = fs::write(&salt_path, &new_salt);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&salt_path, fs::Permissions::from_mode(0o600));
-        }
-        new_salt
+        generate_and_save_salt(&salt_path)
     };
 
     let mut hasher = Sha256::new();
@@ -844,10 +912,14 @@ fn load_vault_map() -> std::collections::HashMap<String, String> {
 }
 
 fn save_vault_map(map: &std::collections::HashMap<String, String>) {
-    use aes_gcm::{aead::Aead, Aes256Gcm, KeyInit, Nonce};
+    use aes_gcm::{
+        aead::{Aead, AeadCore, OsRng},
+        Aes256Gcm, KeyInit,
+    };
     let dir = vault_dir();
     let _ = fs::create_dir_all(&dir);
     let path = dir.join("vault.dat");
+    let tmp = dir.join("vault.dat.tmp");
     let Ok(plain) = serde_json::to_vec(map) else {
         return;
     };
@@ -855,27 +927,20 @@ fn save_vault_map(map: &std::collections::HashMap<String, String>) {
     let Ok(cipher) = Aes256Gcm::new_from_slice(&key) else {
         return;
     };
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let mut nonce_bytes = [0u8; 12];
-    nonce_bytes[..8].copy_from_slice(&(nanos as u64).to_le_bytes());
-    nonce_bytes[8..12].copy_from_slice(&((nanos >> 64) as u32).to_le_bytes());
-    let nonce = Nonce::from_slice(&nonce_bytes);
-    if let Ok(ct) = cipher.encrypt(nonce, plain.as_ref()) {
-        let mut out = Vec::with_capacity(12 + ct.len());
-        out.extend_from_slice(&nonce_bytes);
+    let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+    if let Ok(ct) = cipher.encrypt(&nonce, plain.as_ref()) {
+        let mut out = Vec::with_capacity(nonce.len() + ct.len());
+        out.extend_from_slice(&nonce);
         out.extend_from_slice(&ct);
-        if fs::write(&path, &out).is_ok() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        if fs::write(&tmp, &out).is_ok() {
+            set_private_permissions(&tmp);
+            if fs::rename(&tmp, &path).is_ok() {
+                set_private_permissions(&path);
             }
         }
     }
 }
+// === END: [2026-11-30] Криптостойкая соль/nonce (OsRng), права 0600 и атомарная запись vault.dat ===
 
 pub fn load_vault_password(key: &str) -> Option<String> {
     load_vault_map().remove(key)

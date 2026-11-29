@@ -6,7 +6,9 @@ use crate::profile::{AuthType, Profile, SavedTab};
 use crate::rdp::RdpSession;
 // === END: [2026-11-27] Импорт RdpSession ===
 use crate::terminal::SharedTerminal;
-use crossbeam_channel::{unbounded, Receiver, Sender};
+// === START: [2026-11-30] Импорт TryRecvError для корректного завершения SSH-потоков ===
+use crossbeam_channel::{unbounded, Receiver, Sender, TryRecvError};
+// === END: [2026-11-30] Импорт TryRecvError для корректного завершения SSH-потоков ===
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 // === START: [2026-11-27] Поддержка legacy KEX/HostKey/Ciphers/MAC и keyboard-interactive для Cisco ASA ===
 use ssh2::{KeyboardInteractivePrompt, MethodType, Prompt, Session as Ssh2Session, Sftp};
@@ -43,7 +45,9 @@ pub struct SftpProgress {
 #[derive(Default)]
 pub struct SftpState {
     pub cwd: String,
-    pub files: Vec<RemoteFileEntry>,
+// === START: [2026-11-30] Использование Arc<Vec<RemoteFileEntry>> чтобы не клонировать строки на каждом кадре UI ===
+    pub files: Arc<Vec<RemoteFileEntry>>,
+// === END: [2026-11-30] Использование Arc<Vec<RemoteFileEntry>> чтобы не клонировать строки на каждом кадре UI ===
     pub loading: bool,
     pub status: Option<String>,
     pub progress: SftpProgress,
@@ -69,21 +73,22 @@ pub enum SftpCommand {
     },
 }
 
+// === START: [2026-11-30] Вынесение состояния RDP в Box<RdpPaneState> (large_enum_variant) и debounce ресайза в Session ===
+pub struct RdpPaneState {
+    pub profile: Profile,
+    pub rdp: RdpSession,
+    pub texture: Option<eframe::egui::TextureHandle>,
+    pub user_buf: String,
+    pub pass_buf: String,
+}
+
 pub enum SessionKind {
     Local,
     Ssh {
-        profile: Profile,
+        profile: Box<Profile>,
         tx_sftp: Sender<SftpCommand>,
     },
-// === START: [2026-11-27] Вариант SessionKind::Rdp для встроенных RDP-вкладок ===
-    Rdp {
-        profile: Profile,
-        rdp: RdpSession,
-        texture: Option<eframe::egui::TextureHandle>,
-        user_buf: String,
-        pass_buf: String,
-    },
-// === END: [2026-11-27] Вариант SessionKind::Rdp для встроенных RDP-вкладок ===
+    Rdp(Box<RdpPaneState>),
 }
 
 // === START: [2026-11-27] Поля активности, прогресса и уведомлений в Session ===
@@ -104,8 +109,11 @@ pub struct Session {
     pub command_start_seq: u64,
     pub input_line_buf: String,
     pub last_command: Option<String>,
+    pending_resize: Option<((u16, u16), Instant)>,
+    has_resized_once: bool,
 }
 // === END: [2026-11-27] Поля активности, прогресса и уведомлений в Session ===
+// === END: [2026-11-30] Вынесение состояния RDP в Box<RdpPaneState> (large_enum_variant) и debounce ресайза в Session ===
 
 // === START: [2026-11-27] Настройка legacy-алгоритмов (Cisco ASA) и keyboard-interactive ===
 struct PasswordPrompt(String);
@@ -433,15 +441,21 @@ fn run_legacy_openssh_pty(
     cmd.env("TERM", term_type);
     cmd.env("LANG", "en_US.UTF-8");
 
-    if let Err(e) = pair.slave.spawn_command(cmd) {
-        term.write_bytes(format!("\r\n[Ошибка запуска ssh: {}]\r\n", e).as_bytes());
-        return;
-    }
+// === START: [2026-11-30] Завершение дочернего процесса legacy OpenSSH PTY при закрытии сессии ===
+    let mut child = match pair.slave.spawn_command(cmd) {
+        Ok(c) => c,
+        Err(e) => {
+            term.write_bytes(format!("\r\n[Ошибка запуска ssh: {}]\r\n", e).as_bytes());
+            return;
+        }
+    };
     drop(pair.slave);
 
     let mut reader = match pair.master.try_clone_reader() {
         Ok(r) => r,
         Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
             term.write_bytes(format!("\r\n[Ошибка PTY reader: {}]\r\n", e).as_bytes());
             return;
         }
@@ -449,6 +463,8 @@ fn run_legacy_openssh_pty(
     let mut writer = match pair.master.take_writer() {
         Ok(w) => w,
         Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
             term.write_bytes(format!("\r\n[Ошибка PTY writer: {}]\r\n", e).as_bytes());
             return;
         }
@@ -486,6 +502,9 @@ fn run_legacy_openssh_pty(
             }
         }
     }
+    let _ = child.kill();
+    let _ = child.wait();
+// === END: [2026-11-30] Завершение дочернего процесса legacy OpenSSH PTY при закрытии сессии ===
 }
 // === END: [2026-11-27] Резервный PTY-транспорт через системный OpenSSH с legacy-алгоритмами для Cisco ASA ===
 
@@ -522,7 +541,8 @@ impl Session {
         cmd.env("LANG", "en_US.UTF-8");
         cmd.env("LC_ALL", "en_US.UTF-8");
 
-        let _child = pair.slave.spawn_command(cmd)?;
+// === START: [2026-11-30] Управление дочерним процессом локального PTY (kill/wait при закрытии вкладки) ===
+        let mut child = pair.slave.spawn_command(cmd)?;
         drop(pair.slave);
 
         let mut reader = pair.master.try_clone_reader()?;
@@ -566,7 +586,10 @@ impl Session {
                     }
                 }
             }
+            let _ = child.kill();
+            let _ = child.wait();
         });
+// === END: [2026-11-30] Управление дочерним процессом локального PTY (kill/wait при закрытии вкладки) ===
 
         Ok(Self {
             id: format!(
@@ -590,6 +613,8 @@ impl Session {
             command_start_seq: 0,
             input_line_buf: String::new(),
             last_command: None,
+            pending_resize: None,
+            has_resized_once: false,
         })
     }
 
@@ -663,7 +688,8 @@ impl Session {
 
             let mut buf = [0u8; 8192];
             let mut idle_polls: u32 = 0;
-            loop {
+// === START: [2026-11-30] Корректное завершение SSH-потока при закрытии вкладки и объединение Resize ===
+            'ssh_loop: loop {
                 let mut did_work = false;
 
                 match channel.read(&mut buf) {
@@ -697,10 +723,11 @@ impl Session {
                     Err(_) => break,
                 }
 
-                while let Ok(cmd) = rx.try_recv() {
-                    did_work = true;
-                    match cmd {
-                        SessionCommand::Input(data) => {
+                let mut latest_resize: Option<(u16, u16)> = None;
+                loop {
+                    match rx.try_recv() {
+                        Ok(SessionCommand::Input(data)) => {
+                            did_work = true;
                             let mut offset = 0;
                             while offset < data.len() {
                                 match channel.write(&data[offset..]) {
@@ -714,12 +741,21 @@ impl Session {
                             }
                             let _ = channel.flush();
                         }
-                        SessionCommand::Resize(c, r) => {
-                            sess.set_blocking(true);
-                            let _ = channel.request_pty_size(c as u32, r as u32, None, None);
-                            sess.set_blocking(false);
+                        Ok(SessionCommand::Resize(c, r)) => {
+                            did_work = true;
+                            latest_resize = Some((c, r));
+                        }
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            let _ = channel.close();
+                            break 'ssh_loop;
                         }
                     }
+                }
+                if let Some((c, r)) = latest_resize {
+                    sess.set_blocking(true);
+                    let _ = channel.request_pty_size(c as u32, r as u32, None, None);
+                    sess.set_blocking(false);
                 }
 
                 if did_work {
@@ -736,13 +772,14 @@ impl Session {
                     thread::sleep(Duration::from_millis(wait_ms));
                 }
             }
+// === END: [2026-11-30] Корректное завершение SSH-потока при закрытии вкладки и объединение Resize ===
         });
 
         // Фоновый высокоскоростной поток SFTP
         let (tx_sftp, rx_sftp): (Sender<SftpCommand>, Receiver<SftpCommand>) = unbounded();
         let sftp_state = Arc::new(Mutex::new(SftpState {
             cwd: "/".to_string(),
-            files: Vec::new(),
+            files: Arc::new(Vec::new()),
             loading: false,
             status: None,
             progress: SftpProgress::default(),
@@ -827,7 +864,7 @@ impl Session {
                             Ok(entries) => {
                                 if let Ok(mut st) = sftp_state_bg.lock() {
                                     st.cwd = resolved;
-                                    st.files = entries;
+                                    st.files = Arc::new(entries);
                                     st.loading = false;
                                     st.status = Some(format!("Элементов: {}", st.files.len()));
                                 }
@@ -853,7 +890,7 @@ impl Session {
                                     .unwrap_or_else(|_| "/".to_string());
                                 if let Ok(entries) = read_dir_entries(sftp, Path::new(&cur_cwd)) {
                                     if let Ok(mut st) = sftp_state_bg.lock() {
-                                        st.files = entries;
+                                        st.files = Arc::new(entries);
                                         st.status = Some(format!("Создана папка: {}", dir_path));
                                     }
                                 }
@@ -917,7 +954,7 @@ impl Session {
                         }
                         if let Ok(entries) = read_dir_entries(sftp, Path::new(&remote_dir)) {
                             if let Ok(mut st) = sftp_state_bg.lock() {
-                                st.files = entries;
+                                st.files = Arc::new(entries);
                             }
                         }
                         if !errors.is_empty() && sftp.realpath(Path::new(".")).is_err() {
@@ -953,7 +990,10 @@ impl Session {
             ),
             title,
             terminal,
-            kind: SessionKind::Ssh { profile, tx_sftp },
+            kind: SessionKind::Ssh {
+                profile: Box::new(profile),
+                tx_sftp,
+            },
             tx_cmd: tx,
             paste_delay_ms: paste_delay,
             sftp_open: false,
@@ -965,14 +1005,17 @@ impl Session {
             command_start_seq: 0,
             input_line_buf: String::new(),
             last_command: None,
+            pending_resize: None,
+            has_resized_once: false,
         })
     }
 
-// === START: [2026-11-27] Конструктор и хелперы Session::new_rdp ===
+// === START: [2026-11-30] Использование empty_stub, RdpPaneState, scale_pct и ctx в new_rdp / reconnect_clone ===
     pub fn new_rdp(
         profile: Profile,
         width: u16,
         height: u16,
+        scale_pct: u32,
         ctx: Option<eframe::egui::Context>,
     ) -> Self {
         let title = if profile.hide_host_in_tab_title
@@ -994,11 +1037,11 @@ impl Session {
             .map(|s| !s.is_empty())
             .unwrap_or(false);
         let rdp = if !has_password {
-            RdpSession::pending_password(profile.clone(), width, height, ctx)
+            RdpSession::pending_password(profile.clone(), width, height, scale_pct, ctx)
         } else if width == 0 || height == 0 {
             RdpSession::deferred_connect(profile.clone(), ctx)
         } else {
-            RdpSession::connect(profile.clone(), width, height, ctx)
+            RdpSession::connect(profile.clone(), width, height, scale_pct, ctx)
         };
         let user_buf = profile.username.clone();
         Self {
@@ -1010,14 +1053,14 @@ impl Session {
                     .as_millis()
             ),
             title,
-            terminal: SharedTerminal::new(24, 80),
-            kind: SessionKind::Rdp {
+            terminal: SharedTerminal::empty_stub(),
+            kind: SessionKind::Rdp(Box::new(RdpPaneState {
                 profile,
                 rdp,
                 texture: None,
                 user_buf,
                 pass_buf: String::new(),
-            },
+            })),
             tx_cmd: tx,
             paste_delay_ms: 0,
             sftp_open: false,
@@ -1029,11 +1072,21 @@ impl Session {
             command_start_seq: 0,
             input_line_buf: String::new(),
             last_command: None,
+            pending_resize: None,
+            has_resized_once: true,
         }
     }
 
     pub fn is_rdp(&self) -> bool {
-        matches!(self.kind, SessionKind::Rdp { .. })
+        matches!(self.kind, SessionKind::Rdp(_))
+    }
+
+    pub fn rdp_ref(&self) -> Option<&RdpSession> {
+        if let SessionKind::Rdp(st) = &self.kind {
+            Some(&st.rdp)
+        } else {
+            None
+        }
     }
 
     pub fn rdp_mut(
@@ -1045,34 +1098,25 @@ impl Session {
         &mut String,
         &mut String,
     )> {
-        if let SessionKind::Rdp {
-            profile,
-            rdp,
-            texture,
-            user_buf,
-            pass_buf,
-        } = &mut self.kind
-        {
-            Some((profile, rdp, texture, user_buf, pass_buf))
+        if let SessionKind::Rdp(st) = &mut self.kind {
+            Some((
+                &mut st.profile,
+                &mut st.rdp,
+                &mut st.texture,
+                &mut st.user_buf,
+                &mut st.pass_buf,
+            ))
         } else {
             None
         }
     }
-// === END: [2026-11-27] Конструктор и хелперы Session::new_rdp ===
 
-// === START: [2026-11-27] Метод reconnect_clone для переподключения отдельной панели или вкладки ===
-    pub fn reconnect_clone(&self) -> Option<Session> {
+    pub fn reconnect_clone(&self, ctx: Option<eframe::egui::Context>) -> Option<Session> {
         let (rows, cols) = self.terminal.size();
         let res = match &self.kind {
-            SessionKind::Ssh { profile, .. } => Session::new_ssh(profile.clone(), cols, rows),
+            SessionKind::Ssh { profile, .. } => Session::new_ssh((**profile).clone(), cols, rows),
             SessionKind::Local => Session::new_local(cols, rows),
-            SessionKind::Rdp { profile, rdp, .. } => {
-                let (w, h) = {
-                    let fb = rdp.frame.lock().unwrap();
-                    (fb.width, fb.height)
-                };
-                Ok(Session::new_rdp(profile.clone(), w, h, None))
-            }
+            SessionKind::Rdp(st) => Ok(Session::new_rdp(st.profile.clone(), 0, 0, 100, ctx)),
         };
         if let Ok(mut new_s) = res {
             new_s.title = self.title.clone();
@@ -1082,7 +1126,7 @@ impl Session {
             None
         }
     }
-// === END: [2026-11-27] Метод reconnect_clone для переподключения отдельной панели или вкладки ===
+// === END: [2026-11-30] Использование empty_stub, RdpPaneState, scale_pct и ctx в new_rdp / reconnect_clone ===
 
     pub fn is_ssh(&self) -> bool {
         matches!(self.kind, SessionKind::Ssh { .. })
@@ -1111,7 +1155,8 @@ impl Session {
                 None
             });
             let typed = self.input_line_buf.trim().to_string();
-            let cmd_name = prompt_cmd.or_else(|| if !typed.is_empty() { Some(typed) } else { None });
+// === START: [2026-11-30] Устранение unnecessary_lazy_evaluations (clippy) и лимит input_line_buf ===
+            let cmd_name = prompt_cmd.or(if !typed.is_empty() { Some(typed) } else { None });
 // === END: [2026-11-27] Приоритет чтения итоговой команды из строки промпта терминала (учёт правок стрелками/истории) ===
             self.last_command = cmd_name;
             self.input_line_buf.clear();
@@ -1123,14 +1168,23 @@ impl Session {
         } else if data == [0x03] || data == [0x15] {
             self.input_line_buf.clear();
         } else if !data.starts_with(b"\x1b") {
-            if let Ok(s) = std::str::from_utf8(data) {
-                for ch in s.chars() {
-                    if !ch.is_control() {
-                        self.input_line_buf.push(ch);
+            let in_alt = self
+                .terminal
+                .parser
+                .lock()
+                .map(|p| p.screen().alternate_screen())
+                .unwrap_or(false);
+            if !in_alt && self.input_line_buf.len() < 512 {
+                if let Ok(s) = std::str::from_utf8(data) {
+                    for ch in s.chars() {
+                        if !ch.is_control() && self.input_line_buf.len() < 512 {
+                            self.input_line_buf.push(ch);
+                        }
                     }
                 }
             }
         }
+// === END: [2026-11-30] Устранение unnecessary_lazy_evaluations (clippy) и лимит input_line_buf ===
         let _ = self.tx_cmd.send(SessionCommand::Input(data.to_vec()));
     }
 
@@ -1260,13 +1314,35 @@ fn has_error_keyword(text: &str, keywords_csv: &str) -> bool {
 // === END: [2026-11-27] Умное распознавание промпта (с исключениями из настроек) и ошибок в выводе ===
 // === END: [2026-11-27] Умный трекинг имени запущенной команды и краткого вывода для уведомления ===
 
-    pub fn resize(&self, cols: u16, rows: u16) {
+// === START: [2026-11-30] Debounce ресайза PTY/SSH и Reflow (60 мс) ===
+    pub fn resize(&mut self, cols: u16, rows: u16) {
         let (cur_rows, cur_cols) = self.terminal.size();
-        if cur_cols != cols || cur_rows != rows {
-            self.terminal.resize(rows, cols);
-            let _ = self.tx_cmd.send(SessionCommand::Resize(cols, rows));
+        if cur_cols == cols && cur_rows == rows {
+            self.pending_resize = None;
+            return;
+        }
+        match self.pending_resize {
+            Some((prev, _)) if prev == (cols, rows) => {}
+            _ => {
+                self.pending_resize = Some(((cols, rows), Instant::now()));
+            }
         }
     }
+
+    pub fn flush_pending_resize(&mut self) {
+        if let Some(((cols, rows), since)) = self.pending_resize {
+            if !self.has_resized_once || since.elapsed() >= Duration::from_millis(60) {
+                self.pending_resize = None;
+                self.has_resized_once = true;
+                let (cur_rows, cur_cols) = self.terminal.size();
+                if cur_cols != cols || cur_rows != rows {
+                    self.terminal.resize(rows, cols);
+                    let _ = self.tx_cmd.send(SessionCommand::Resize(cols, rows));
+                }
+            }
+        }
+    }
+// === END: [2026-11-30] Debounce ресайза PTY/SSH и Reflow (60 мс) ===
 
     pub fn send_paste_safe(&self, text: &str) {
         if let Ok(mut p) = self.terminal.parser.lock() {
@@ -1318,17 +1394,19 @@ fn has_error_keyword(text: &str, keywords_csv: &str) -> bool {
         }
     }
 
-// === START: [2026-11-27] Метод to_saved_tab для сохранения вкладок и части истории ===
-    pub fn to_saved_pane(&self) -> crate::profile::SavedPane {
-        let profile = match &self.kind {
+// === START: [2026-11-30] Адаптация to_saved_pane/to_saved_tab под Box<RdpPaneState> ===
+    fn saved_profile(&self) -> Option<Profile> {
+        match &self.kind {
             SessionKind::Local => None,
-            SessionKind::Ssh { profile, .. } | SessionKind::Rdp { profile, .. } => {
-                Some(profile.clone())
-            }
-        };
+            SessionKind::Ssh { profile, .. } => Some((**profile).clone()),
+            SessionKind::Rdp(st) => Some(st.profile.clone()),
+        }
+    }
+
+    pub fn to_saved_pane(&self) -> crate::profile::SavedPane {
         crate::profile::SavedPane {
             title: self.title.clone(),
-            profile,
+            profile: self.saved_profile(),
             history_lines: if self.is_rdp() {
                 Vec::new()
             } else {
@@ -1338,15 +1416,9 @@ fn has_error_keyword(text: &str, keywords_csv: &str) -> bool {
     }
 
     pub fn to_saved_tab(&self) -> SavedTab {
-        let profile = match &self.kind {
-            SessionKind::Local => None,
-            SessionKind::Ssh { profile, .. } | SessionKind::Rdp { profile, .. } => {
-                Some(profile.clone())
-            }
-        };
         SavedTab {
             title: self.title.clone(),
-            profile,
+            profile: self.saved_profile(),
             history_lines: if self.is_rdp() {
                 Vec::new()
             } else {
@@ -1357,6 +1429,7 @@ fn has_error_keyword(text: &str, keywords_csv: &str) -> bool {
             active_pane: 0,
         }
     }
+// === END: [2026-11-30] Адаптация to_saved_pane/to_saved_tab под Box<RdpPaneState> ===
 
     pub fn request_sftp_upload_items(&self, local_paths: Vec<PathBuf>, remote_dir: String) {
 // === END: [2026-11-27] Метод to_saved_tab для сохранения вкладок и части истории ===
@@ -1430,4 +1503,36 @@ fn send_system_notification(title: &str, body: &str) {
 }
 // === END: [2026-11-27] Нативная отправка уведомлений macOS из .app-бандла (с иконкой приложения) и fallback на osascript ===
 // === END: [2026-11-27] Системное уведомление с подзаголовком команды и кратким выводом ===
+
+// === START: [2026-11-30] Unit-тесты распознавания промпта и ключевых слов ошибок ===
+#[cfg(test)]
+mod tests {
+    use super::Session;
+
+    #[test]
+    fn prompt_detection_accepts_shells_and_rejects_noise() {
+        let excl = "->,=>,>>";
+        assert!(Session::is_shell_prompt("uragan@macbook ~ %", excl));
+        assert!(Session::is_shell_prompt("[root@srv ~]#", excl));
+        assert!(Session::is_shell_prompt("admin@host:/var/log$", excl));
+        assert!(Session::is_shell_prompt("bash-5.2$", excl));
+        assert!(Session::is_shell_prompt("router>", excl));
+
+        assert!(!Session::is_shell_prompt("step ->", excl));
+        assert!(!Session::is_shell_prompt("value =>", excl));
+        assert!(!Session::is_shell_prompt("Downloading 100%", excl));
+        assert!(!Session::is_shell_prompt(&"a".repeat(85), excl));
+        assert!(!Session::is_shell_prompt("some random text without prompt", excl));
+    }
+
+    #[test]
+    fn error_keyword_matching_is_case_insensitive() {
+        let kws = "ERROR:,FAILED,No space left,command not found";
+        assert!(Session::has_error_keyword("fatal error: connection reset", kws));
+        assert!(Session::has_error_keyword("Job FAILED with code 1", kws));
+        assert!(Session::has_error_keyword("write: No space left on device", kws));
+        assert!(!Session::has_error_keyword("Everything completed cleanly", kws));
+    }
+}
+// === END: [2026-11-30] Unit-тесты распознавания промпта и ключевых слов ошибок ===
 // === END: [2026-11-27] Высокоскоростной SFTP (буфер 1 МБ, pipelining, tcp_nodelay), прогресс, папки и мультивыбор ===

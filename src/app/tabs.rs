@@ -1,0 +1,672 @@
+// === START: [2026-11-30] Модуль вкладок и Split-дерева (выделен из app.rs) ===
+use super::SshApp;
+use crate::profile::SavedSplitNode;
+use crate::session::Session;
+use eframe::egui::{self, Color32, Pos2, Rect, RichText, Sense};
+use std::collections::HashSet;
+
+// === START: [2026-11-27] Поддержка Split Panes (SplitNode, Tab) и рассылки команд (BroadcastMode) ===
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BroadcastMode {
+    Off,
+    All,
+    Selected,
+}
+
+#[derive(Clone)]
+pub enum SplitNode {
+    Leaf(usize),
+    Split {
+        horizontal: bool,
+        ratio: f32,
+        first: Box<SplitNode>,
+        second: Box<SplitNode>,
+    },
+}
+
+impl SplitNode {
+    pub(super) fn split_leaf(&mut self, target: usize, new_idx: usize, horizontal: bool) -> bool {
+        match self {
+            SplitNode::Leaf(idx) if *idx == target => {
+                *self = SplitNode::Split {
+                    horizontal,
+                    ratio: 0.5,
+                    first: Box::new(SplitNode::Leaf(target)),
+                    second: Box::new(SplitNode::Leaf(new_idx)),
+                };
+                true
+            }
+            SplitNode::Leaf(_) => false,
+            SplitNode::Split { first, second, .. } => {
+                first.split_leaf(target, new_idx, horizontal)
+                    || second.split_leaf(target, new_idx, horizontal)
+            }
+        }
+    }
+
+    pub(super) fn remove_leaf(self, target: usize) -> Option<SplitNode> {
+        match self {
+            SplitNode::Leaf(idx) => {
+                if idx == target {
+                    None
+                } else if idx > target {
+                    Some(SplitNode::Leaf(idx - 1))
+                } else {
+                    Some(SplitNode::Leaf(idx))
+                }
+            }
+            SplitNode::Split {
+                horizontal,
+                ratio,
+                first,
+                second,
+            } => {
+                let f = first.remove_leaf(target);
+                let s = second.remove_leaf(target);
+                match (f, s) {
+                    (None, None) => None,
+                    (Some(node), None) | (None, Some(node)) => Some(node),
+                    (Some(nf), Some(ns)) => Some(SplitNode::Split {
+                        horizontal,
+                        ratio,
+                        first: Box::new(nf),
+                        second: Box::new(ns),
+                    }),
+                }
+            }
+        }
+    }
+
+    pub(super) fn to_saved(&self) -> SavedSplitNode {
+        match self {
+            SplitNode::Leaf(idx) => SavedSplitNode::Leaf(*idx),
+            SplitNode::Split {
+                horizontal,
+                ratio,
+                first,
+                second,
+            } => SavedSplitNode::Split {
+                horizontal: *horizontal,
+                ratio: *ratio,
+                first: Box::new(first.to_saved()),
+                second: Box::new(second.to_saved()),
+            },
+        }
+    }
+
+    pub(super) fn from_saved(s: &SavedSplitNode) -> Self {
+        match s {
+            SavedSplitNode::Leaf(idx) => SplitNode::Leaf(*idx),
+            SavedSplitNode::Split {
+                horizontal,
+                ratio,
+                first,
+                second,
+            } => SplitNode::Split {
+                horizontal: *horizontal,
+                ratio: *ratio,
+                first: Box::new(SplitNode::from_saved(first)),
+                second: Box::new(SplitNode::from_saved(second)),
+            },
+        }
+    }
+}
+
+pub struct Tab {
+    pub title: String,
+    pub panes: Vec<Session>,
+    pub layout: SplitNode,
+    pub active_pane: usize,
+    pub broadcast_mode: BroadcastMode,
+    pub broadcast_targets: HashSet<usize>,
+}
+
+impl Tab {
+    pub fn from_session(s: Session) -> Self {
+        let title = s.title.clone();
+        Self {
+            title,
+            panes: vec![s],
+            layout: SplitNode::Leaf(0),
+            active_pane: 0,
+            broadcast_mode: BroadcastMode::Off,
+            broadcast_targets: HashSet::new(),
+        }
+    }
+
+    pub fn active_session(&self) -> Option<&Session> {
+        self.panes.get(self.active_pane)
+    }
+
+    pub fn active_session_mut(&mut self) -> Option<&mut Session> {
+        self.panes.get_mut(self.active_pane)
+    }
+
+    pub fn split_active(&mut self, horizontal: bool, new_s: Session) {
+        let new_idx = self.panes.len();
+        self.panes.push(new_s);
+        if !self.layout.split_leaf(self.active_pane, new_idx, horizontal) {
+            self.layout = SplitNode::Leaf(0);
+        }
+        self.active_pane = new_idx;
+    }
+
+    pub fn close_pane(&mut self, idx: usize) -> bool {
+        if idx >= self.panes.len() {
+            return self.panes.is_empty();
+        }
+        self.panes.remove(idx);
+        if self.panes.is_empty() {
+            return true;
+        }
+        let old_layout = std::mem::replace(&mut self.layout, SplitNode::Leaf(0));
+        self.layout = old_layout.remove_leaf(idx).unwrap_or(SplitNode::Leaf(0));
+
+        let mut new_targets = HashSet::new();
+        for &t in &self.broadcast_targets {
+            if t < idx {
+                new_targets.insert(t);
+            } else if t > idx {
+                new_targets.insert(t - 1);
+            }
+        }
+        self.broadcast_targets = new_targets;
+
+        if self.active_pane >= self.panes.len() {
+            self.active_pane = self.panes.len() - 1;
+        } else if self.active_pane > idx {
+            self.active_pane -= 1;
+        }
+        false
+    }
+
+    pub fn target_pane_indices(&self) -> Vec<usize> {
+        match self.broadcast_mode {
+            BroadcastMode::Off => vec![self.active_pane],
+            BroadcastMode::All => (0..self.panes.len()).collect(),
+            BroadcastMode::Selected => {
+                // Если у активного окна кнопка 📡 выключена — ввод идёт ТОЛЬКО в это активное окно.
+                // Если включена — ввод рассылается во все окна, у которых включена 📡.
+                if !self.broadcast_targets.contains(&self.active_pane) {
+                    return vec![self.active_pane];
+                }
+                let mut v: Vec<usize> = self
+                    .broadcast_targets
+                    .iter()
+                    .copied()
+                    .filter(|&i| i < self.panes.len())
+                    .collect();
+                v.sort_unstable();
+                if v.is_empty() && self.active_pane < self.panes.len() {
+                    v.push(self.active_pane);
+                }
+                v
+            }
+        }
+    }
+
+    pub fn send_input_targets(&mut self, data: &[u8]) {
+        for idx in self.target_pane_indices() {
+            if let Some(p) = self.panes.get_mut(idx) {
+                p.send_input(data);
+            }
+        }
+    }
+
+    pub fn send_paste_targets(&mut self, text: &str) {
+        for idx in self.target_pane_indices() {
+            if let Some(p) = self.panes.get(idx) {
+                p.send_paste_safe(text);
+            }
+        }
+    }
+
+    pub fn has_unread(&self) -> bool {
+        self.panes.iter().any(|p| p.has_unread)
+    }
+
+    pub fn max_progress(&self) -> Option<f32> {
+        self.panes
+            .iter()
+            .filter_map(|p| p.terminal.current_progress())
+            .reduce(f32::max)
+    }
+
+    pub fn any_notify(&self) -> bool {
+        self.panes.iter().any(|p| p.notify_on_finish)
+    }
+
+    pub fn set_all_notify(&mut self, val: bool) {
+        for p in &mut self.panes {
+            p.notify_on_finish = val;
+        }
+    }
+
+    pub fn poll_all(
+        &mut self,
+        is_tab_active: bool,
+        app_focused: bool,
+        cfg: &crate::profile::NotifyConfig<'_>,
+    ) {
+        let suppress = is_tab_active && app_focused;
+        for p in &mut self.panes {
+            p.poll_activity_and_notify(is_tab_active, suppress, cfg);
+        }
+    }
+
+    pub fn reconnect_pane(&mut self, idx: usize, ctx: Option<egui::Context>) {
+        if let Some(old_s) = self.panes.get(idx) {
+            if let Some(new_s) = old_s.reconnect_clone(ctx) {
+                self.panes[idx] = new_s;
+            }
+        }
+    }
+
+    pub fn reconnect_all(&mut self, ctx: Option<egui::Context>) {
+        for idx in 0..self.panes.len() {
+            self.reconnect_pane(idx, ctx.clone());
+        }
+    }
+}
+// === END: [2026-11-27] Поддержка Split Panes (SplitNode, Tab) и рассылки команд (BroadcastMode) ===
+
+impl SshApp {
+    pub(super) fn render_top_bar(&mut self, ctx: &egui::Context, palette: &crate::terminal::ThemePalette) {
+        egui::TopBottomPanel::top("top_unified_bar")
+            .frame(
+                egui::Frame::none()
+                    .fill(palette.ui_bar_bg)
+                    .inner_margin(egui::Margin::symmetric(8.0, 5.0))
+                    .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(32, 36, 46))),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+// === START: [2026-11-27] Плавное перетаскивание вкладок мышью по центрам прямоугольников ===
+                    let mut tab_to_close: Option<usize> = None;
+                    let mut tab_to_reconnect: Option<usize> = None;
+                    let mut swap_tabs: Option<(usize, usize)> = None;
+                    let mut start_rename: Option<usize> = None;
+                    let mut save_after_rename = false;
+                    let mut tab_rects: Vec<(usize, Rect)> = Vec::new();
+                    let num_tabs = self.tabs.len();
+
+                    for i in 0..num_tabs {
+                        let is_active = i == self.active_tab_index;
+
+                        if self.renaming_tab_index == Some(i) {
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.renaming_tab_buf)
+                                    .desired_width(120.0),
+                            );
+                            if self.renaming_just_started {
+                                resp.request_focus();
+                                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), resp.id) {
+                                    let len = self.renaming_tab_buf.chars().count();
+                                    state.cursor.set_char_range(Some(
+                                        egui::text::CCursorRange::two(
+                                            egui::text::CCursor::new(0),
+                                            egui::text::CCursor::new(len),
+                                        ),
+                                    ));
+                                    state.store(ui.ctx(), resp.id);
+                                }
+                                self.renaming_just_started = false;
+                            }
+                            let enter = ui.input(|inp| inp.key_pressed(egui::Key::Enter));
+                            let esc = ui.input(|inp| inp.key_pressed(egui::Key::Escape));
+                            if enter || resp.lost_focus() {
+                                let new_name = self.renaming_tab_buf.trim().to_string();
+                                if !new_name.is_empty() {
+                                    self.tabs[i].title = new_name;
+                                    save_after_rename = true;
+                                }
+                                self.renaming_tab_index = None;
+                                self.suppress_terminal_input_frames = 2;
+                            } else if esc {
+                                self.renaming_tab_index = None;
+                                self.suppress_terminal_input_frames = 2;
+                            }
+                        } else {
+// === START: [2026-11-27] Полоса прогресса сверху, подчёркивание активности снизу и настройка 🔔 в контекстном меню вкладки ===
+                            let notify_icon = if self.tabs[i].any_notify() { "🔔 " } else { "" };
+                            let pane_badge = if self.tabs[i].panes.len() > 1 {
+                                format!(" [{}]", self.tabs[i].panes.len())
+                            } else {
+                                String::new()
+                            };
+                            let label_text = format!("{}  {}{}{}", i + 1, notify_icon, self.tabs[i].title, pane_badge);
+                            let unread = self.tabs[i].has_unread();
+                            let rich = if is_active {
+                                RichText::new(label_text).color(Color32::WHITE).strong()
+                            } else if unread {
+                                RichText::new(label_text).color(Color32::from_rgb(226, 232, 240))
+                            } else {
+                                RichText::new(label_text).color(Color32::from_rgb(155, 165, 180))
+                            };
+
+                            let tab_resp = ui
+                                .add(egui::SelectableLabel::new(is_active, rich))
+                                .interact(Sense::click_and_drag());
+                            let t_rect = tab_resp.rect;
+                            tab_rects.push((i, t_rect));
+
+                            // Полоса прогресса сверху над заголовком вкладки (как в Tabby)
+                            if let Some(pct) = self.tabs[i].max_progress() {
+                                let p_rect = Rect::from_min_max(
+                                    t_rect.min,
+                                    Pos2::new(t_rect.min.x + t_rect.width() * pct.clamp(0.05, 1.0), t_rect.min.y + 2.5),
+                                );
+                                ui.painter().rect_filled(p_rect, 0.0, Color32::from_rgb(56, 189, 248));
+                            }
+
+                            // Подчёркивание снизу для новой активности в неактивной вкладке
+                            if unread && !is_active {
+                                let u_rect = Rect::from_min_max(
+                                    Pos2::new(t_rect.min.x, t_rect.max.y - 2.0),
+                                    t_rect.max,
+                                );
+                                ui.painter().rect_filled(u_rect, 0.0, Color32::from_rgb(59, 130, 246));
+                            }
+
+                            if tab_resp.clicked() {
+                                self.active_tab_index = i;
+                                self.clear_selection();
+                            }
+                            if tab_resp.double_clicked() {
+                                start_rename = Some(i);
+                            }
+                            if tab_resp.drag_started() {
+                                self.dragging_tab_index = Some(i);
+                                self.active_tab_index = i;
+                            }
+
+                            tab_resp.context_menu(|ui| {
+                                if ui.button("✏ Переименовать").clicked() {
+                                    start_rename = Some(i);
+                                    ui.close_menu();
+                                }
+                                if ui.button("🔄 Переподключить вкладку").clicked() {
+                                    tab_to_reconnect = Some(i);
+                                    ui.close_menu();
+                                }
+                                let mut notify_val = self.tabs[i].any_notify();
+                                if ui
+                                    .checkbox(&mut notify_val, "🔔 Уведомить о завершении команды")
+                                    .changed()
+                                {
+                                    self.tabs[i].set_all_notify(notify_val);
+                                }
+                                ui.separator();
+                                if i > 0 && ui.button("◀ Сдвинуть влево (Cmd+Shift+←)").clicked() {
+                                    swap_tabs = Some((i, i - 1));
+                                    ui.close_menu();
+                                }
+                                if i + 1 < num_tabs && ui.button("▶ Сдвинуть вправо (Cmd+Shift+→)").clicked() {
+                                    swap_tabs = Some((i, i + 1));
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui.button("❌ Закрыть вкладку").clicked() {
+                                    tab_to_close = Some(i);
+                                    ui.close_menu();
+                                }
+                            });
+// === END: [2026-11-27] Полоса прогресса сверху, подчёркивание активности снизу и настройка 🔔 в контекстном меню вкладки ===
+
+                            if is_active && ui.small_button("×").clicked() {
+                                tab_to_close = Some(i);
+                            }
+                        }
+                    }
+
+                    // Плавная перестановка по координате курсора относительно центров соседних вкладок
+                    if let Some(drag_idx) = self.dragging_tab_index {
+                        let primary_down = ctx.input(|inp| inp.pointer.primary_down());
+                        if primary_down {
+                            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                            if let Some(pos) = ctx.input(|inp| inp.pointer.hover_pos()) {
+                                if drag_idx > 0 {
+                                    if let Some((_, left_r)) = tab_rects.iter().find(|(idx, _)| *idx == drag_idx - 1) {
+                                        if pos.x < left_r.center().x {
+                                            swap_tabs = Some((drag_idx, drag_idx - 1));
+                                            self.dragging_tab_index = Some(drag_idx - 1);
+                                        }
+                                    }
+                                }
+                                if swap_tabs.is_none() && drag_idx + 1 < num_tabs {
+                                    if let Some((_, right_r)) = tab_rects.iter().find(|(idx, _)| *idx == drag_idx + 1) {
+                                        if pos.x > right_r.center().x {
+                                            swap_tabs = Some((drag_idx, drag_idx + 1));
+                                            self.dragging_tab_index = Some(drag_idx + 1);
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            self.dragging_tab_index = None;
+                            self.save_tabs_state();
+                        }
+                    }
+// === END: [2026-11-27] Плавное перетаскивание вкладок мышью по центрам прямоугольников ===
+
+                    if let Some(i) = start_rename {
+                        self.renaming_tab_index = Some(i);
+                        self.renaming_tab_buf = self.tabs[i].title.clone();
+                        self.renaming_just_started = true;
+                    }
+                    if let Some((a, b)) = swap_tabs {
+                        self.tabs.swap(a, b);
+                        if self.active_tab_index == a {
+                            self.active_tab_index = b;
+                        } else if self.active_tab_index == b {
+                            self.active_tab_index = a;
+                        }
+                        self.save_tabs_state();
+                    }
+                    if save_after_rename {
+                        self.save_tabs_state();
+                    }
+
+                    if let Some(idx) = tab_to_reconnect {
+                        let ctx_opt = Some(ctx.clone());
+                        if let Some(t) = self.tabs.get_mut(idx) {
+                            t.reconnect_all(ctx_opt);
+                        }
+                    }
+                    if let Some(idx) = tab_to_close {
+                        self.active_tab_index = idx;
+                        self.close_current_tab();
+                    }
+
+                    // --- ПРАВАЯ ЧАСТЬ: Все управляющие кнопки в одну строку справа ---
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("⚙").on_hover_text("Настройки и профили").clicked() {
+                            self.show_settings_modal = true;
+                        }
+
+                        if ui.button("A+").on_hover_text("Увеличить шрифт").clicked() {
+                            self.profile_store.font_size = (self.profile_store.font_size + 1.0).min(28.0);
+                            self.save_config_now();
+                        }
+                        ui.label(
+                            RichText::new(format!("{:.0}px", self.profile_store.font_size))
+                                .color(Color32::from_rgb(180, 190, 205)),
+                        );
+                        if ui.button("A-").on_hover_text("Уменьшить шрифт").clicked() {
+                            self.profile_store.font_size = (self.profile_store.font_size - 1.0).max(10.0);
+                            self.save_config_now();
+                        }
+
+                        ui.separator();
+
+                        // Кнопка SFTP Файлы для текущей активной панели
+                        if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
+                            if let Some(sess) = tab.active_session_mut() {
+                                if sess.is_ssh() {
+                                    let btn = if sess.sftp_open {
+                                        RichText::new("📁 Файлы").color(Color32::from_rgb(96, 165, 250)).strong()
+                                    } else {
+                                        RichText::new("📁 Файлы").color(Color32::from_rgb(226, 232, 240))
+                                    };
+                                    if ui.button(btn).clicked() {
+                                        sess.sftp_open = !sess.sftp_open;
+                                        if sess.sftp_open {
+                                            self.sftp_panel_gen = self.sftp_panel_gen.wrapping_add(1);
+                                            self.sftp_last_sig = (String::new(), 0);
+                                            sess.request_sftp_list("");
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+// === START: [2026-11-27] Кнопки Broadcast и Split в верхней панели ===
+                        if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
+                            if tab.panes.len() > 1 {
+                                let b_text = match tab.broadcast_mode {
+                                    BroadcastMode::Off => RichText::new("📡 Выкл")
+                                        .color(Color32::from_rgb(155, 165, 180)),
+                                    BroadcastMode::All => RichText::new(format!("📡 Все ({})", tab.panes.len()))
+                                        .color(Color32::from_rgb(251, 146, 60))
+                                        .strong(),
+                                    BroadcastMode::Selected => {
+                                        let cnt = tab.target_pane_indices().len();
+                                        RichText::new(format!("📡 Выбр ({}/{})", cnt, tab.panes.len()))
+                                            .color(Color32::from_rgb(250, 204, 21))
+                                            .strong()
+                                    }
+                                };
+                                ui.menu_button(b_text, |ui| {
+                                    if ui
+                                        .selectable_label(tab.broadcast_mode == BroadcastMode::Off, "Выкл (только активная)")
+                                        .clicked()
+                                    {
+                                        tab.broadcast_mode = BroadcastMode::Off;
+                                        ui.close_menu();
+                                    }
+                                    if ui
+                                        .selectable_label(tab.broadcast_mode == BroadcastMode::All, "📡 Во все панели вкладки")
+                                        .clicked()
+                                    {
+                                        tab.broadcast_mode = BroadcastMode::All;
+                                        tab.broadcast_targets = (0..tab.panes.len()).collect();
+                                        ui.close_menu();
+                                    }
+                                    if ui
+                                        .selectable_label(tab.broadcast_mode == BroadcastMode::Selected, "📡 В выбранные панели:")
+                                        .clicked()
+                                    {
+                                        tab.broadcast_mode = BroadcastMode::Selected;
+                                    }
+                                    ui.separator();
+                                    for idx in 0..tab.panes.len() {
+                                        let mut checked = tab.broadcast_mode == BroadcastMode::All
+                                            || (tab.broadcast_mode == BroadcastMode::Selected
+                                                && tab.broadcast_targets.contains(&idx));
+                                        let label = format!("[{}] {}", idx + 1, tab.panes[idx].title);
+                                        if ui.checkbox(&mut checked, label).changed() {
+                                            if tab.broadcast_mode == BroadcastMode::All {
+                                                tab.broadcast_targets = (0..tab.panes.len()).collect();
+                                            }
+                                            tab.broadcast_mode = BroadcastMode::Selected;
+                                            if checked {
+                                                tab.broadcast_targets.insert(idx);
+                                            } else {
+                                                tab.broadcast_targets.remove(&idx);
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                        }
+
+                        if !self.tabs.is_empty() {
+                            if ui
+                                .button("🔄")
+                                .on_hover_text("Переподключить все панели вкладки")
+                                .clicked()
+                            {
+                                let ctx_opt = Some(ctx.clone());
+                                if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
+                                    tab.reconnect_all(ctx_opt);
+                                }
+                            }
+                            if ui
+                                .button("⬓")
+                                .on_hover_text("Разделить вниз (Cmd+Shift+D)")
+                                .clicked()
+                            {
+                                self.pending_split = Some(false);
+                                self.open_quick_connect();
+                            }
+                            if ui
+                                .button("◫")
+                                .on_hover_text("Разделить вправо (Cmd+D)")
+                                .clicked()
+                            {
+                                self.pending_split = Some(true);
+                                self.open_quick_connect();
+                            }
+                        }
+// === END: [2026-11-27] Кнопки Broadcast и Split в верхней панели ===
+
+                        if ui
+                            .button(
+                                RichText::new("🔌 Подключиться")
+                                    .color(Color32::from_rgb(74, 222, 128)),
+                            )
+                            .on_hover_text("Быстрое подключение (Cmd+E)")
+                            .clicked()
+                        {
+                            self.pending_split = None;
+                            self.open_quick_connect();
+                        }
+
+                        if ui
+                            .button("➕ Вкладка")
+                            .on_hover_text("Новая локальная консоль (Cmd+T)")
+                            .clicked()
+                        {
+                            self.open_local_tab();
+                        }
+                    });
+                });
+            });
+    }
+}
+
+// === START: [2026-11-30] Unit-тесты SplitNode (split_leaf и remove_leaf с переиндексацией) ===
+#[cfg(test)]
+mod tests {
+    use super::SplitNode;
+
+    #[test]
+    fn split_and_remove_leaf_reindexes_tree() {
+        let mut root = SplitNode::Leaf(0);
+        assert!(root.split_leaf(0, 1, true));
+        assert!(root.split_leaf(1, 2, false));
+
+        // Удаляем средний лист (1) -> лист 2 должен переиндексироваться в 1, а правое поддерево свернуться
+        let after = root.remove_leaf(1).expect("tree should remain");
+        match after {
+            SplitNode::Split {
+                horizontal: true,
+                first,
+                second,
+                ..
+            } => {
+                assert!(matches!(*first, SplitNode::Leaf(0)));
+                assert!(matches!(*second, SplitNode::Leaf(1)));
+            }
+            _ => panic!("expected horizontal split with reindexed leaves"),
+        }
+    }
+
+    #[test]
+    fn remove_last_leaf_returns_none() {
+        let root = SplitNode::Leaf(0);
+        assert!(root.remove_leaf(0).is_none());
+    }
+}
+// === END: [2026-11-30] Unit-тесты SplitNode (split_leaf и remove_leaf с переиндексацией) ===
+// === END: [2026-11-30] Модуль вкладок и Split-дерева (выделен из app.rs) ===

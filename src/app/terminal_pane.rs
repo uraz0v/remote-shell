@@ -1,0 +1,796 @@
+// === START: [2026-11-30] Модуль рендера SplitNode и терминальных панелей (выделен из app.rs) ===
+use super::hotkeys::key_to_ctrl_byte;
+use super::rdp_pane::render_rdp_pane;
+use super::tabs::{BroadcastMode, SplitNode};
+use crate::profile::{HighlightSettings, Profile, RdpQuality};
+use crate::session::Session;
+use crate::terminal::{vt_color_to_egui, ThemePalette};
+use eframe::egui::{self, Color32, FontId, Id, Key, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+use std::collections::HashSet;
+
+pub(super) struct PaneRenderCtx<'a> {
+    pub ctx: &'a egui::Context,
+    pub font_size: f32,
+    pub palette: &'a ThemePalette,
+    pub modal_open: bool,
+    pub wants_kb_elsewhere: bool,
+    pub suppress_input: bool,
+    pub highlight_settings: &'a HighlightSettings,
+    pub term_id: Id,
+    pub active_pane: usize,
+    pub total_panes: usize,
+    pub broadcast_mode: BroadcastMode,
+    pub broadcast_targets: &'a HashSet<usize>,
+    pub rdp_fs_hotkey_label: &'a str,
+    pub sel_start: &'a mut Option<(usize, usize)>,
+    pub sel_end: &'a mut Option<(usize, usize)>,
+    pub is_selecting: &'a mut bool,
+    pub focus_pane: &'a mut Option<usize>,
+    pub close_pane_idx: &'a mut Option<usize>,
+    pub reconnect_pane_idx: &'a mut Option<usize>,
+    pub toggle_bcast_idx: &'a mut Option<usize>,
+    pub toggle_notify_idx: &'a mut Option<usize>,
+    pub split_local_req: &'a mut Option<bool>,
+    pub split_ssh_req: &'a mut Option<bool>,
+    pub dup_ssh_req: &'a mut Option<(Profile, bool)>,
+    pub save_rdp_stretch_req: &'a mut Option<(String, bool)>,
+    pub save_rdp_quality_req: &'a mut Option<(String, RdpQuality)>,
+    pub pending_input: &'a mut Vec<u8>,
+    pub pending_paste: &'a mut Option<String>,
+    pub rdp_fullscreen: &'a mut bool,
+    pub rdp_prev_mods: &'a mut egui::Modifiers,
+}
+
+pub(super) fn render_split_node(
+    ui: &mut egui::Ui,
+    node: &mut SplitNode,
+    panes: &mut [Session],
+    rect: Rect,
+    id_prefix: &str,
+    rcx: &mut PaneRenderCtx<'_>,
+) {
+    match node {
+        SplitNode::Leaf(idx) => {
+            let pane_idx = *idx;
+            if pane_idx < panes.len() {
+                render_single_pane(ui, &mut panes[pane_idx], pane_idx, rect, rcx);
+            }
+        }
+        SplitNode::Split {
+            horizontal,
+            ratio,
+            first,
+            second,
+        } => {
+            let splitter_thickness = 4.0f32;
+            let (first_rect, splitter_rect, second_rect) = if *horizontal {
+                let w = (rect.width() - splitter_thickness).max(40.0);
+                let w1 = (w * *ratio).floor().clamp(80.0, (w - 80.0).max(80.0));
+                let r1 = Rect::from_min_max(rect.min, Pos2::new(rect.min.x + w1, rect.max.y));
+                let sr = Rect::from_min_max(
+                    Pos2::new(rect.min.x + w1, rect.min.y),
+                    Pos2::new(rect.min.x + w1 + splitter_thickness, rect.max.y),
+                );
+                let r2 = Rect::from_min_max(Pos2::new(sr.max.x, rect.min.y), rect.max);
+                (r1, sr, r2)
+            } else {
+                let h = (rect.height() - splitter_thickness).max(40.0);
+                let h1 = (h * *ratio).floor().clamp(60.0, (h - 60.0).max(60.0));
+                let r1 = Rect::from_min_max(rect.min, Pos2::new(rect.max.x, rect.min.y + h1));
+                let sr = Rect::from_min_max(
+                    Pos2::new(rect.min.x, rect.min.y + h1),
+                    Pos2::new(rect.max.x, rect.min.y + h1 + splitter_thickness),
+                );
+                let r2 = Rect::from_min_max(Pos2::new(rect.min.x, sr.max.y), rect.max);
+                (r1, sr, r2)
+            };
+
+            let split_id = Id::new(format!("{}_split", id_prefix));
+            let resp = ui.interact(splitter_rect, split_id, Sense::drag());
+            if resp.hovered() || resp.dragged() {
+                rcx.ctx.set_cursor_icon(if *horizontal {
+                    egui::CursorIcon::ResizeHorizontal
+                } else {
+                    egui::CursorIcon::ResizeVertical
+                });
+            }
+            if resp.dragged() {
+                let delta = resp.drag_delta();
+                if *horizontal && rect.width() > 40.0 {
+                    *ratio = (*ratio + delta.x / rect.width()).clamp(0.15, 0.85);
+                } else if !*horizontal && rect.height() > 40.0 {
+                    *ratio = (*ratio + delta.y / rect.height()).clamp(0.15, 0.85);
+                }
+            }
+
+            let split_color = if resp.hovered() || resp.dragged() {
+                Color32::from_rgb(56, 189, 248)
+            } else {
+                Color32::from_rgb(42, 48, 60)
+            };
+            ui.painter().rect_filled(splitter_rect, 0.0, split_color);
+
+            let id1 = format!("{}_0", id_prefix);
+            let id2 = format!("{}_1", id_prefix);
+            render_split_node(ui, first, panes, first_rect, &id1, rcx);
+            render_split_node(ui, second, panes, second_rect, &id2, rcx);
+        }
+    }
+}
+
+fn render_single_pane(
+    ui: &mut egui::Ui,
+    session: &mut Session,
+    pane_idx: usize,
+    pane_rect: Rect,
+    rcx: &mut PaneRenderCtx<'_>,
+) {
+    let is_active = pane_idx == rcx.active_pane;
+    let is_bcast_target = match rcx.broadcast_mode {
+        BroadcastMode::Off => false,
+        BroadcastMode::All => true,
+        BroadcastMode::Selected => rcx.broadcast_targets.contains(&pane_idx),
+    };
+    let active_sends_broadcast = match rcx.broadcast_mode {
+        BroadcastMode::Off => false,
+        BroadcastMode::All => true,
+        BroadcastMode::Selected => rcx.broadcast_targets.contains(&rcx.active_pane),
+    };
+
+    let term_rect;
+    if rcx.total_panes > 1 {
+        let header_h = 22.0f32;
+        let header_rect = Rect::from_min_max(
+            pane_rect.min,
+            Pos2::new(pane_rect.max.x, (pane_rect.min.y + header_h).min(pane_rect.max.y)),
+        );
+        term_rect = Rect::from_min_max(
+            Pos2::new(pane_rect.min.x + 2.0, header_rect.max.y + 1.0),
+            Pos2::new(pane_rect.max.x - 2.0, pane_rect.max.y - 2.0),
+        );
+
+        let header_bg = if is_active {
+            Color32::from_rgb(24, 34, 48)
+        } else {
+            Color32::from_rgb(16, 20, 28)
+        };
+        ui.painter().rect_filled(header_rect, 0.0, header_bg);
+
+        let border_col = if is_bcast_target && active_sends_broadcast {
+            if is_active {
+                Color32::from_rgb(251, 146, 60)
+            } else {
+                Color32::from_rgb(217, 119, 6)
+            }
+        } else if is_active {
+            Color32::from_rgb(56, 189, 248)
+        } else if is_bcast_target {
+            Color32::from_rgb(140, 90, 40)
+        } else {
+            Color32::from_rgb(38, 44, 56)
+        };
+        ui.painter()
+            .rect_stroke(pane_rect, 0.0, Stroke::new(1.2_f32, border_col));
+
+        ui.allocate_new_ui(
+            egui::UiBuilder::new().max_rect(header_rect.shrink2(Vec2::new(6.0, 2.0))),
+            |ui| {
+                ui.horizontal(|ui| {
+                    let title_col = if is_active {
+                        Color32::WHITE
+                    } else {
+                        Color32::from_rgb(160, 170, 185)
+                    };
+                    let lbl = ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("[{}] {}", pane_idx + 1, session.title))
+                                .size(12.0)
+                                .color(title_col)
+                                .strong(),
+                        )
+                        .sense(Sense::click()),
+                    );
+                    if lbl.clicked() {
+                        *rcx.focus_pane = Some(pane_idx);
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("×").on_hover_text("Закрыть панель").clicked() {
+                            *rcx.close_pane_idx = Some(pane_idx);
+                        }
+                        if ui
+                            .small_button("🔄")
+                            .on_hover_text("Переподключить панель")
+                            .clicked()
+                        {
+                            *rcx.reconnect_pane_idx = Some(pane_idx);
+                        }
+                        let bcast_btn = if is_bcast_target {
+                            RichText::new("📡").color(Color32::from_rgb(251, 146, 60))
+                        } else {
+                            RichText::new("📡").color(Color32::from_rgb(110, 120, 135))
+                        };
+                        if ui
+                            .small_button(bcast_btn)
+                            .on_hover_text("Включить/выключить участие окна в рассылке (если выключено — ввод остаётся только в этом окне)")
+                            .clicked()
+                        {
+                            *rcx.toggle_bcast_idx = Some(pane_idx);
+                        }
+                        let notify_btn = if session.notify_on_finish {
+                            RichText::new("🔔").color(Color32::from_rgb(250, 204, 21))
+                        } else {
+                            RichText::new("🔔").color(Color32::from_rgb(110, 120, 135))
+                        };
+                        if ui
+                            .small_button(notify_btn)
+                            .on_hover_text("Уведомить о завершении команды в этом окне")
+                            .clicked()
+                        {
+                            *rcx.toggle_notify_idx = Some(pane_idx);
+                        }
+                    });
+                });
+            },
+        );
+    } else {
+        term_rect = pane_rect.shrink(2.0);
+    }
+
+    if session.is_rdp() {
+        render_rdp_pane(ui, session, pane_idx, is_active, term_rect, rcx);
+        return;
+    }
+    session.terminal.set_repaint_ctx(rcx.ctx);
+
+    let font_id = FontId::monospace(rcx.font_size);
+    let (char_w, line_h) = ui.fonts(|f| {
+        let glyph_w = f.glyph_width(&font_id, 'W');
+        let row_h = f.row_height(&font_id);
+        (glyph_w.max(6.0), (row_h * 1.15).max(12.0))
+    });
+
+    let cols = ((term_rect.width() / char_w).floor() as u16).max(20);
+    let rows = ((term_rect.height() / line_h).floor() as u16).max(5);
+    session.resize(cols, rows);
+    session.flush_pending_resize();
+
+    let interact_id = if is_active {
+        rcx.term_id
+    } else {
+        Id::new(("pane_canvas", pane_idx))
+    };
+    let response = ui.interact(term_rect, interact_id, Sense::click_and_drag());
+
+    if !rcx.modal_open && (response.clicked() || response.drag_started()) {
+        *rcx.focus_pane = Some(pane_idx);
+        rcx.ctx.memory_mut(|m| m.request_focus(rcx.term_id));
+    }
+
+    if is_active {
+        if let Some(pointer_pos) = response.interact_pointer_pos() {
+            let rel_x = (pointer_pos.x - term_rect.min.x).max(0.0);
+            let rel_y = (pointer_pos.y - term_rect.min.y).max(0.0);
+            let c = ((rel_x / char_w).floor() as usize).min(cols as usize - 1);
+            let r = ((rel_y / line_h).floor() as usize).min(rows as usize - 1);
+
+            if response.drag_started() {
+                *rcx.sel_start = Some((r, c));
+                *rcx.sel_end = Some((r, c));
+                *rcx.is_selecting = true;
+            } else if response.dragged() && *rcx.is_selecting {
+                *rcx.sel_end = Some((r, c));
+            } else if response.clicked() {
+                *rcx.sel_start = None;
+                *rcx.sel_end = None;
+                *rcx.is_selecting = false;
+            }
+        }
+        if response.drag_stopped() {
+            *rcx.is_selecting = false;
+        }
+    }
+
+    let mut ctx_copy = false;
+    let mut ctx_paste = false;
+    let mut ctx_reconnect = false;
+    let mut ctx_split_ssh_h = false;
+    let mut ctx_split_ssh_v = false;
+    let mut ctx_split_loc_h = false;
+    let mut ctx_split_loc_v = false;
+    let mut ctx_dup_h = false;
+    let mut ctx_close = false;
+    let has_prof = session.is_ssh();
+
+    response.context_menu(|ui| {
+        if ui
+            .add_enabled(
+                is_active && rcx.sel_start.is_some(),
+                egui::Button::new("📋 Копировать (Cmd+C)"),
+            )
+            .clicked()
+        {
+            ctx_copy = true;
+            ui.close_menu();
+        }
+        if ui.button("📥 Вставить (Cmd+V)").clicked() {
+            ctx_paste = true;
+            ui.close_menu();
+        }
+        if ui.button("🔄 Переподключить это окно").clicked() {
+            ctx_reconnect = true;
+            ui.close_menu();
+        }
+        let mut notify_pane_val = session.notify_on_finish;
+        if ui
+            .checkbox(&mut notify_pane_val, "🔔 Уведомить о завершении команды")
+            .changed()
+        {
+            *rcx.toggle_notify_idx = Some(pane_idx);
+        }
+        ui.separator();
+        if ui.button("◫ Разделить вправо (SSH / Quick Connect)").clicked() {
+            ctx_split_ssh_h = true;
+            ui.close_menu();
+        }
+        if ui.button("⬓ Разделить вниз (SSH / Quick Connect)").clicked() {
+            ctx_split_ssh_v = true;
+            ui.close_menu();
+        }
+        if ui.button("◫ Локальный терминал вправо").clicked() {
+            ctx_split_loc_h = true;
+            ui.close_menu();
+        }
+        if ui.button("⬓ Локальный терминал вниз").clicked() {
+            ctx_split_loc_v = true;
+            ui.close_menu();
+        }
+        if has_prof && ui.button("📄 Дублировать SSH вправо").clicked() {
+            ctx_dup_h = true;
+            ui.close_menu();
+        }
+        if rcx.total_panes > 1 {
+            ui.separator();
+            if ui.button("❌ Закрыть панель").clicked() {
+                ctx_close = true;
+                ui.close_menu();
+            }
+        }
+    });
+
+    if ctx_copy {
+        if let (Some(s), Some(e)) = (*rcx.sel_start, *rcx.sel_end) {
+            let text = session.terminal.get_selected_text(s, e);
+            if !text.is_empty() {
+                rcx.ctx.copy_text(text.clone());
+                if let Ok(mut cb) = arboard::Clipboard::new() {
+                    let _ = cb.set_text(text);
+                }
+            }
+        }
+    }
+    if ctx_paste {
+        *rcx.focus_pane = Some(pane_idx);
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            if let Ok(text) = cb.get_text() {
+                *rcx.pending_paste = Some(text);
+            }
+        }
+    }
+    if ctx_reconnect {
+        *rcx.reconnect_pane_idx = Some(pane_idx);
+    }
+    if ctx_split_ssh_h {
+        *rcx.focus_pane = Some(pane_idx);
+        *rcx.split_ssh_req = Some(true);
+    }
+    if ctx_split_ssh_v {
+        *rcx.focus_pane = Some(pane_idx);
+        *rcx.split_ssh_req = Some(false);
+    }
+    if ctx_split_loc_h {
+        *rcx.focus_pane = Some(pane_idx);
+        *rcx.split_local_req = Some(true);
+    }
+    if ctx_split_loc_v {
+        *rcx.focus_pane = Some(pane_idx);
+        *rcx.split_local_req = Some(false);
+    }
+    if ctx_dup_h {
+        if let Some(p) = session.to_saved_tab().profile {
+            *rcx.focus_pane = Some(pane_idx);
+            *rcx.dup_ssh_req = Some((p, true));
+        }
+    }
+    if ctx_close {
+        *rcx.close_pane_idx = Some(pane_idx);
+    }
+
+    if is_active && !rcx.modal_open && !rcx.wants_kb_elsewhere && !rcx.suppress_input {
+        let app_cursor = session
+            .terminal
+            .parser
+            .lock()
+            .map(|p| p.screen().application_cursor())
+            .unwrap_or(false);
+
+        rcx.ctx.input(|i| {
+            for event in &i.events {
+                match event {
+                    egui::Event::Paste(text) => {
+                        *rcx.pending_paste = Some(text.clone());
+                    }
+                    egui::Event::Text(text) => {
+                        if !i.modifiers.command && !i.modifiers.ctrl && !i.modifiers.mac_cmd {
+                            rcx.pending_input.extend_from_slice(text.as_bytes());
+                        }
+                    }
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } => {
+                        if modifiers.ctrl && !modifiers.mac_cmd {
+                            if let Some(ctrl_byte) = key_to_ctrl_byte(*key) {
+                                rcx.pending_input.push(ctrl_byte);
+                                continue;
+                            }
+                        }
+                        if modifiers.mac_cmd || modifiers.command {
+                            continue;
+                        }
+
+                        let is_alt = modifiers.alt;
+                        match key {
+                            Key::Enter => rcx.pending_input.push(b'\r'),
+                            Key::Backspace => rcx.pending_input.push(0x7f),
+                            Key::Tab => rcx.pending_input.push(b'\t'),
+                            Key::Escape => rcx.pending_input.push(0x1b),
+                            Key::ArrowUp => rcx.pending_input.extend_from_slice(if app_cursor {
+                                b"\x1bOA"
+                            } else {
+                                b"\x1b[A"
+                            }),
+                            Key::ArrowDown => rcx.pending_input.extend_from_slice(if app_cursor {
+                                b"\x1bOB"
+                            } else {
+                                b"\x1b[B"
+                            }),
+                            Key::ArrowRight => {
+                                if is_alt {
+                                    rcx.pending_input.extend_from_slice(b"\x1bf");
+                                } else {
+                                    rcx.pending_input.extend_from_slice(if app_cursor {
+                                        b"\x1bOC"
+                                    } else {
+                                        b"\x1b[C"
+                                    });
+                                }
+                            }
+                            Key::ArrowLeft => {
+                                if is_alt {
+                                    rcx.pending_input.extend_from_slice(b"\x1bb");
+                                } else {
+                                    rcx.pending_input.extend_from_slice(if app_cursor {
+                                        b"\x1bOD"
+                                    } else {
+                                        b"\x1b[D"
+                                    });
+                                }
+                            }
+                            Key::Home => rcx.pending_input.extend_from_slice(b"\x1b[H"),
+                            Key::End => rcx.pending_input.extend_from_slice(b"\x1b[F"),
+                            Key::PageUp => rcx.pending_input.extend_from_slice(b"\x1b[5~"),
+                            Key::PageDown => rcx.pending_input.extend_from_slice(b"\x1b[6~"),
+                            Key::Delete => rcx.pending_input.extend_from_slice(b"\x1b[3~"),
+                            Key::F1 => rcx.pending_input.extend_from_slice(b"\x1bOP"),
+                            Key::F2 => rcx.pending_input.extend_from_slice(b"\x1bOQ"),
+                            Key::F3 => rcx.pending_input.extend_from_slice(b"\x1bOR"),
+                            Key::F4 => rcx.pending_input.extend_from_slice(b"\x1bOS"),
+                            Key::F5 => rcx.pending_input.extend_from_slice(b"\x1b[15~"),
+                            Key::F6 => rcx.pending_input.extend_from_slice(b"\x1b[17~"),
+                            Key::F7 => rcx.pending_input.extend_from_slice(b"\x1b[18~"),
+                            Key::F8 => rcx.pending_input.extend_from_slice(b"\x1b[19~"),
+                            Key::F9 => rcx.pending_input.extend_from_slice(b"\x1b[20~"),
+                            Key::F10 => rcx.pending_input.extend_from_slice(b"\x1b[21~"),
+                            Key::F11 => rcx.pending_input.extend_from_slice(b"\x1b[23~"),
+                            Key::F12 => rcx.pending_input.extend_from_slice(b"\x1b[24~"),
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+
+    if response.hovered() && !rcx.modal_open {
+        let scroll_y = rcx.ctx.input(|i| i.smooth_scroll_delta.y);
+        if scroll_y.abs() > 0.5 {
+            if let Ok(mut parser) = session.terminal.parser.lock() {
+                if !parser.screen().alternate_screen() {
+                    let cur_sb = parser.screen().scrollback();
+                    let lines_delta = ((scroll_y.abs() / line_h).round() as usize).max(1);
+                    let new_sb = if scroll_y > 0.0 {
+                        cur_sb.saturating_add(lines_delta)
+                    } else {
+                        cur_sb.saturating_sub(lines_delta)
+                    };
+                    parser.set_scrollback(new_sb);
+                }
+            }
+        }
+    }
+
+    let palette = rcx.palette;
+    let painter = ui.painter_at(term_rect);
+    let mut sb_info: Option<(usize, usize)> = None;
+    if let Ok(mut parser) = session.terminal.parser.lock() {
+        let is_alt_screen = parser.screen().alternate_screen();
+        let scrollback_offset = parser.screen().scrollback();
+        if !is_alt_screen {
+            parser.set_scrollback(usize::MAX);
+            let max_sb = parser.screen().scrollback();
+            parser.set_scrollback(scrollback_offset);
+            if max_sb > 0 {
+                sb_info = Some((scrollback_offset, max_sb));
+            }
+        }
+        let screen = parser.screen();
+        let (cur_row, cur_col) = screen.cursor_position();
+        let hide_cursor = screen.hide_cursor() || scrollback_offset > 0;
+
+        let sel_range = if is_active {
+            match (*rcx.sel_start, *rcx.sel_end) {
+                (Some(s), Some(e)) => Some(if s <= e { (s, e) } else { (e, s) }),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let cached_hl = if rcx.highlight_settings.enabled && !is_alt_screen {
+            Some(session.terminal.get_or_compute_highlights(
+                screen,
+                rows,
+                cols,
+                scrollback_offset,
+                rcx.highlight_settings,
+            ))
+        } else {
+            None
+        };
+        let mut run_text = String::with_capacity(cols as usize);
+
+        for r in 0..rows as usize {
+            let y = term_rect.min.y + (r as f32) * line_h;
+            let y_min = y.floor();
+            let y_max = (y + line_h).ceil();
+
+            let mut run_color: Option<Color32> = None;
+            let mut run_start_col: usize = 0;
+
+            for c in 0..=cols as usize {
+                let cell_bg = if c < cols as usize {
+                    let is_cursor =
+                        is_active && !hide_cursor && r == cur_row as usize && c == cur_col as usize;
+                    let is_selected = if let Some((s, e)) = sel_range {
+                        (r, c) >= s && (r, c) <= e
+                    } else {
+                        false
+                    };
+                    if is_cursor {
+                        Some(palette.cursor)
+                    } else if is_selected {
+                        Some(palette.selection)
+                    } else if let Some(cell) = screen.cell(r as u16, c as u16) {
+                        let mut fg = vt_color_to_egui(cell.fgcolor(), true, cell.bold(), palette);
+                        let mut bg = vt_color_to_egui(cell.bgcolor(), false, false, palette);
+                        if cell.inverse() {
+                            std::mem::swap(&mut fg, &mut bg);
+                        }
+                        if bg != palette.bg {
+                            Some(bg)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                if cell_bg != run_color {
+                    if let Some(col_val) = run_color {
+                        let x_min = (term_rect.min.x + (run_start_col as f32) * char_w).floor();
+                        let x_max = (term_rect.min.x + (c as f32) * char_w).ceil();
+                        painter.rect_filled(
+                            Rect::from_min_max(Pos2::new(x_min, y_min), Pos2::new(x_max, y_max)),
+                            0.0,
+                            col_val,
+                        );
+                    }
+                    run_color = cell_bg;
+                    run_start_col = c;
+                }
+            }
+
+            let row_hl = cached_hl
+                .as_ref()
+                .and_then(|v| v.get(r))
+                .and_then(|o| o.as_ref());
+
+            run_text.clear();
+            let mut run_text_start_col: usize = 0;
+            let mut run_text_fg = palette.fg;
+
+            for c in 0..cols as usize {
+                let x = term_rect.min.x + (c as f32) * char_w;
+                if let Some(cell) = screen.cell(r as u16, c as u16) {
+                    let mut fg = vt_color_to_egui(cell.fgcolor(), true, cell.bold(), palette);
+                    let mut bg = vt_color_to_egui(cell.bgcolor(), false, false, palette);
+
+                    if cell.inverse() {
+                        std::mem::swap(&mut fg, &mut bg);
+                    } else if matches!(cell.fgcolor(), vt100::Color::Default) {
+                        if let Some(hl_vec) = row_hl {
+                            if let Some(hl_col) = hl_vec.get(c).and_then(|v| *v) {
+                                fg = hl_col;
+                            }
+                        }
+                    }
+
+                    let is_cursor =
+                        is_active && !hide_cursor && r == cur_row as usize && c == cur_col as usize;
+                    if is_cursor {
+                        fg = palette.bg;
+                    }
+
+                    // === START: [2026-11-30] Zero-alloc на пустых ячейках (has_contents) ===
+                    let text = if cell.has_contents() {
+                        cell.contents()
+                    } else {
+                        String::new()
+                    };
+                    // === END: [2026-11-30] Zero-alloc на пустых ячейках (has_contents) ===
+                    let is_ascii_run = !is_cursor
+                        && text.len() == 1
+                        && text.as_bytes()[0].is_ascii_graphic();
+
+                    if is_ascii_run {
+                        if !run_text.is_empty() && run_text_fg == fg {
+                            run_text.push(text.as_bytes()[0] as char);
+                        } else {
+                            if !run_text.is_empty() {
+                                let rx = term_rect.min.x + (run_text_start_col as f32) * char_w;
+                                painter.text(
+                                    Pos2::new(rx, y + line_h * 0.05),
+                                    egui::Align2::LEFT_TOP,
+                                    &run_text,
+                                    font_id.clone(),
+                                    run_text_fg,
+                                );
+                                run_text.clear();
+                            }
+                            run_text_start_col = c;
+                            run_text_fg = fg;
+                            run_text.push(text.as_bytes()[0] as char);
+                        }
+                    } else {
+                        if !run_text.is_empty() {
+                            let rx = term_rect.min.x + (run_text_start_col as f32) * char_w;
+                            painter.text(
+                                Pos2::new(rx, y + line_h * 0.05),
+                                egui::Align2::LEFT_TOP,
+                                &run_text,
+                                font_id.clone(),
+                                run_text_fg,
+                            );
+                            run_text.clear();
+                        }
+                        if !text.is_empty() && text != " " {
+                            painter.text(
+                                Pos2::new(x, y + line_h * 0.05),
+                                egui::Align2::LEFT_TOP,
+                                text,
+                                font_id.clone(),
+                                fg,
+                            );
+                        }
+                    }
+
+                    if cell.underline() {
+                        painter.line_segment(
+                            [
+                                Pos2::new(x, y + line_h - 1.5),
+                                Pos2::new(x + char_w, y + line_h - 1.5),
+                            ],
+                            Stroke::new(1.0_f32, fg),
+                        );
+                    }
+                } else if !run_text.is_empty() {
+                    let rx = term_rect.min.x + (run_text_start_col as f32) * char_w;
+                    painter.text(
+                        Pos2::new(rx, y + line_h * 0.05),
+                        egui::Align2::LEFT_TOP,
+                        &run_text,
+                        font_id.clone(),
+                        run_text_fg,
+                    );
+                    run_text.clear();
+                }
+            }
+            if !run_text.is_empty() {
+                let rx = term_rect.min.x + (run_text_start_col as f32) * char_w;
+                painter.text(
+                    Pos2::new(rx, y + line_h * 0.05),
+                    egui::Align2::LEFT_TOP,
+                    &run_text,
+                    font_id.clone(),
+                    run_text_fg,
+                );
+                run_text.clear();
+            }
+        }
+        if scrollback_offset > 0 {
+            let badge_text = format!("↑ {}", scrollback_offset);
+            let badge_pos = Pos2::new(term_rect.max.x - 16.0, term_rect.max.y - 8.0);
+            let badge_rect = Rect::from_min_max(
+                Pos2::new(badge_pos.x - 56.0, badge_pos.y - 18.0),
+                badge_pos,
+            );
+            painter.rect_filled(badge_rect, 4.0, Color32::from_rgba_unmultiplied(30, 41, 59, 220));
+            painter.text(
+                badge_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                badge_text,
+                FontId::proportional(11.0),
+                Color32::from_rgb(56, 189, 248),
+            );
+        }
+    }
+
+    if let Some((sb_offset, max_sb)) = sb_info {
+        let track_w = 8.0f32;
+        let track_rect = Rect::from_min_max(
+            Pos2::new((term_rect.max.x - track_w).max(term_rect.min.x), term_rect.min.y + 2.0),
+            Pos2::new(term_rect.max.x, term_rect.max.y - 2.0),
+        );
+        let track_h = track_rect.height().max(24.0);
+        let total_lines = (rows as f32) + (max_sb as f32);
+        let thumb_h = ((rows as f32 / total_lines) * track_h).clamp(22.0, track_h);
+        let frac = 1.0 - (sb_offset as f32 / max_sb as f32).clamp(0.0, 1.0);
+        let thumb_y = track_rect.min.y + frac * (track_h - thumb_h);
+        let thumb_rect = Rect::from_min_max(
+            Pos2::new(track_rect.min.x + 1.0, thumb_y),
+            Pos2::new(track_rect.max.x - 1.0, thumb_y + thumb_h),
+        );
+
+        let sb_resp = ui.interact(track_rect, Id::new(("pane_sb", pane_idx)), Sense::click_and_drag());
+        if (sb_resp.clicked() || sb_resp.dragged()) && !rcx.modal_open {
+            if let Some(pos) = sb_resp.interact_pointer_pos() {
+                let travel = (track_h - thumb_h).max(1.0);
+                let new_frac = ((pos.y - track_rect.min.y - thumb_h * 0.5) / travel).clamp(0.0, 1.0);
+                let new_sb = ((1.0 - new_frac) * (max_sb as f32)).round() as usize;
+                if let Ok(mut parser) = session.terminal.parser.lock() {
+                    parser.set_scrollback(new_sb);
+                }
+            }
+        }
+
+        painter.rect_filled(
+            track_rect,
+            3.0,
+            Color32::from_rgba_unmultiplied(30, 36, 48, 85),
+        );
+        let thumb_col = if sb_resp.hovered() || sb_resp.dragged() {
+            Color32::from_rgb(96, 165, 250)
+        } else {
+            Color32::from_rgba_unmultiplied(130, 145, 170, 160)
+        };
+        painter.rect_filled(thumb_rect, 3.0, thumb_col);
+    }
+}
+// === END: [2026-11-30] Модуль рендера SplitNode и терминальных панелей (выделен из app.rs) ===

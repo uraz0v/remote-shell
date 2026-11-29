@@ -161,6 +161,24 @@ fn highlight_settings_sig(cfg: &crate::profile::HighlightSettings) -> u64 {
     cfg.hash(&mut hasher);
     hasher.finish()
 }
+
+// === START: [2026-11-30] Безопасная обрезка raw_history по границам строк и UTF-8 ===
+fn trim_raw_history(hist: &mut VecDeque<u8>, max_bytes: usize) {
+    if hist.len() <= max_bytes {
+        return;
+    }
+    let mut cut = hist.len() - max_bytes;
+    let search_end = (cut + 4096).min(hist.len());
+    if let Some(rel_nl) = (cut..search_end).position(|idx| hist[idx] == b'\n') {
+        cut = (cut + rel_nl + 1).min(hist.len());
+    } else {
+        while cut < hist.len() && (hist[cut] & 0xC0) == 0x80 {
+            cut += 1;
+        }
+    }
+    hist.drain(..cut);
+}
+// === END: [2026-11-30] Безопасная обрезка raw_history по границам строк и UTF-8 ===
 // === END: [2026-11-27] Кеш семантической подсветки и прямое пробуждение UI из SharedTerminal ===
 
 #[derive(Clone)]
@@ -187,6 +205,20 @@ impl SharedTerminal {
             hl_cache: Arc::new(Mutex::new(HighlightCache::default())),
         }
     }
+
+// === START: [2026-11-30] Лёгкая заглушка SharedTerminal для RDP-вкладок (без лишнего scrollback буфера) ===
+    pub fn empty_stub() -> Self {
+        Self {
+            parser: Arc::new(Mutex::new(Parser::new(1, 1, 0))),
+            raw_history: Arc::new(Mutex::new(VecDeque::new())),
+            output_seq: Arc::new(AtomicU64::new(0)),
+            last_output_ms: Arc::new(AtomicU64::new(now_millis())),
+            progress: Arc::new(Mutex::new(None)),
+            repaint_ctx: Arc::new(Mutex::new(None)),
+            hl_cache: Arc::new(Mutex::new(HighlightCache::default())),
+        }
+    }
+// === END: [2026-11-30] Лёгкая заглушка SharedTerminal для RDP-вкладок (без лишнего scrollback буфера) ===
 
     pub fn set_repaint_ctx(&self, ctx: &egui::Context) {
         if let Ok(mut guard) = self.repaint_ctx.try_lock() {
@@ -224,10 +256,13 @@ impl SharedTerminal {
             row_chars.clear();
             let mut has_non_space = false;
             for c in 0..cols {
+// === START: [2026-11-30] Проверка has_contents() чтобы избежать аллокаций на пустых ячейках ===
                 let ch = screen
                     .cell(r, c)
+                    .filter(|cell| cell.has_contents())
                     .and_then(|cell| cell.contents().chars().next())
                     .unwrap_or(' ');
+// === END: [2026-11-30] Проверка has_contents() чтобы избежать аллокаций на пустых ячейках ===
                 if ch != ' ' {
                     has_non_space = true;
                 }
@@ -259,10 +294,9 @@ impl SharedTerminal {
     pub fn write_bytes_with_replies(&self, bytes: &[u8]) -> Vec<u8> {
         if let Ok(mut hist) = self.raw_history.lock() {
             hist.extend(bytes);
-            if hist.len() > MAX_RAW_HISTORY_BYTES {
-                let excess = hist.len() - MAX_RAW_HISTORY_BYTES;
-                hist.drain(..excess);
-            }
+// === START: [2026-11-30] Безопасная обрезка raw_history по границам строк и UTF-8 ===
+            trim_raw_history(&mut hist, MAX_RAW_HISTORY_BYTES);
+// === END: [2026-11-30] Безопасная обрезка raw_history по границам строк и UTF-8 ===
         }
 
         let mut replies = Vec::new();
@@ -423,12 +457,13 @@ impl SharedTerminal {
             let mut row_str = String::new();
             for c in 0..cols {
                 if let Some(cell) = screen.cell(r, c) {
-                    let t = cell.contents();
-                    if t.is_empty() {
-                        row_str.push(' ');
+// === START: [2026-11-30] Zero-alloc на пустых ячейках в get_recent_lines и get_selected_text ===
+                    if cell.has_contents() {
+                        row_str.push_str(&cell.contents());
                     } else {
-                        row_str.push_str(&t);
+                        row_str.push(' ');
                     }
+// === END: [2026-11-30] Zero-alloc на пустых ячейках в get_recent_lines и get_selected_text ===
                 }
             }
             if screen.row_wrapped(r) && r + 1 < rows {
@@ -472,12 +507,13 @@ impl SharedTerminal {
             let mut line_str = String::new();
             for c in col_start..=col_end {
                 if let Some(cell) = screen.cell(r as u16, c as u16) {
-                    let text = cell.contents();
-                    if text.is_empty() {
-                        line_str.push(' ');
+// === START: [2026-11-30] Zero-alloc на пустых ячейках в get_selected_text ===
+                    if cell.has_contents() {
+                        line_str.push_str(&cell.contents());
                     } else {
-                        line_str.push_str(&text);
+                        line_str.push(' ');
                     }
+// === END: [2026-11-30] Zero-alloc на пустых ячейках в get_selected_text ===
                 }
             }
             out.push_str(line_str.trim_end());
@@ -579,9 +615,11 @@ fn match_ascii_ci(chars: &[char], pos: usize, pattern: &str) -> Option<usize> {
     }
     for (k, &b) in pb.iter().enumerate() {
         let c = chars[pos + k];
-        if !c.is_ascii() || (c as u8).to_ascii_uppercase() != b.to_ascii_uppercase() {
+// === START: [2026-11-30] Использование eq_ignore_ascii_case (clippy) ===
+        if !c.is_ascii() || !(c as u8).eq_ignore_ascii_case(&b) {
             return None;
         }
+// === END: [2026-11-30] Использование eq_ignore_ascii_case (clippy) ===
     }
     let left_ok = pos == 0 || !is_ident_char(chars[pos - 1]);
     let right_ok = pos + pb.len() == chars.len() || !is_ident_char(chars[pos + pb.len()]);
@@ -663,16 +701,17 @@ fn try_match_number_unit(chars: &[char], pos: usize) -> Option<usize> {
     }
     let mut cur = pos;
     while cur < chars.len() {
-        if chars[cur].is_ascii_digit() {
-            cur += 1;
-        } else if (chars[cur] == '.' || chars[cur] == ',')
-            && cur + 1 < chars.len()
-            && chars[cur + 1].is_ascii_digit()
+// === START: [2026-11-30] Объединение одинаковых веток в try_match_number_unit (clippy) ===
+        if chars[cur].is_ascii_digit()
+            || ((chars[cur] == '.' || chars[cur] == ',')
+                && cur + 1 < chars.len()
+                && chars[cur + 1].is_ascii_digit())
         {
             cur += 1;
         } else {
             break;
         }
+// === END: [2026-11-30] Объединение одинаковых веток в try_match_number_unit (clippy) ===
     }
     if cur == pos {
         return None;
@@ -875,6 +914,19 @@ pub fn compute_row_highlights(
     let col_pf = to_col(cfg.paths_flags_color);
     let col_num = to_col(cfg.numbers_units_color);
 
+// === START: [2026-11-30] Предразбор списков ключевых слов до посимвольного цикла ===
+    fn parse_kws(enabled: bool, csv: &str) -> Vec<&str> {
+        if enabled {
+            csv.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect()
+        } else {
+            Vec::new()
+        }
+    }
+    let err_kws = parse_kws(cfg.errors_enabled, &cfg.errors_keywords);
+    let warn_kws = parse_kws(cfg.warnings_enabled, &cfg.warnings_keywords);
+    let ok_kws = parse_kws(cfg.ok_enabled, &cfg.ok_keywords);
+// === END: [2026-11-30] Предразбор списков ключевых слов до посимвольного цикла ===
+
     let mut i = 0usize;
     while i < chars.len() {
         let c = chars[i];
@@ -938,31 +990,27 @@ pub fn compute_row_highlights(
         }
 
         // 5. Semantic keywords (errors / warnings / ok from settings)
+// === START: [2026-11-30] Поиск по предразобранным спискам ключевых слов ===
         let mut matched_kw: Option<(usize, Color32)> = None;
-        if cfg.errors_enabled {
-            for kw in cfg.errors_keywords.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        for (kws, col) in [
+            (&err_kws, col_err),
+            (&warn_kws, col_warn),
+            (&ok_kws, col_ok),
+        ] {
+            if kws.is_empty() {
+                continue;
+            }
+            for &kw in kws {
                 if let Some(end) = match_ascii_ci(chars, i, kw) {
-                    matched_kw = Some((end, col_err));
+                    matched_kw = Some((end, col));
                     break;
                 }
             }
-        }
-        if matched_kw.is_none() && cfg.warnings_enabled {
-            for kw in cfg.warnings_keywords.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
-                if let Some(end) = match_ascii_ci(chars, i, kw) {
-                    matched_kw = Some((end, col_warn));
-                    break;
-                }
+            if matched_kw.is_some() {
+                break;
             }
         }
-        if matched_kw.is_none() && cfg.ok_enabled {
-            for kw in cfg.ok_keywords.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
-                if let Some(end) = match_ascii_ci(chars, i, kw) {
-                    matched_kw = Some((end, col_ok));
-                    break;
-                }
-            }
-        }
+// === END: [2026-11-30] Поиск по предразобранным спискам ключевых слов ===
         if let Some((end, col)) = matched_kw {
             out[i..end].fill(Some(col));
             i = end;
@@ -1001,5 +1049,66 @@ fn match_ascii_ci_prefix(chars: &[char], pos: usize, pattern: &str) -> bool {
         .enumerate()
         .all(|(k, &b)| chars[pos + k].is_ascii() && (chars[pos + k] as u8).to_ascii_lowercase() == b)
 }
+
+// === START: [2026-11-30] Unit-тесты подсветки, прогресса и безопасной обрезки raw_history ===
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::HighlightSettings;
+
+    #[test]
+    fn highlights_network_entities_and_keywords() {
+        let cfg = HighlightSettings::default();
+        let line = "12:34:56 IP 10.20.30.40/24 mac aa:bb:cc:dd:ee:ff cisco aabb.ccdd.eeff https://example.com ERROR WARN OK";
+        let chars: Vec<char> = line.chars().collect();
+        let hl = compute_row_highlights(&chars, &cfg);
+
+        let col = |needle: &str| {
+            let idx = line.find(needle).unwrap();
+            let char_idx = line[..idx].chars().count();
+            hl[char_idx]
+        };
+        let to_c = |rgb: [u8; 3]| Some(Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+
+        assert_eq!(col("12:34:56"), to_c(cfg.time_color));
+        assert_eq!(col("10.20.30.40/24"), to_c(cfg.ipv4_color));
+        assert_eq!(col("aa:bb:cc:dd:ee:ff"), to_c(cfg.mac_color));
+        assert_eq!(col("aabb.ccdd.eeff"), to_c(cfg.mac_color));
+        assert_eq!(col("https://example.com"), to_c(cfg.url_color));
+        assert_eq!(col("ERROR"), to_c(cfg.errors_color));
+        assert_eq!(col("WARN"), to_c(cfg.warnings_color));
+        assert_eq!(col("OK"), to_c(cfg.ok_color));
+    }
+
+    #[test]
+    fn progress_parser_osc_and_filters() {
+        assert_eq!(parse_terminal_progress(b"\x1b]9;4;1;45\x07"), Some(Some(0.45)));
+        assert_eq!(parse_terminal_progress(b"\x1b]9;4;0\x07"), Some(None));
+        assert_eq!(parse_terminal_progress(b"Downloading package 55%"), Some(Some(0.55)));
+        assert_eq!(parse_terminal_progress(b"10 packets transmitted, 0% packet loss"), None);
+        assert_eq!(parse_terminal_progress(b"/dev/sda1 used 80%"), None);
+    }
+
+    #[test]
+    fn trim_raw_history_preserves_utf8_boundaries() {
+        let mut hist = VecDeque::new();
+        // Сначала длинная строка без переноса из кириллицы, затем строка с \n
+        for _ in 0..30 {
+            hist.extend("Привет".as_bytes());
+        }
+        trim_raw_history(&mut hist, 32);
+        let kept: Vec<u8> = hist.iter().copied().collect();
+        assert!(std::str::from_utf8(&kept).is_ok());
+        assert!(kept.len() <= 32);
+
+        // С переносами строк обрезка происходит по границе строки
+        let mut hist_nl = VecDeque::new();
+        hist_nl.extend(b"first-line\nsecond-line\nthird-line\n");
+        trim_raw_history(&mut hist_nl, 24);
+        let kept_nl: Vec<u8> = hist_nl.iter().copied().collect();
+        assert_eq!(kept_nl, b"second-line\nthird-line\n");
+    }
+}
+// === END: [2026-11-30] Unit-тесты подсветки, прогресса и безопасной обрезки raw_history ===
 // === END: [2026-11-27] Семантическая подсветка вывода терминала (IPv4, IPv6, MAC, URL, ошибки и статусы) ===
 // === END: [2026-11-27] Эмулятор vt100 с поддержкой тем оформления (PureBlack, DarkPro, Dracula, Solarized, Gruvbox) ===

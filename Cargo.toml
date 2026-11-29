@@ -54,7 +54,9 @@ ironrdp-rdpeusb = "0.2"
 ironrdp-rdpeusb-native = "0.1"
 ironrdp-tokio = "0.12"
 ironrdp-tls = { version = "0.3", features = ["rustls"] }
-tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
+# === START: [2026-11-30] Оптимизация фич tokio (только current_thread rt вместо rt-multi-thread) ===
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"] }
+# === END: [2026-11-30] Оптимизация фич tokio (только current_thread rt вместо rt-multi-thread) ===
 # === END: [2026-11-27] Актуальные прямые подкрейты IronRDP (единая ветка + USB-проброс RDPEUSB) ===
 
 [profile.release]

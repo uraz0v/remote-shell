@@ -2,6 +2,9 @@
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::process::Command;
+// === START: [2026-11-30] Импорты AtomicBool/Ordering и RdpQuality ===
+use std::sync::atomic::{AtomicBool, Ordering};
+// === END: [2026-11-30] Импорты AtomicBool/Ordering и RdpQuality ===
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -60,7 +63,14 @@ use ironrdp_tokio::{
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
-use crate::profile::Profile;
+// === START: [2026-11-30] Импорт RdpQuality и FFI-счётчика буфера обмена macOS ===
+use crate::profile::{Profile, RdpQuality};
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn urazov_pasteboard_change_count() -> i64;
+}
+// === END: [2026-11-30] Импорт RdpQuality и FFI-счётчика буфера обмена macOS ===
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RdpStatus {
@@ -93,7 +103,14 @@ impl RdpFrameBuffer {
 
 pub enum RdpCmd {
     Ops(Vec<InputOp>),
-    Resize { width: u16, height: u16 },
+// === START: [2026-11-30] Команды Resize с scale_pct и RequestFullFrame для возврата на вкладку ===
+    Resize {
+        width: u16,
+        height: u16,
+        scale_pct: u32,
+    },
+    RequestFullFrame,
+// === END: [2026-11-30] Команды Resize с scale_pct и RequestFullFrame для возврата на вкладку ===
     LocalClipboardText(String),
     LocalClipboardImage(Vec<u8>),
     CtrlAltDel,
@@ -102,46 +119,112 @@ pub enum RdpCmd {
 }
 // === END: [2026-11-27] Zero-buffer очередь патчей/кадров RDP и поддержка картинок в буфере обмена ===
 
+// === START: [2026-11-30] Неблокирующий буфер обмена, пауза скрытых вкладок и динамический scale_pct в RdpSession ===
+struct BusyReset(Arc<AtomicBool>);
+impl Drop for BusyReset {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 pub struct RdpSession {
     pub profile: Profile,
     pub status: Arc<Mutex<RdpStatus>>,
     pub frame: Arc<Mutex<RdpFrameBuffer>>,
     tx: mpsc::UnboundedSender<RdpCmd>,
-    last_sent_size: (u16, u16),
+    last_sent_geom: (u16, u16, u32),
     last_actual_mismatch_retry: Option<(u16, u16)>,
-    pending_resize: Option<((u16, u16), Instant)>,
+    pending_resize: Option<((u16, u16, u32), Instant)>,
     last_clipboard_check: Instant,
-    last_clipboard_text: String,
-    last_clipboard_img_sig: u64,
+    #[cfg(target_os = "macos")]
+    last_pasteboard_change_count: i64,
+    clipboard_busy: Arc<AtomicBool>,
+    last_clipboard_state: Arc<Mutex<(String, u64)>>,
+    is_visible: Arc<AtomicBool>,
     repaint_ctx: Option<egui::Context>,
 }
 
 impl RdpSession {
+    fn current_pasteboard_count() -> i64 {
+        #[cfg(target_os = "macos")]
+        {
+            unsafe { urazov_pasteboard_change_count() }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            0
+        }
+    }
+
+    fn resolve_initial_geometry(
+        profile: &Profile,
+        initial_width: u16,
+        initial_height: u16,
+        initial_scale_pct: u32,
+    ) -> (u16, u16, u32) {
+        if profile.rdp_auto_resize {
+            let (w, h) = adjust_rdp_dimensions(initial_width, initial_height);
+            (w, h, snap_windows_scale_pct(initial_scale_pct as f32))
+        } else {
+            let (w, h) = adjust_rdp_dimensions(profile.rdp_width, profile.rdp_height);
+            let scale = if w <= 1920 && h <= 1200 {
+                100
+            } else {
+                snap_windows_scale_pct(initial_scale_pct as f32)
+            };
+            (w, h, scale)
+        }
+    }
+
+    fn build_inactive(
+        profile: Profile,
+        status: RdpStatus,
+        w: u16,
+        h: u16,
+        scale: u32,
+        repaint_ctx: Option<egui::Context>,
+    ) -> Self {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        Self {
+            profile,
+            status: Arc::new(Mutex::new(status)),
+            frame: Arc::new(Mutex::new(RdpFrameBuffer::new(w, h))),
+            tx,
+            last_sent_geom: (w, h, scale),
+            last_actual_mismatch_retry: None,
+            pending_resize: None,
+            last_clipboard_check: Instant::now(),
+            #[cfg(target_os = "macos")]
+            last_pasteboard_change_count: Self::current_pasteboard_count(),
+            clipboard_busy: Arc::new(AtomicBool::new(false)),
+            last_clipboard_state: Arc::new(Mutex::new((String::new(), 0))),
+            is_visible: Arc::new(AtomicBool::new(true)),
+            repaint_ctx,
+        }
+    }
+
     pub fn connect(
         profile: Profile,
         initial_width: u16,
         initial_height: u16,
+        initial_scale_pct: u32,
         repaint_ctx: Option<egui::Context>,
     ) -> Self {
-        let (w, h) = if profile.rdp_auto_resize {
-            adjust_rdp_dimensions(initial_width, initial_height)
-        } else {
-            adjust_rdp_dimensions(profile.rdp_width, profile.rdp_height)
-        };
+        let (w, h, scale_pct) =
+            Self::resolve_initial_geometry(&profile, initial_width, initial_height, initial_scale_pct);
 
         let status = Arc::new(Mutex::new(RdpStatus::Connecting));
         let frame = Arc::new(Mutex::new(RdpFrameBuffer::new(w, h)));
         let (tx, rx) = mpsc::unbounded_channel();
+        let is_visible = Arc::new(AtomicBool::new(true));
+        let last_clipboard_state = Arc::new(Mutex::new((String::new(), 0u64)));
 
         let prof_clone = profile.clone();
         let status_clone = Arc::clone(&status);
         let frame_clone = Arc::clone(&frame);
         let ctx_clone = repaint_ctx.clone();
-
-        let repaint_scale = repaint_ctx
-            .as_ref()
-            .map(|c| (c.pixels_per_point() * 100.0).round() as u32)
-            .unwrap_or(100);
+        let visible_clone = Arc::clone(&is_visible);
+        let clip_state_clone = Arc::clone(&last_clipboard_state);
 
         std::thread::spawn(move || {
             let rt = match tokio::runtime::Builder::new_current_thread()
@@ -159,16 +242,18 @@ impl RdpSession {
                 }
             };
 
-            rt.block_on(run_rdp_loop(
-                prof_clone,
-                w,
-                h,
-                repaint_scale,
-                rx,
-                status_clone,
-                frame_clone,
-                ctx_clone,
-            ));
+            rt.block_on(run_rdp_loop(RdpLoopArgs {
+                profile: prof_clone,
+                init_w: w,
+                init_h: h,
+                scale_pct,
+                cmd_rx: rx,
+                status: status_clone,
+                frame: frame_clone,
+                is_visible: visible_clone,
+                last_clipboard_state: clip_state_clone,
+                repaint_ctx: ctx_clone,
+            }));
         });
 
         Self {
@@ -176,12 +261,15 @@ impl RdpSession {
             status,
             frame,
             tx,
-            last_sent_size: (w, h),
+            last_sent_geom: (w, h, scale_pct),
             last_actual_mismatch_retry: None,
             pending_resize: None,
             last_clipboard_check: Instant::now(),
-            last_clipboard_text: String::new(),
-            last_clipboard_img_sig: 0,
+            #[cfg(target_os = "macos")]
+            last_pasteboard_change_count: Self::current_pasteboard_count(),
+            clipboard_busy: Arc::new(AtomicBool::new(false)),
+            last_clipboard_state,
+            is_visible,
             repaint_ctx,
         }
     }
@@ -190,64 +278,51 @@ impl RdpSession {
         profile: Profile,
         initial_width: u16,
         initial_height: u16,
+        initial_scale_pct: u32,
         repaint_ctx: Option<egui::Context>,
     ) -> Self {
-        let (w, h) = if profile.rdp_auto_resize {
-            adjust_rdp_dimensions(initial_width, initial_height)
-        } else {
-            adjust_rdp_dimensions(profile.rdp_width, profile.rdp_height)
-        };
-        let (tx, _rx) = mpsc::unbounded_channel();
-        Self {
-            profile,
-            status: Arc::new(Mutex::new(RdpStatus::NeedPassword)),
-            frame: Arc::new(Mutex::new(RdpFrameBuffer::new(w, h))),
-            tx,
-            last_sent_size: (w, h),
-            last_actual_mismatch_retry: None,
-            pending_resize: None,
-            last_clipboard_check: Instant::now(),
-            last_clipboard_text: String::new(),
-            last_clipboard_img_sig: 0,
-            repaint_ctx,
-        }
+        let (w, h, scale) =
+            Self::resolve_initial_geometry(&profile, initial_width, initial_height, initial_scale_pct);
+        Self::build_inactive(profile, RdpStatus::NeedPassword, w, h, scale, repaint_ctx)
     }
 
     pub fn deferred_connect(
         profile: Profile,
         repaint_ctx: Option<egui::Context>,
     ) -> Self {
-        let (tx, _rx) = mpsc::unbounded_channel();
-        Self {
-            profile,
-            status: Arc::new(Mutex::new(RdpStatus::NeedReconnect)),
-            frame: Arc::new(Mutex::new(RdpFrameBuffer::new(1280, 800))),
-            tx,
-            last_sent_size: (1280, 800),
-            last_actual_mismatch_retry: None,
-            pending_resize: None,
-            last_clipboard_check: Instant::now(),
-            last_clipboard_text: String::new(),
-            last_clipboard_img_sig: 0,
-            repaint_ctx,
-        }
+        Self::build_inactive(profile, RdpStatus::NeedReconnect, 1280, 800, 100, repaint_ctx)
     }
 
-    pub fn connect_with_password(&mut self, username: String, password: String, width: u16, height: u16) {
+    pub fn connect_with_password(
+        &mut self,
+        username: String,
+        password: String,
+        width: u16,
+        height: u16,
+        scale_pct: u32,
+    ) {
         self.profile.username = username;
         self.profile.session_password = if password.is_empty() { None } else { Some(password) };
-        self.reconnect(width, height);
+        self.reconnect(width, height, scale_pct);
     }
 
-    pub fn reconnect(&mut self, width: u16, height: u16) {
+    pub fn reconnect(&mut self, width: u16, height: u16, scale_pct: u32) {
         self.close();
         let new_sess = Self::connect(
             self.profile.clone(),
             width,
             height,
+            scale_pct,
             self.repaint_ctx.clone(),
         );
         *self = new_sess;
+    }
+
+    pub fn set_visible(&self, visible: bool) {
+        let prev = self.is_visible.swap(visible, Ordering::AcqRel);
+        if visible && !prev {
+            let _ = self.tx.send(RdpCmd::RequestFullFrame);
+        }
     }
 
     pub fn close(&self) {
@@ -316,20 +391,22 @@ impl RdpSession {
         let _ = self.tx.send(RdpCmd::CtrlShiftEsc);
     }
 
-    pub fn request_resize(&mut self, width: u16, height: u16) {
+    pub fn request_resize(&mut self, width: u16, height: u16, scale_pct: u32) {
         if !self.profile.rdp_auto_resize {
             return;
         }
-        let target = adjust_rdp_dimensions(width, height);
-        if target == self.last_sent_size {
+        let (tw, th) = adjust_rdp_dimensions(width, height);
+        let ts = snap_windows_scale_pct(scale_pct as f32);
+        let target = (tw, th, ts);
+        if target == self.last_sent_geom {
             let actual = {
                 let fb = self.frame.lock().unwrap();
                 (fb.width, fb.height)
             };
-            if actual.0 > 0 && actual != target && self.last_actual_mismatch_retry != Some(target) {
-                self.last_actual_mismatch_retry = Some(target);
+            if actual.0 > 0 && actual != (tw, th) && self.last_actual_mismatch_retry != Some((tw, th)) {
+                self.last_actual_mismatch_retry = Some((tw, th));
                 self.pending_resize = Some((target, Instant::now()));
-            } else if actual == target {
+            } else if actual == (tw, th) {
                 self.pending_resize = None;
             }
             return;
@@ -343,42 +420,117 @@ impl RdpSession {
         }
     }
 
+    pub fn force_resize_now(&mut self, width: u16, height: u16, scale_pct: u32) {
+        if !self.profile.rdp_auto_resize {
+            return;
+        }
+        let (tw, th) = adjust_rdp_dimensions(width, height);
+        let ts = snap_windows_scale_pct(scale_pct as f32);
+        self.pending_resize = None;
+        self.last_actual_mismatch_retry = None;
+        self.last_sent_geom = (tw, th, ts);
+        let _ = self.tx.send(RdpCmd::Resize {
+            width: tw,
+            height: th,
+            scale_pct: ts,
+        });
+    }
+
     pub fn tick(&mut self, is_focused: bool) {
-        if let Some((target, since)) = self.pending_resize {
+        if let Some(((w, h, scale_pct), since)) = self.pending_resize {
             if since.elapsed() >= Duration::from_millis(350) {
                 self.pending_resize = None;
-                self.last_sent_size = target;
+                self.last_sent_geom = (w, h, scale_pct);
                 let _ = self.tx.send(RdpCmd::Resize {
-                    width: target.0,
-                    height: target.1,
+                    width: w,
+                    height: h,
+                    scale_pct,
                 });
             }
         }
 
-        if is_focused
-            && self.profile.rdp_clipboard
-            && self.last_clipboard_check.elapsed() >= Duration::from_millis(600)
-        {
-            self.last_clipboard_check = Instant::now();
-            if let Ok(mut cb) = arboard::Clipboard::new() {
+        if !is_focused || !self.profile.rdp_clipboard {
+            return;
+        }
+
+        #[cfg(target_os = "macos")]
+        let should_poll = {
+            if self.last_clipboard_check.elapsed() < Duration::from_millis(350) {
+                false
+            } else {
+                self.last_clipboard_check = Instant::now();
+                let cc = Self::current_pasteboard_count();
+                if cc == self.last_pasteboard_change_count {
+                    false
+                } else if !self.clipboard_busy.swap(true, Ordering::AcqRel) {
+                    self.last_pasteboard_change_count = cc;
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+
+        #[cfg(not(target_os = "macos"))]
+        let should_poll = {
+            if self.last_clipboard_check.elapsed() < Duration::from_millis(600) {
+                false
+            } else {
+                self.last_clipboard_check = Instant::now();
+                !self.clipboard_busy.swap(true, Ordering::AcqRel)
+            }
+        };
+
+        if should_poll {
+            let busy = Arc::clone(&self.clipboard_busy);
+            let state = Arc::clone(&self.last_clipboard_state);
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                let _guard = BusyReset(busy);
+                let Ok(mut cb) = arboard::Clipboard::new() else {
+                    return;
+                };
                 if let Ok(txt) = cb.get_text() {
-                    if txt != self.last_clipboard_text && !txt.is_empty() {
-                        self.last_clipboard_text = txt.clone();
-                        let _ = self.tx.send(RdpCmd::LocalClipboardText(txt));
+                    if !txt.is_empty() {
+                        let changed = {
+                            let mut st = state.lock().unwrap();
+                            if txt != st.0 {
+                                st.0 = txt.clone();
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if changed {
+                            let _ = tx.send(RdpCmd::LocalClipboardText(txt));
+                        }
+                        return;
                     }
-                } else if let Ok(img) = cb.get_image() {
+                }
+                if let Ok(img) = cb.get_image() {
                     let sig = fast_img_sig(img.width, img.height, &img.bytes);
-                    if sig != self.last_clipboard_img_sig && sig != 0 {
-                        self.last_clipboard_img_sig = sig;
-                        if let Some(dib) = encode_rgba_to_dib(img.width, img.height, &img.bytes) {
-                            let _ = self.tx.send(RdpCmd::LocalClipboardImage(dib));
+                    if sig != 0 {
+                        let changed = {
+                            let mut st = state.lock().unwrap();
+                            if sig != st.1 {
+                                st.1 = sig;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if changed {
+                            if let Some(dib) = encode_rgba_to_dib(img.width, img.height, &img.bytes) {
+                                let _ = tx.send(RdpCmd::LocalClipboardImage(dib));
+                            }
                         }
                     }
                 }
-            }
+            });
         }
     }
 }
+// === END: [2026-11-30] Неблокирующий буфер обмена, пауза скрытых вкладок и динамический scale_pct в RdpSession ===
 
 impl Drop for RdpSession {
     fn drop(&mut self) {
@@ -386,11 +538,73 @@ impl Drop for RdpSession {
     }
 }
 
+// === START: [2026-11-30] Пропорциональный расчёт геометрии и Windows DPI для 34" и HiDPI экранов ===
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RdpTargetGeometry {
+    pub width: u16,
+    pub height: u16,
+    pub scale_pct: u32,
+}
+
 pub fn adjust_rdp_dimensions(width: u16, height: u16) -> (u16, u16) {
-    let w = width.clamp(320, 4096) & !1; // ширина должна быть чётной по спецификации MS-RDPEDISP
-    let h = height.clamp(240, 4096);
+    let w = width.clamp(320, 8192) & !1; // ширина должна быть чётной по спецификации MS-RDPEDISP
+    let h = height.clamp(240, 8192);
     (w, h)
 }
+
+pub fn snap_windows_scale_pct(raw_pct: f32) -> u32 {
+    const STEPS: &[u32] = &[100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500];
+    let clamped = raw_pct.clamp(100.0, 500.0);
+    *STEPS
+        .iter()
+        .min_by(|&&a, &&b| {
+            (a as f32 - clamped)
+                .abs()
+                .partial_cmp(&(b as f32 - clamped).abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .unwrap_or(&100)
+}
+
+pub fn compute_rdp_target_geometry(
+    logical_width: f32,
+    logical_height: f32,
+    pixels_per_point: f32,
+    quality: RdpQuality,
+) -> RdpTargetGeometry {
+    let lw = logical_width.max(320.0);
+    let lh = logical_height.max(240.0);
+    let ppp = pixels_per_point.clamp(0.5, 4.0);
+
+    let phys_w = (lw * ppp).max(320.0);
+    let phys_h = (lh * ppp).max(240.0);
+
+    let (max_dim, max_area) = match quality {
+        RdpQuality::Low => (2560.0_f32, 2560.0_f32 * 1600.0_f32),
+        RdpQuality::Balanced => (4096.0_f32, 4096.0_f32 * 2160.0_f32),
+        RdpQuality::Ultra => (8192.0_f32, 6400.0_f32 * 3200.0_f32),
+    };
+
+    let mut scale = 1.0_f32.min(max_dim / phys_w).min(max_dim / phys_h);
+    let area = (phys_w * scale) * (phys_h * scale);
+    if area > max_area {
+        scale *= (max_area / area).sqrt();
+    }
+
+    let raw_w = (phys_w * scale).round().clamp(320.0, 8192.0) as u16;
+    let raw_h = (phys_h * scale).round().clamp(240.0, 8192.0) as u16;
+    let (width, height) = adjust_rdp_dimensions(raw_w, raw_h);
+
+    let actual_ratio = (f32::from(width) / lw).min(f32::from(height) / lh);
+    let scale_pct = snap_windows_scale_pct(actual_ratio * 100.0);
+
+    RdpTargetGeometry {
+        width,
+        height,
+        scale_pct,
+    }
+}
+// === END: [2026-11-30] Пропорциональный расчёт геометрии и Windows DPI для 34" и HiDPI экранов ===
 
 pub fn egui_key_to_scancode(key: egui::Key) -> Option<Scancode> {
     use egui::Key;
@@ -542,9 +756,12 @@ fn encode_rgba_to_dib(w: usize, h: usize, rgba: &[u8]) -> Option<Vec<u8>> {
     let stride = w * 4;
     for y in (0..h).rev() {
         let row = &rgba[y * stride..(y + 1) * stride];
-        for px in row.chunks_exact(4) {
+// === START: [2026-11-30] Использование as_chunks в encode_rgba_to_dib (clippy) ===
+        let (chunks, _) = row.as_chunks::<4>();
+        for px in chunks {
             dib.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
         }
+// === END: [2026-11-30] Использование as_chunks в encode_rgba_to_dib (clippy) ===
     }
     Some(dib)
 }
@@ -585,7 +802,10 @@ fn decode_dib_to_rgba(dib: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
                 let src_y = if top_down { row } else { h - 1 - row };
                 let src = &pixels[src_y * row_stride..(src_y + 1) * row_stride];
                 let dst = &mut rgba[row * row_stride..(row + 1) * row_stride];
-                for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+// === START: [2026-11-30] Использование as_chunks в decode_dib_to_rgba (clippy) ===
+                let (src_chunks, _) = src.as_chunks::<4>();
+                let (dst_chunks, _) = dst.as_chunks_mut::<4>();
+                for (s, d) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
                     d[0] = s[2];
                     d[1] = s[1];
                     d[2] = s[0];
@@ -602,12 +822,15 @@ fn decode_dib_to_rgba(dib: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
                 let src_y = if top_down { row } else { h - 1 - row };
                 let src = &pixels[src_y * row_stride..src_y * row_stride + w * 3];
                 let dst = &mut rgba[row * w * 4..(row + 1) * w * 4];
-                for (s, d) in src.chunks_exact(3).zip(dst.chunks_exact_mut(4)) {
+                let (src_chunks, _) = src.as_chunks::<3>();
+                let (dst_chunks, _) = dst.as_chunks_mut::<4>();
+                for (s, d) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
                     d[0] = s[2];
                     d[1] = s[1];
                     d[2] = s[0];
                     d[3] = 255;
                 }
+// === END: [2026-11-30] Использование as_chunks в decode_dib_to_rgba (clippy) ===
             }
         }
         _ => return None,
@@ -620,6 +843,7 @@ struct ArboardCliprdrBackend {
     tx: mpsc::UnboundedSender<ClipboardMessage>,
     local_text: Arc<Mutex<String>>,
     local_image_dib: Arc<Mutex<Option<Vec<u8>>>>,
+    last_clipboard_state: Arc<Mutex<(String, u64)>>,
     temp_dir: String,
     remote_requested_fmt: Option<ClipboardFormatId>,
 }
@@ -629,12 +853,14 @@ impl ArboardCliprdrBackend {
         tx: mpsc::UnboundedSender<ClipboardMessage>,
         local_text: Arc<Mutex<String>>,
         local_image_dib: Arc<Mutex<Option<Vec<u8>>>>,
+        last_clipboard_state: Arc<Mutex<(String, u64)>>,
     ) -> Self {
         let temp_dir = std::env::temp_dir().to_string_lossy().to_string();
         Self {
             tx,
             local_text,
             local_image_dib,
+            last_clipboard_state,
             temp_dir,
             remote_requested_fmt: None,
         }
@@ -731,6 +957,10 @@ impl CliprdrBackend for ArboardCliprdrBackend {
         let data = response.data();
         if self.remote_requested_fmt == Some(ClipboardFormatId::CF_DIB) {
             if let Some((width, height, rgba)) = decode_dib_to_rgba(data) {
+// === START: [2026-11-30] Предотвращение эха при копировании картинки из RDP в macOS ===
+                let sig = fast_img_sig(width, height, &rgba);
+                self.last_clipboard_state.lock().unwrap().1 = sig;
+// === END: [2026-11-30] Предотвращение эха при копировании картинки из RDP в macOS ===
                 if let Ok(mut cb) = arboard::Clipboard::new() {
                     let _ = cb.set_image(arboard::ImageData {
                         width,
@@ -742,14 +972,20 @@ impl CliprdrBackend for ArboardCliprdrBackend {
             return;
         }
         if data.len() >= 2 {
-            let u16s: Vec<u16> = data
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+// === START: [2026-11-30] Использование as_chunks::<2> для UTF-16 буфера обмена (clippy) ===
+            let (u16_chunks, _) = data.as_chunks::<2>();
+            let u16s: Vec<u16> = u16_chunks
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
                 .take_while(|&u| u != 0)
                 .collect();
+// === END: [2026-11-30] Использование as_chunks::<2> для UTF-16 буфера обмена (clippy) ===
             if let Ok(text) = String::from_utf16(&u16s) {
                 if !text.is_empty() {
                     *self.local_text.lock().unwrap() = text.clone();
+// === START: [2026-11-30] Предотвращение эха при копировании текста из RDP в macOS ===
+                    self.last_clipboard_state.lock().unwrap().0 = text.clone();
+// === END: [2026-11-30] Предотвращение эха при копировании текста из RDP в macOS ===
                     if let Ok(mut cb) = arboard::Clipboard::new() {
                         let _ = cb.set_text(text);
                     }
@@ -785,22 +1021,31 @@ impl NetworkClient for NoopNetworkClient {
 struct NoopGfxHandler;
 impl GraphicsPipelineHandler for NoopGfxHandler {}
 
+// === START: [2026-11-30] Персональный EGFX кеш по хосту/порту и уникальный .tmp файл без гонки ===
 struct DiskPersistentCache {
     path: PathBuf,
+    host_hash: u64,
     loaded: std::collections::HashMap<u64, PersistentCacheEntry>,
 }
 
 impl DiskPersistentCache {
-    fn open() -> Self {
+    fn open(host: &str, port: u16) -> Self {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        host.trim().to_lowercase().hash(&mut hasher);
+        port.hash(&mut hasher);
+        let host_hash = hasher.finish();
         let dir = dirs::cache_dir()
             .unwrap_or_else(std::env::temp_dir)
             .join("urazov-ssh");
         Self {
-            path: dir.join("egfx_cache.bin"),
+            path: dir.join(format!("egfx_cache_{host_hash:016x}.bin")),
+            host_hash,
             loaded: std::collections::HashMap::new(),
         }
     }
 }
+// === END: [2026-11-30] Персональный EGFX кеш по хосту/порту и уникальный .tmp файл без гонки ===
 
 impl PersistentCacheStore for DiskPersistentCache {
     fn entries(&mut self) -> Result<Vec<CacheEntryMetadata>, PersistentCacheError> {
@@ -881,7 +1126,23 @@ impl PersistentCacheStore for DiskPersistentCache {
                 valid.push(e);
             }
         }
-        let tmp = self.path.with_extension("bin.tmp");
+// === START: [2026-11-30] Уникальный временный файл egfx_cache для безопасной параллельной записи ===
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp_name = format!(
+            "egfx_cache_{:016x}.{}.{}.tmp",
+            self.host_hash,
+            std::process::id(),
+            nanos
+        );
+        let tmp = self
+            .path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join(tmp_name);
+// === END: [2026-11-30] Уникальный временный файл egfx_cache для безопасной параллельной записи ===
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(b"EGFX1")?;
         f.write_all(&(valid.len() as u32).to_le_bytes())?;
@@ -1027,23 +1288,107 @@ where
 }
 // === END: [2026-11-27] Обработчик EGFX (MS-RDPEGFX) и диагностика этапов connect_finalize ===
 
-async fn run_rdp_loop(
+// === START: [2026-11-30] Аргументы run_rdp_loop, отмена зависшего подключения, TLS strict, RDPDR-защита и пауза скрытых вкладок ===
+struct RdpLoopArgs {
     profile: Profile,
     init_w: u16,
     init_h: u16,
     scale_pct: u32,
-    mut cmd_rx: mpsc::UnboundedReceiver<RdpCmd>,
+    cmd_rx: mpsc::UnboundedReceiver<RdpCmd>,
     status: Arc<Mutex<RdpStatus>>,
     frame: Arc<Mutex<RdpFrameBuffer>>,
+    is_visible: Arc<AtomicBool>,
+    last_clipboard_state: Arc<Mutex<(String, u64)>>,
     repaint_ctx: Option<egui::Context>,
+}
+
+fn calc_physical_mm(w: u16, h: u16, scale_pct: u32) -> (u32, u32) {
+    let eff_dpi = 96.0 * (scale_pct.max(100) as f64 / 100.0);
+    let pw = ((f64::from(w) * 25.4) / eff_dpi).round().clamp(100.0, 2000.0) as u32;
+    let ph = ((f64::from(h) * 25.4) / eff_dpi).round().clamp(100.0, 2000.0) as u32;
+    (pw, ph)
+}
+
+fn set_status_and_repaint(
+    status: &Arc<Mutex<RdpStatus>>,
+    repaint_ctx: &Option<egui::Context>,
+    new_status: RdpStatus,
 ) {
-    let tcp_stream = match connect_tcp_ipv4_first(&profile.host, profile.port).await {
-        Ok(s) => s,
-        Err(e) => {
-            *status.lock().unwrap() = RdpStatus::Error(e);
-            if let Some(ctx) = repaint_ctx {
-                ctx.request_repaint();
+    *status.lock().unwrap() = new_status;
+    if let Some(ctx) = repaint_ctx {
+        ctx.request_repaint();
+    }
+}
+
+async fn wait_for_close(cmd_rx: &mut mpsc::UnboundedReceiver<RdpCmd>) {
+    loop {
+        match cmd_rx.recv().await {
+            Some(RdpCmd::Close) | None => return,
+            Some(_) => {}
+        }
+    }
+}
+
+async fn send_resize_pdu<W: FramedWrite>(
+    active_stage: &mut ActiveStage,
+    framed_write: &mut Framed<W>,
+    w: u16,
+    h: u16,
+    scale_pct: u32,
+) {
+    if let Some(Ok(frame_bytes)) = active_stage.encode_resize(
+        u32::from(w),
+        u32::from(h),
+        Some(scale_pct),
+        Some(calc_physical_mm(w, h, scale_pct)),
+    ) {
+        let _ = framed_write.write_all(&frame_bytes).await;
+    }
+}
+
+async fn send_fastpath_ops<W: FramedWrite>(
+    input_db: &mut InputDatabase,
+    active_stage: &mut ActiveStage,
+    image: &mut DecodedImage,
+    framed_write: &mut Framed<W>,
+    ops: impl IntoIterator<Item = InputOp>,
+) {
+    let events: Vec<_> = input_db.apply(ops).into_iter().collect();
+    if !events.is_empty() {
+        if let Ok(outputs) = active_stage.process_fastpath_input(image, &events) {
+            for out in outputs {
+                if let ActiveStageOutput::ResponseFrame(bytes) = out {
+                    let _ = framed_write.write_all(&bytes).await;
+                }
             }
+        }
+    }
+}
+
+async fn run_rdp_loop(args: RdpLoopArgs) {
+    let RdpLoopArgs {
+        profile,
+        init_w,
+        init_h,
+        scale_pct,
+        mut cmd_rx,
+        status,
+        frame,
+        is_visible,
+        last_clipboard_state,
+        repaint_ctx,
+    } = args;
+
+    let tcp_stream = tokio::select! {
+        res = connect_tcp_ipv4_first(&profile.host, profile.port) => match res {
+            Ok(s) => s,
+            Err(e) => {
+                set_status_and_repaint(&status, &repaint_ctx, RdpStatus::Error(e));
+                return;
+            }
+        },
+        _ = wait_for_close(&mut cmd_rx) => {
+            set_status_and_repaint(&status, &repaint_ctx, RdpStatus::Closed);
             return;
         }
     };
@@ -1051,10 +1396,7 @@ async fn run_rdp_loop(
     let client_addr = match tcp_stream.local_addr() {
         Ok(a) => a,
         Err(e) => {
-            *status.lock().unwrap() = RdpStatus::Error(format!("local_addr: {e}"));
-            if let Some(ctx) = repaint_ctx {
-                ctx.request_repaint();
-            }
+            set_status_and_repaint(&status, &repaint_ctx, RdpStatus::Error(format!("local_addr: {e}")));
             return;
         }
     };
@@ -1067,15 +1409,6 @@ async fn run_rdp_loop(
         Some(profile.rdp_domain.trim().to_string())
     };
 
-// === START: [2026-11-27] Расчёт физических размеров экрана и device_scale_factor ===
-fn calc_physical_mm(w: u16, h: u16, scale_pct: u32) -> (u32, u32) {
-    let eff_dpi = 96.0 * (scale_pct.max(100) as f64 / 100.0);
-    let pw = ((f64::from(w) * 25.4) / eff_dpi).round().clamp(100.0, 2000.0) as u32;
-    let ph = ((f64::from(h) * 25.4) / eff_dpi).round().clamp(100.0, 2000.0) as u32;
-    (pw, ph)
-}
-// === END: [2026-11-27] Расчёт физических размеров экрана и device_scale_factor ===
-
     let dev_scale = if scale_pct >= 180 {
         180
     } else if scale_pct >= 140 {
@@ -1084,6 +1417,13 @@ fn calc_physical_mm(w: u16, h: u16, scale_pct: u32) -> (u32, u32) {
         100
     };
     let init_phys = calc_physical_mm(init_w, init_h, scale_pct);
+    let performance_flags = if profile.rdp_quality == RdpQuality::Low {
+        PerformanceFlags::DISABLE_WALLPAPER
+            | PerformanceFlags::DISABLE_FULLWINDOWDRAG
+            | PerformanceFlags::DISABLE_MENUANIMATIONS
+    } else {
+        PerformanceFlags::default()
+    };
 
     let config = connector::Config {
         credentials: Credentials::UsernamePassword {
@@ -1139,7 +1479,7 @@ fn calc_physical_mm(w: u16, h: u16, scale_pct: u32) -> (u32, u32) {
         compression_type: Some(CompressionType::Rdp61),
         pointer_software_rendering: true,
         multitransport_flags: None,
-        performance_flags: PerformanceFlags::default(),
+        performance_flags,
         desktop_scale_factor: scale_pct,
         hardware_id: None,
         license_cache: None,
@@ -1164,40 +1504,40 @@ fn calc_physical_mm(w: u16, h: u16, scale_pct: u32) -> (u32, u32) {
             clip_tx,
             Arc::clone(&local_clip_text),
             Arc::clone(&local_clip_image),
+            Arc::clone(&last_clipboard_state),
         ));
         connector.attach_static_channel(CliprdrClient::new(clip_backend));
     }
 
-    if !profile.rdp_shared_folders.is_empty() || profile.rdp_redirect_devices {
-        let drives: Vec<(u32, String)> = profile
-            .rdp_shared_folders
-            .iter()
-            .enumerate()
-            .map(|(idx, f)| ((idx as u32) + 1, f.name.clone()))
-            .collect();
-        let initial_drives = if drives.is_empty() {
-            None
-        } else {
-            Some(drives)
-        };
-
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let rdpdr = {
-            let base = profile
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        if let Some(first_folder) = profile.rdp_shared_folders.first() {
+            let backend = Box::new(ironrdp_rdpdr_native::backend::NixRdpdrBackend::new(
+                first_folder.path.clone(),
+            ));
+            let rdpdr = Rdpdr::new(backend, "UrazovSSH".to_string())
+                .with_drives(Some(vec![(1, first_folder.name.clone())]));
+            connector.attach_static_channel(rdpdr);
+        }
+        if !profile.rdp_shared_folders.is_empty() || profile.rdp_redirect_devices {
+            connector.attach_static_channel(Rdpsnd::new(Box::new(NoopRdpsndBackend)));
+        }
+    }
+    #[cfg(windows)]
+    {
+        if !profile.rdp_shared_folders.is_empty() || profile.rdp_redirect_devices {
+            let drives: Vec<(u32, String)> = profile
                 .rdp_shared_folders
-                .first()
-                .map(|f| f.path.clone())
-                .unwrap_or_else(|| "/".to_string());
-            let backend = Box::new(ironrdp_rdpdr_native::backend::NixRdpdrBackend::new(base));
-            Rdpdr::new(backend, "UrazovSSH".to_string()).with_drives(initial_drives)
-        };
-        #[cfg(windows)]
-        let rdpdr = {
-            let backend = Box::new(NoopRdpdrBackend);
-            Rdpdr::new(backend, "UrazovSSH".to_string()).with_drives(initial_drives)
-        };
-        connector.attach_static_channel(rdpdr);
-        connector.attach_static_channel(Rdpsnd::new(Box::new(NoopRdpsndBackend)));
+                .iter()
+                .enumerate()
+                .map(|(idx, f)| ((idx as u32) + 1, f.name.clone()))
+                .collect();
+            let initial_drives = if drives.is_empty() { None } else { Some(drives) };
+            let rdpdr = Rdpdr::new(Box::new(NoopRdpdrBackend), "UrazovSSH".to_string())
+                .with_drives(initial_drives);
+            connector.attach_static_channel(rdpdr);
+            connector.attach_static_channel(Rdpsnd::new(Box::new(NoopRdpsndBackend)));
+        }
     }
 
     let (usb_tx, mut usb_rx) = mpsc::unbounded_channel::<UrbdrcEvent>();
@@ -1213,7 +1553,7 @@ fn calc_physical_mm(w: u16, h: u16, scale_pct: u32) -> (u32, u32) {
         }))
         .with_dynamic_channel(
             GraphicsPipelineClient::new(Box::new(NoopGfxHandler), h264_decoder)
-                .with_persistent_cache(Box::new(DiskPersistentCache::open())),
+                .with_persistent_cache(Box::new(DiskPersistentCache::open(&profile.host, profile.port))),
         );
 // === END: [2026-11-27] Подключение канала GraphicsPipelineClient (MS-RDPEGFX + OpenH264) и сигнала готовности DisplayControl ===
     if profile.rdp_redirect_devices {
@@ -1224,25 +1564,36 @@ fn calc_physical_mm(w: u16, h: u16, scale_pct: u32) -> (u32, u32) {
     }
     connector.attach_static_channel(dvc);
 
-    let should_upgrade = match connect_begin(&mut framed, &mut connector).await {
-        Ok(u) => u,
-        Err(e) => {
-            *status.lock().unwrap() = RdpStatus::Error(format!("Ошибка рукопожатия RDP: {e}"));
-            if let Some(ctx) = repaint_ctx {
-                ctx.request_repaint();
+    let should_upgrade = tokio::select! {
+        res = connect_begin(&mut framed, &mut connector) => match res {
+            Ok(u) => u,
+            Err(e) => {
+                set_status_and_repaint(&status, &repaint_ctx, RdpStatus::Error(format!("Ошибка рукопожатия RDP: {e}")));
+                return;
             }
+        },
+        _ = wait_for_close(&mut cmd_rx) => {
+            set_status_and_repaint(&status, &repaint_ctx, RdpStatus::Closed);
             return;
         }
     };
 
     let initial_stream = framed.into_inner_no_leftover();
-    let (upgraded_stream, tls_cert) = match ironrdp_tls::upgrade(initial_stream, &profile.host).await {
-        Ok(res) => res,
-        Err(e) => {
-            *status.lock().unwrap() = RdpStatus::Error(format!("Ошибка TLS: {e}"));
-            if let Some(ctx) = repaint_ctx {
-                ctx.request_repaint();
+    let cert_policy = if profile.rdp_ignore_cert {
+        ironrdp_tls::CertificateValidation::DangerouslyAcceptInvalidCertificate
+    } else {
+        ironrdp_tls::CertificateValidation::Strict
+    };
+    let (upgraded_stream, tls_cert) = tokio::select! {
+        res = ironrdp_tls::upgrade_with_certificate_validation(initial_stream, &profile.host, cert_policy) => match res {
+            Ok(r) => r,
+            Err(e) => {
+                set_status_and_repaint(&status, &repaint_ctx, RdpStatus::Error(format!("Ошибка TLS: {e}")));
+                return;
             }
+        },
+        _ = wait_for_close(&mut cmd_rx) => {
+            set_status_and_repaint(&status, &repaint_ctx, RdpStatus::Closed);
             return;
         }
     };
@@ -1250,11 +1601,11 @@ fn calc_physical_mm(w: u16, h: u16, scale_pct: u32) -> (u32, u32) {
     let server_public_key = match ironrdp_tls::extract_tls_server_public_key(&tls_cert) {
         Some(pk) => pk.to_vec(),
         None => {
-            *status.lock().unwrap() =
-                RdpStatus::Error("Не удалось извлечь публичный ключ сертификата".to_string());
-            if let Some(ctx) = repaint_ctx {
-                ctx.request_repaint();
-            }
+            set_status_and_repaint(
+                &status,
+                &repaint_ctx,
+                RdpStatus::Error("Не удалось извлечь публичный ключ сертификата".to_string()),
+            );
             return;
         }
     };
@@ -1264,27 +1615,31 @@ fn calc_physical_mm(w: u16, h: u16, scale_pct: u32) -> (u32, u32) {
     let mut network_client = NoopNetworkClient;
 
 // === START: [2026-11-27] Финализация RDP-подключения с диагностикой этапа ===
-    let outcome = match connect_finalize_with_diag(
-        upgraded,
-        connector,
-        &mut upgraded_framed,
-        &mut network_client,
-        ServerName::new(&profile.host),
-        server_public_key,
-    )
-    .await
-    {
-        Ok(res) => res,
-        Err((stage, e)) => {
-            let mut detail = format!("{e}");
-            if let Some(src) = std::error::Error::source(&e) {
-                detail.push_str(&format!(" ({src})"));
+    let outcome = tokio::select! {
+        res = connect_finalize_with_diag(
+            upgraded,
+            connector,
+            &mut upgraded_framed,
+            &mut network_client,
+            ServerName::new(&profile.host),
+            server_public_key,
+        ) => match res {
+            Ok(r) => r,
+            Err((stage, e)) => {
+                let mut detail = format!("{e}");
+                if let Some(src) = std::error::Error::source(&e) {
+                    detail.push_str(&format!(" ({src})"));
+                }
+                set_status_and_repaint(
+                    &status,
+                    &repaint_ctx,
+                    RdpStatus::Error(format!("Ошибка авторизации RDP [{stage}]: {detail}")),
+                );
+                return;
             }
-            *status.lock().unwrap() =
-                RdpStatus::Error(format!("Ошибка авторизации RDP [{stage}]: {detail}"));
-            if let Some(ctx) = repaint_ctx {
-                ctx.request_repaint();
-            }
+        },
+        _ = wait_for_close(&mut cmd_rx) => {
+            set_status_and_repaint(&status, &repaint_ctx, RdpStatus::Closed);
             return;
         }
     };
@@ -1296,19 +1651,17 @@ fn calc_physical_mm(w: u16, h: u16, scale_pct: u32) -> (u32, u32) {
             if let Some(src) = std::error::Error::source(&e) {
                 detail.push_str(&format!(" ({src})"));
             }
-            *status.lock().unwrap() = RdpStatus::Error(format!("Ошибка авторизации RDP: {detail}"));
-            if let Some(ctx) = repaint_ctx {
-                ctx.request_repaint();
-            }
+            set_status_and_repaint(
+                &status,
+                &repaint_ctx,
+                RdpStatus::Error(format!("Ошибка авторизации RDP: {detail}")),
+            );
             return;
         }
     };
 // === END: [2026-11-27] Финализация RDP-подключения с диагностикой этапа ===
 
-    *status.lock().unwrap() = RdpStatus::Connected;
-    if let Some(ctx) = &repaint_ctx {
-        ctx.request_repaint();
-    }
+    set_status_and_repaint(&status, &repaint_ctx, RdpStatus::Connected);
 
     let activation_factory = connection_result.activation_factory;
     let io_channel_id = connection_result.io_channel_id;
@@ -1334,8 +1687,8 @@ fn calc_physical_mm(w: u16, h: u16, scale_pct: u32) -> (u32, u32) {
 
     let (mut framed_read, mut framed_write) = split_tokio_framed(upgraded_framed);
     let mut input_db = InputDatabase::new();
-// === START: [2026-11-27] Автоотправка DisplayControl MonitorLayout после готовности канала ===
     let mut desired_size = adjust_rdp_dimensions(init_w, init_h);
+    let mut cur_scale_pct = scale_pct;
     let mut display_control_ready = false;
     let mut post_frame_deadline: Option<tokio::time::Instant> = None;
     let mut post_frame_resize_scheduled = false;
@@ -1352,36 +1705,27 @@ fn calc_physical_mm(w: u16, h: u16, scale_pct: u32) -> (u32, u32) {
                 post_frame_deadline = None;
                 if profile.rdp_auto_resize && display_control_ready {
                     let (w, h) = desired_size;
-                    if let Some(Ok(frame_bytes)) = active_stage.encode_resize(
-                        u32::from(w),
-                        u32::from(h),
-                        Some(scale_pct),
-                        Some(calc_physical_mm(w, h, scale_pct)),
-                    ) {
-                        let _ = framed_write.write_all(&frame_bytes).await;
-                    }
+                    send_resize_pdu(&mut active_stage, &mut framed_write, w, h, cur_scale_pct).await;
                 }
             }
             Some(()) = disp_ready_rx.recv() => {
                 display_control_ready = true;
                 if profile.rdp_auto_resize {
-                    if let Some(Ok(frame_bytes)) = active_stage.encode_resize(
-                        u32::from(desired_size.0),
-                        u32::from(desired_size.1),
-                        Some(scale_pct),
-                        Some(calc_physical_mm(desired_size.0, desired_size.1, scale_pct)),
-                    ) {
-                        let _ = framed_write.write_all(&frame_bytes).await;
-                    }
+                    send_resize_pdu(
+                        &mut active_stage,
+                        &mut framed_write,
+                        desired_size.0,
+                        desired_size.1,
+                        cur_scale_pct,
+                    )
+                    .await;
                 }
             }
-// === END: [2026-11-27] Автоотправка DisplayControl MonitorLayout после готовности канала ===
             pdu_res = framed_read.read_pdu() => {
                 match pdu_res {
                     Ok((action, payload)) => {
                         match active_stage.process(&mut image, action, &payload, None) {
                             Ok(outputs) => {
-// === START: [2026-11-27] Частичное обновление кадра (dirty_rect) и реактивация DeactivateAll без разрыва сокета ===
                                 let mut need_repaint = false;
                                 let mut dirty_bounds: Option<[u16; 4]> = None;
                                 let mut need_reactivate = false;
@@ -1389,7 +1733,7 @@ fn calc_physical_mm(w: u16, h: u16, scale_pct: u32) -> (u32, u32) {
                                     match out {
                                         ActiveStageOutput::ResponseFrame(bytes) => {
                                             if framed_write.write_all(&bytes).await.is_err() {
-                                                *status.lock().unwrap() = RdpStatus::Error("Соединение разорвано при отправке".to_string());
+                                                set_status_and_repaint(&status, &repaint_ctx, RdpStatus::Error("Соединение разорвано при отправке".to_string()));
                                                 return;
                                             }
                                         }
@@ -1409,8 +1753,7 @@ fn calc_physical_mm(w: u16, h: u16, scale_pct: u32) -> (u32, u32) {
                                             need_reactivate = true;
                                         }
                                         ActiveStageOutput::Terminate(_) => {
-                                            *status.lock().unwrap() = RdpStatus::Closed;
-                                            if let Some(ctx) = repaint_ctx { ctx.request_repaint(); }
+                                            set_status_and_repaint(&status, &repaint_ctx, RdpStatus::Closed);
                                             return;
                                         }
                                         _ => {}
@@ -1423,74 +1766,78 @@ fn calc_physical_mm(w: u16, h: u16, scale_pct: u32) -> (u32, u32) {
                                         post_frame_resize_scheduled = true;
                                         post_frame_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(800));
                                     }
-                                    let data = image.data();
-                                    if iw > 0 && ih > 0 && data.len() == usize::from(iw) * usize::from(ih) * 4 {
-                                        let use_patch = if sent_first_frame {
-                                            dirty_bounds.and_then(|[l, t, r, b]| {
-                                                let l = l.min(iw - 1);
-                                                let r = r.min(iw - 1);
-                                                let t = t.min(ih - 1);
-                                                let b = b.min(ih - 1);
-                                                if l <= r && t <= b {
-                                                    let area = usize::from(r - l + 1) * usize::from(b - t + 1);
-                                                    let total = usize::from(iw) * usize::from(ih);
-                                                    if area * 100 <= total * 65 {
-                                                        Some((l, t, r, b))
+                                    if is_visible.load(Ordering::Relaxed) {
+                                        let data = image.data();
+                                        if iw > 0 && ih > 0 && data.len() == usize::from(iw) * usize::from(ih) * 4 {
+                                            let use_patch = if sent_first_frame {
+                                                dirty_bounds.and_then(|[l, t, r, b]| {
+                                                    let l = l.min(iw - 1);
+                                                    let r = r.min(iw - 1);
+                                                    let t = t.min(ih - 1);
+                                                    let b = b.min(ih - 1);
+                                                    if l <= r && t <= b {
+                                                        let area = usize::from(r - l + 1) * usize::from(b - t + 1);
+                                                        let total = usize::from(iw) * usize::from(ih);
+                                                        if area * 100 <= total * 65 {
+                                                            Some((l, t, r, b))
+                                                        } else {
+                                                            None
+                                                        }
                                                     } else {
                                                         None
                                                     }
-                                                } else {
-                                                    None
-                                                }
-                                            })
-                                        } else {
-                                            None
-                                        };
+                                                })
+                                            } else {
+                                                None
+                                            };
 
-                                        let mut fallback_full = false;
-                                        if let Some((l, t, r, b)) = use_patch {
-                                            let pw = usize::from(r - l + 1);
-                                            let ph = usize::from(b - t + 1);
-                                            let stride = usize::from(iw) * 4;
-                                            let row_off = usize::from(l) * 4;
-                                            let row_bytes = pw * 4;
-                                            let mut patch = Vec::with_capacity(pw * ph * 4);
-                                            for y in usize::from(t)..=usize::from(b) {
-                                                let start = y * stride + row_off;
-                                                patch.extend_from_slice(&data[start..start + row_bytes]);
-                                            }
-                                            let patch_img = egui::ColorImage::from_rgba_unmultiplied([pw, ph], &patch);
-                                            let mut fb = frame.lock().unwrap();
-                                            if fb.width == iw && fb.height == ih && fb.full_frame.is_none() && fb.patches.len() < 16 {
-                                                fb.patches.push(([usize::from(l), usize::from(t)], patch_img));
+                                            let mut fallback_full = false;
+                                            if let Some((l, t, r, b)) = use_patch {
+                                                let pw = usize::from(r - l + 1);
+                                                let ph = usize::from(b - t + 1);
+                                                let stride = usize::from(iw) * 4;
+                                                let row_off = usize::from(l) * 4;
+                                                let row_bytes = pw * 4;
+                                                let mut patch = Vec::with_capacity(pw * ph * 4);
+                                                for y in usize::from(t)..=usize::from(b) {
+                                                    let start = y * stride + row_off;
+                                                    patch.extend_from_slice(&data[start..start + row_bytes]);
+                                                }
+                                                let patch_img = egui::ColorImage::from_rgba_unmultiplied([pw, ph], &patch);
+                                                let mut fb = frame.lock().unwrap();
+                                                if fb.width == iw && fb.height == ih && fb.full_frame.is_none() && fb.patches.len() < 16 {
+                                                    fb.patches.push(([usize::from(l), usize::from(t)], patch_img));
+                                                } else {
+                                                    fallback_full = true;
+                                                }
                                             } else {
                                                 fallback_full = true;
                                             }
-                                        } else {
-                                            fallback_full = true;
-                                        }
 
-                                        if fallback_full {
-                                            let full_img = egui::ColorImage::from_rgba_unmultiplied(
-                                                [usize::from(iw), usize::from(ih)],
-                                                data,
-                                            );
-                                            let mut fb = frame.lock().unwrap();
-                                            fb.width = iw;
-                                            fb.height = ih;
-                                            fb.patches.clear();
-                                            fb.full_frame = Some((iw, ih, full_img));
-                                            sent_first_frame = true;
-                                        }
+                                            if fallback_full {
+                                                let full_img = egui::ColorImage::from_rgba_unmultiplied(
+                                                    [usize::from(iw), usize::from(ih)],
+                                                    data,
+                                                );
+                                                let mut fb = frame.lock().unwrap();
+                                                fb.width = iw;
+                                                fb.height = ih;
+                                                fb.patches.clear();
+                                                fb.full_frame = Some((iw, ih, full_img));
+                                                sent_first_frame = true;
+                                            }
 
-                                        if let Some(ctx) = &repaint_ctx {
-                                            ctx.request_repaint();
+                                            if let Some(ctx) = &repaint_ctx {
+                                                ctx.request_repaint();
+                                            }
                                         }
+                                    } else {
+                                        sent_first_frame = false;
                                     }
                                 }
                                 if need_reactivate {
                                     match run_reactivation(&activation_factory, &mut framed_read, &mut framed_write).await {
-                                        Ok(Some(re)) => {
+                                        Ok(Some(re))
                                             if active_stage.reactivate(
                                                 io_channel_id,
                                                 user_channel_id,
@@ -1498,40 +1845,32 @@ fn calc_physical_mm(w: u16, h: u16, scale_pct: u32) -> (u32, u32) {
                                                 re.enable_server_pointer,
                                                 re.pointer_software_rendering,
                                                 re.static_channel_chunk_size,
-                                            ) {
-                                                if image.width() != re.desktop_size.width || image.height() != re.desktop_size.height {
-                                                    image = DecodedImage::new(
-                                                        PixelFormat::RgbA32,
-                                                        re.desktop_size.width,
-                                                        re.desktop_size.height,
-                                                    );
-                                                    sent_first_frame = false;
-                                                }
-                                            } else {
-                                                *status.lock().unwrap() = RdpStatus::NeedReconnect;
-                                                if let Some(ctx) = repaint_ctx { ctx.request_repaint(); }
-                                                return;
+                                            ) =>
+                                        {
+                                            if image.width() != re.desktop_size.width || image.height() != re.desktop_size.height {
+                                                image = DecodedImage::new(
+                                                    PixelFormat::RgbA32,
+                                                    re.desktop_size.width,
+                                                    re.desktop_size.height,
+                                                );
+                                                sent_first_frame = false;
                                             }
                                         }
                                         _ => {
-                                            *status.lock().unwrap() = RdpStatus::NeedReconnect;
-                                            if let Some(ctx) = repaint_ctx { ctx.request_repaint(); }
+                                            set_status_and_repaint(&status, &repaint_ctx, RdpStatus::NeedReconnect);
                                             return;
                                         }
                                     }
                                 }
-// === END: [2026-11-27] Частичное обновление кадра (dirty_rect) и реактивация DeactivateAll без разрыва сокета ===
                             }
                             Err(e) => {
-                                *status.lock().unwrap() = RdpStatus::Error(format!("Ошибка обработки RDP PDU: {e}"));
-                                if let Some(ctx) = repaint_ctx { ctx.request_repaint(); }
+                                set_status_and_repaint(&status, &repaint_ctx, RdpStatus::Error(format!("Ошибка обработки RDP PDU: {e}")));
                                 return;
                             }
                         }
                     }
                     Err(e) => {
-                        *status.lock().unwrap() = RdpStatus::Error(format!("Разрыв соединения: {e}"));
-                        if let Some(ctx) = repaint_ctx { ctx.request_repaint(); }
+                        set_status_and_repaint(&status, &repaint_ctx, RdpStatus::Error(format!("Разрыв соединения: {e}")));
                         return;
                     }
                 }
@@ -1539,71 +1878,70 @@ fn calc_physical_mm(w: u16, h: u16, scale_pct: u32) -> (u32, u32) {
             Some(cmd) = cmd_rx.recv() => {
                 match cmd {
                     RdpCmd::Ops(ops) => {
-                        let events: Vec<_> = input_db.apply(ops).into_iter().collect();
-                        if !events.is_empty() {
-                            if let Ok(outputs) = active_stage.process_fastpath_input(&mut image, &events) {
-                                for out in outputs {
-                                    if let ActiveStageOutput::ResponseFrame(bytes) = out {
-                                        let _ = framed_write.write_all(&bytes).await;
-                                    }
-                                }
-                            }
-                        }
+                        send_fastpath_ops(&mut input_db, &mut active_stage, &mut image, &mut framed_write, ops).await;
                     }
                     RdpCmd::CtrlAltDel => {
-                        let ops = [
-                            InputOp::KeyPressed(Scancode::from_u16(0x1D)),  // Left Ctrl
-                            InputOp::KeyPressed(Scancode::from_u16(0x38)),  // Left Alt
-                            InputOp::KeyPressed(Scancode::from_u16(0xE053)), // Delete
-                            InputOp::KeyReleased(Scancode::from_u16(0xE053)),
-                            InputOp::KeyReleased(Scancode::from_u16(0x38)),
-                            InputOp::KeyReleased(Scancode::from_u16(0x1D)),
-                        ];
-                        let events: Vec<_> = input_db.apply(ops).into_iter().collect();
-                        if let Ok(outputs) = active_stage.process_fastpath_input(&mut image, &events) {
-                            for out in outputs {
-                                if let ActiveStageOutput::ResponseFrame(bytes) = out {
-                                    let _ = framed_write.write_all(&bytes).await;
-                                }
-                            }
-                        }
+                        send_fastpath_ops(
+                            &mut input_db,
+                            &mut active_stage,
+                            &mut image,
+                            &mut framed_write,
+                            [
+                                InputOp::KeyPressed(Scancode::from_u16(0x1D)),  // Left Ctrl
+                                InputOp::KeyPressed(Scancode::from_u16(0x38)),  // Left Alt
+                                InputOp::KeyPressed(Scancode::from_u16(0xE053)), // Delete
+                                InputOp::KeyReleased(Scancode::from_u16(0xE053)),
+                                InputOp::KeyReleased(Scancode::from_u16(0x38)),
+                                InputOp::KeyReleased(Scancode::from_u16(0x1D)),
+                            ],
+                        )
+                        .await;
                     }
-// === START: [2026-11-27] Отправка Ctrl+Shift+Esc (0x1D + 0x2A + 0x01) ===
                     RdpCmd::CtrlShiftEsc => {
-                        let ops = [
-                            InputOp::KeyPressed(Scancode::from_u16(0x1D)), // Left Ctrl
-                            InputOp::KeyPressed(Scancode::from_u16(0x2A)), // Left Shift
-                            InputOp::KeyPressed(Scancode::from_u16(0x01)), // Esc
-                            InputOp::KeyReleased(Scancode::from_u16(0x01)),
-                            InputOp::KeyReleased(Scancode::from_u16(0x2A)),
-                            InputOp::KeyReleased(Scancode::from_u16(0x1D)),
-                        ];
-// === END: [2026-11-27] Отправка Ctrl+Shift+Esc (0x1D + 0x2A + 0x01) ===
-                        let events: Vec<_> = input_db.apply(ops).into_iter().collect();
-                        if let Ok(outputs) = active_stage.process_fastpath_input(&mut image, &events) {
-                            for out in outputs {
-                                if let ActiveStageOutput::ResponseFrame(bytes) = out {
-                                    let _ = framed_write.write_all(&bytes).await;
-                                }
-                            }
-                        }
+                        send_fastpath_ops(
+                            &mut input_db,
+                            &mut active_stage,
+                            &mut image,
+                            &mut framed_write,
+                            [
+                                InputOp::KeyPressed(Scancode::from_u16(0x1D)), // Left Ctrl
+                                InputOp::KeyPressed(Scancode::from_u16(0x2A)), // Left Shift
+                                InputOp::KeyPressed(Scancode::from_u16(0x01)), // Esc
+                                InputOp::KeyReleased(Scancode::from_u16(0x01)),
+                                InputOp::KeyReleased(Scancode::from_u16(0x2A)),
+                                InputOp::KeyReleased(Scancode::from_u16(0x1D)),
+                            ],
+                        )
+                        .await;
                     }
-// === START: [2026-11-27] Обновление desired_size и передача scale_pct при DisplayControl resize ===
-                    RdpCmd::Resize { width, height } => {
+                    RdpCmd::Resize { width, height, scale_pct } => {
                         let (w, h) = adjust_rdp_dimensions(width, height);
                         desired_size = (w, h);
+                        cur_scale_pct = snap_windows_scale_pct(scale_pct as f32);
                         if display_control_ready {
-                            if let Some(Ok(frame_bytes)) = active_stage.encode_resize(
-                                u32::from(w),
-                                u32::from(h),
-                                Some(scale_pct),
-                                Some(calc_physical_mm(w, h, scale_pct)),
-                            ) {
-                                let _ = framed_write.write_all(&frame_bytes).await;
+                            send_resize_pdu(&mut active_stage, &mut framed_write, w, h, cur_scale_pct).await;
+                        }
+                    }
+                    RdpCmd::RequestFullFrame => {
+                        let iw = image.width();
+                        let ih = image.height();
+                        let data = image.data();
+                        if iw > 0 && ih > 0 && data.len() == usize::from(iw) * usize::from(ih) * 4 {
+                            let full_img = egui::ColorImage::from_rgba_unmultiplied(
+                                [usize::from(iw), usize::from(ih)],
+                                data,
+                            );
+                            let mut fb = frame.lock().unwrap();
+                            fb.width = iw;
+                            fb.height = ih;
+                            fb.patches.clear();
+                            fb.full_frame = Some((iw, ih, full_img));
+                            sent_first_frame = true;
+                            if let Some(ctx) = &repaint_ctx {
+                                ctx.request_repaint();
                             }
                         }
                     }
-// === END: [2026-11-27] Обновление desired_size и передача scale_pct при DisplayControl resize ===
                     RdpCmd::LocalClipboardText(txt) => {
                         *local_clip_text.lock().unwrap() = txt;
                         let msgs = active_stage
@@ -1830,6 +2168,93 @@ fn write_temp_rdp_file(profile: &Profile) -> Result<PathBuf, String> {
     }
 
     std::fs::write(&path, content).map_err(|e| format!("Ошибка записи .rdp файла: {e}"))?;
+// === START: [2026-11-30] Ограничение прав временного .rdp файла (0600) ===
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+// === END: [2026-11-30] Ограничение прав временного .rdp файла (0600) ===
     Ok(path)
 }
+// === END: [2026-11-30] Аргументы run_rdp_loop, отмена зависшего подключения, TLS strict, RDPDR-защита и пауза скрытых вкладок ===
+
+// === START: [2026-11-30] Unit-тесты геометрии/DPI RDP и конвертации буфера обмена DIB ===
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_aspect_preserved(lw: f32, lh: f32, g: RdpTargetGeometry) {
+        let src_aspect = lw / lh;
+        let dst_aspect = f32::from(g.width) / f32::from(g.height);
+        let rel_diff = (src_aspect - dst_aspect).abs() / src_aspect;
+        assert!(
+            rel_diff < 0.01,
+            "aspect mismatch for {lw}x{lh} -> {}x{} ({src_aspect:.4} vs {dst_aspect:.4})",
+            g.width,
+            g.height
+        );
+        assert_eq!(g.width % 2, 0, "width must be even");
+    }
+
+    #[test]
+    fn rdp_geometry_adapts_to_macbook_ultrawide_4k_and_portrait() {
+        // MacBook Retina 1512x900 @ 2.0 (Balanced)
+        let mb = compute_rdp_target_geometry(1512.0, 900.0, 2.0, RdpQuality::Balanced);
+        assert_eq!((mb.width, mb.height, mb.scale_pct), (3024, 1800, 200));
+        assert_aspect_preserved(1512.0, 900.0, mb);
+
+        // 34" Scaled HiDPI 3155x1190 @ 2.0 (Balanced) -> 4096x1545 @ 125%
+        let uw_bal = compute_rdp_target_geometry(3155.0, 1190.0, 2.0, RdpQuality::Balanced);
+        assert_eq!(uw_bal.width, 4096);
+        assert_eq!(uw_bal.scale_pct, 125);
+        assert_aspect_preserved(3155.0, 1190.0, uw_bal);
+
+        // 34" Scaled HiDPI (Low) -> 2560x966 @ 100%
+        let uw_low = compute_rdp_target_geometry(3155.0, 1190.0, 2.0, RdpQuality::Low);
+        assert_eq!(uw_low.width, 2560);
+        assert_eq!(uw_low.scale_pct, 100);
+        assert_aspect_preserved(3155.0, 1190.0, uw_low);
+
+        // 34" Scaled HiDPI (Ultra) -> 6310x2380 @ 200%
+        let uw_ultra = compute_rdp_target_geometry(3155.0, 1190.0, 2.0, RdpQuality::Ultra);
+        assert_eq!((uw_ultra.width, uw_ultra.height, uw_ultra.scale_pct), (6310, 2380, 200));
+        assert_aspect_preserved(3155.0, 1190.0, uw_ultra);
+
+        // 34" 1x 3430x1300 @ 1.0 (Balanced) -> 3430x1300 @ 100%
+        let uw_1x = compute_rdp_target_geometry(3430.0, 1300.0, 1.0, RdpQuality::Balanced);
+        assert_eq!((uw_1x.width, uw_1x.height, uw_1x.scale_pct), (3430, 1300, 100));
+        assert_aspect_preserved(3430.0, 1300.0, uw_1x);
+
+        // 4K 1920x1080 @ 2.0 (Balanced) -> 3840x2160 @ 200%
+        let k4 = compute_rdp_target_geometry(1920.0, 1080.0, 2.0, RdpQuality::Balanced);
+        assert_eq!((k4.width, k4.height, k4.scale_pct), (3840, 2160, 200));
+        assert_aspect_preserved(1920.0, 1080.0, k4);
+
+        // 49" Ultrawide 5120x1440 @ 1.0 (Balanced) -> 4096x1152 @ 100%
+        let uw49 = compute_rdp_target_geometry(5120.0, 1440.0, 1.0, RdpQuality::Balanced);
+        assert_eq!((uw49.width, uw49.height, uw49.scale_pct), (4096, 1152, 100));
+        assert_aspect_preserved(5120.0, 1440.0, uw49);
+
+        // Портретный 4K 1080x1920 @ 2.0 (Balanced) -> 2160x3840 @ 200%
+        let port = compute_rdp_target_geometry(1080.0, 1920.0, 2.0, RdpQuality::Balanced);
+        assert_eq!((port.width, port.height, port.scale_pct), (2160, 3840, 200));
+        assert_aspect_preserved(1080.0, 1920.0, port);
+    }
+
+    #[test]
+    fn dib_roundtrip_rgba() {
+        let rgba = vec![
+            10, 20, 30, 255, // (0,0)
+            40, 50, 60, 255, // (1,0)
+            70, 80, 90, 255, // (0,1)
+            100, 110, 120, 255, // (1,1)
+        ];
+        let dib = encode_rgba_to_dib(2, 2, &rgba).expect("encode dib");
+        let (w, h, decoded) = decode_dib_to_rgba(&dib).expect("decode dib");
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(decoded, rgba);
+    }
+}
+// === END: [2026-11-30] Unit-тесты геометрии/DPI RDP и конвертации буфера обмена DIB ===
 // === END: [2026-11-27] Модуль RDP-подключений (встроенный IronRDP + внешний клиент macOS/Windows/Linux) ===

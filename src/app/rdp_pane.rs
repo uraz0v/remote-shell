@@ -1,0 +1,577 @@
+// === START: [2026-11-30] Модуль RDP-панели с пропорциональной адаптацией 34"/HiDPI и переключением качества ===
+use super::terminal_pane::PaneRenderCtx;
+use crate::profile::{
+    save_vault_password, vault_key_for_credential, vault_key_for_profile, Profile, ProfileStore,
+    ProtocolKind,
+};
+use crate::rdp::{
+    compute_rdp_target_geometry, egui_key_to_scancode, launch_external_rdp, RdpStatus,
+};
+use crate::session::Session;
+use eframe::egui::{self, Color32, FontId, Id, Key, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+
+pub(super) fn render_rdp_pane(
+    ui: &mut egui::Ui,
+    session: &mut Session,
+    pane_idx: usize,
+    is_active: bool,
+    pane_rect: Rect,
+    rcx: &mut PaneRenderCtx<'_>,
+) {
+    let toolbar_h = 26.0_f32;
+    let is_fs = *rcx.rdp_fullscreen;
+    let hover_top = rcx
+        .ctx
+        .input(|i| i.pointer.hover_pos())
+        .map(|p| p.y <= pane_rect.min.y + 40.0)
+        .unwrap_or(false);
+    let show_toolbar = !is_fs || hover_top;
+
+    let toolbar_rect = Rect::from_min_max(
+        pane_rect.min,
+        Pos2::new(pane_rect.max.x, (pane_rect.min.y + toolbar_h).min(pane_rect.max.y)),
+    );
+    let canvas_rect = if is_fs {
+        pane_rect
+    } else {
+        Rect::from_min_max(
+            Pos2::new(pane_rect.min.x, toolbar_rect.max.y),
+            pane_rect.max,
+        )
+    };
+
+    let mut trigger_cad = false;
+    let mut trigger_cse = false;
+    let mut trigger_external = false;
+    let mut trigger_reconnect = false;
+    let mut toggle_fullscreen = false;
+    let mut toggle_stretch = false;
+    let mut toggle_quality = false;
+    let mut ext_err: Option<String> = None;
+
+    if let Some((profile, rdp, texture, user_buf, pass_buf)) = session.rdp_mut() {
+        let status = rdp.get_status();
+        let ppp = rcx.ctx.pixels_per_point();
+        let geom = compute_rdp_target_geometry(
+            canvas_rect.width(),
+            canvas_rect.height(),
+            ppp,
+            profile.rdp_quality,
+        );
+
+        if status == RdpStatus::NeedReconnect {
+            rdp.reconnect(geom.width, geom.height, geom.scale_pct);
+        }
+
+        let (fb_w, fb_h, full_frame, patches) = {
+            let mut fb = rdp.frame.lock().unwrap();
+            let ff = fb.full_frame.take();
+            let ps = std::mem::take(&mut fb.patches);
+            (fb.width, fb.height, ff, ps)
+        };
+
+        let quality_tip = format!(
+            "Качество RDP: {}\nТекущий кадр: {}×{}\nЦелевой: {}×{} ({}% DPI)\nНажмите для переключения (2.5K → 4K → HiDPI)",
+            profile.rdp_quality.label(),
+            fb_w,
+            fb_h,
+            geom.width,
+            geom.height,
+            geom.scale_pct
+        );
+
+        if show_toolbar && !is_fs {
+            ui.painter()
+                .rect_filled(toolbar_rect, 0.0, Color32::from_rgb(16, 20, 28));
+            ui.allocate_new_ui(
+                egui::UiBuilder::new().max_rect(toolbar_rect.shrink2(Vec2::new(6.0, 2.0))),
+                |ui| {
+                    ui.horizontal(|ui| {
+                        let (dot, st_text, st_col) = match &status {
+                            RdpStatus::NeedPassword => (
+                                "🔑",
+                                format!("Требуется пароль для {}@{}:{}", profile.username, profile.host, profile.port),
+                                Color32::from_rgb(250, 204, 21),
+                            ),
+                            RdpStatus::NeedReconnect | RdpStatus::Connecting => (
+                                "🟡",
+                                format!("Подключение к {}:{}...", profile.host, profile.port),
+                                Color32::from_rgb(250, 204, 21),
+                            ),
+                            RdpStatus::Connected => (
+                                "🟢",
+                                format!("RDP: {}:{}", profile.host, profile.port),
+                                Color32::from_rgb(74, 222, 128),
+                            ),
+                            RdpStatus::Error(e) => (
+                                "🔴",
+                                format!("Ошибка: {e}"),
+                                Color32::from_rgb(248, 113, 113),
+                            ),
+                            RdpStatus::Closed => (
+                                "⚪",
+                                "Соединение закрыто".to_string(),
+                                Color32::from_rgb(150, 160, 175),
+                            ),
+                        };
+                        ui.label(RichText::new(format!("{dot} {st_text}")).color(st_col).small());
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button("⛶ Весь экран")
+                                .on_hover_text(format!("Развернуть RDP-сессию на весь экран ({})", rcx.rdp_fs_hotkey_label))
+                                .clicked()
+                            {
+                                toggle_fullscreen = true;
+                            }
+                            if ui
+                                .small_button("🔄 Переподкл.")
+                                .on_hover_text("Переподключить RDP-сессию")
+                                .clicked()
+                            {
+                                trigger_reconnect = true;
+                            }
+                            if ui
+                                .small_button(profile.rdp_quality.short_label())
+                                .on_hover_text(&quality_tip)
+                                .clicked()
+                            {
+                                toggle_quality = true;
+                            }
+                            let stretch_label = if profile.rdp_stretch_to_fit {
+                                "↔ Заполнить"
+                            } else {
+                                "📐 Пропорции"
+                            };
+                            if ui
+                                .small_button(stretch_label)
+                                .on_hover_text("Переключить: сохранять пропорции или растянуть изображение на всё окно")
+                                .clicked()
+                            {
+                                toggle_stretch = true;
+                            }
+                            if ui
+                                .small_button("🖥 Внешний клиент")
+                                .on_hover_text("Открыть во внешнем RDP-клиенте (Windows App / mstsc / xfreerdp)")
+                                .clicked()
+                            {
+                                trigger_external = true;
+                            }
+                            if ui
+                                .small_button("⌨ Ctrl+Shift+Esc")
+                                .on_hover_text("Отправить Ctrl+Shift+Esc (Диспетчер задач Windows)")
+                                .clicked()
+                            {
+                                trigger_cse = true;
+                            }
+                            if ui
+                                .small_button("⌨ Ctrl+Alt+Del")
+                                .on_hover_text("Отправить Ctrl+Alt+Del на удалённый стол")
+                                .clicked()
+                            {
+                                trigger_cad = true;
+                            }
+                        });
+                    });
+                },
+            );
+        }
+
+        if toggle_quality {
+            profile.rdp_quality = profile.rdp_quality.next();
+            rdp.profile.rdp_quality = profile.rdp_quality;
+            let new_geom = compute_rdp_target_geometry(
+                canvas_rect.width(),
+                canvas_rect.height(),
+                ppp,
+                profile.rdp_quality,
+            );
+            rdp.force_resize_now(new_geom.width, new_geom.height, new_geom.scale_pct);
+            *rcx.save_rdp_quality_req = Some((profile.id.clone(), profile.rdp_quality));
+        }
+        if toggle_stretch {
+            profile.rdp_stretch_to_fit = !profile.rdp_stretch_to_fit;
+            rdp.profile.rdp_stretch_to_fit = profile.rdp_stretch_to_fit;
+            *rcx.save_rdp_stretch_req = Some((profile.id.clone(), profile.rdp_stretch_to_fit));
+        }
+        let stretch_to_fit = profile.rdp_stretch_to_fit;
+        if toggle_fullscreen {
+            *rcx.rdp_fullscreen = !*rcx.rdp_fullscreen;
+            rcx.ctx
+                .send_viewport_cmd(egui::ViewportCommand::Fullscreen(*rcx.rdp_fullscreen));
+        }
+        if trigger_cad {
+            rdp.send_ctrl_alt_del();
+        }
+        if trigger_cse {
+            rdp.send_ctrl_shift_esc();
+        }
+        if trigger_external {
+            if let Err(e) = launch_external_rdp(profile) {
+                ext_err = Some(e);
+            }
+        }
+        if trigger_reconnect {
+            *texture = None;
+            rdp.reconnect(geom.width, geom.height, geom.scale_pct);
+        }
+
+        if status == RdpStatus::Connected && !toggle_quality {
+            rdp.request_resize(geom.width, geom.height, geom.scale_pct);
+        }
+        rdp.tick(is_active && !rcx.modal_open);
+
+        let draw_rect = if stretch_to_fit {
+            canvas_rect
+        } else if fb_w > 0 && fb_h > 0 {
+            let cw = canvas_rect.width().max(1.0);
+            let ch = canvas_rect.height().max(1.0);
+            let fw = fb_w as f32;
+            let fh = fb_h as f32;
+            let scale = (cw / fw).min(ch / fh);
+            let dw = (fw * scale).round();
+            let dh = (fh * scale).round();
+            Rect::from_center_size(canvas_rect.center(), Vec2::new(dw, dh))
+        } else {
+            canvas_rect
+        };
+
+        let draw_phys_w = (draw_rect.width() * ppp).round() as i32;
+        let draw_phys_h = (draw_rect.height() * ppp).round() as i32;
+        let tex_opts = if (draw_phys_w - i32::from(fb_w)).abs() <= 2
+            && (draw_phys_h - i32::from(fb_h)).abs() <= 2
+        {
+            egui::TextureOptions::NEAREST
+        } else {
+            egui::TextureOptions::LINEAR
+        };
+
+        if let Some((_, _, full_img)) = full_frame {
+            if let Some(tex) = texture.as_mut() {
+                tex.set(full_img, tex_opts);
+            } else {
+                *texture = Some(ui.ctx().load_texture(
+                    format!("rdp_tex_{pane_idx}"),
+                    full_img,
+                    tex_opts,
+                ));
+            }
+        }
+        if !patches.is_empty() {
+            if let Some(tex) = texture.as_mut() {
+                let ts = tex.size();
+                if ts == [fb_w as usize, fb_h as usize] {
+                    for (pos, patch) in patches {
+                        if pos[0] + patch.width() <= ts[0] && pos[1] + patch.height() <= ts[1] {
+                            tex.set_partial(pos, patch, tex_opts);
+                        }
+                    }
+                }
+            }
+        }
+
+        ui.painter().rect_filled(canvas_rect, 0.0, Color32::BLACK);
+
+        if let Some(tex) = texture.as_ref() {
+            let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+            ui.painter().image(tex.id(), draw_rect, uv, Color32::WHITE);
+        }
+
+        let show_overlay = status != RdpStatus::Connected && status != RdpStatus::NeedReconnect;
+        if show_overlay {
+            ui.painter().rect_filled(
+                canvas_rect,
+                0.0,
+                Color32::from_rgba_unmultiplied(0, 0, 0, 175),
+            );
+            let needs_auth_form = match &status {
+                RdpStatus::NeedPassword => true,
+                RdpStatus::Error(e) => e.contains("CredSSP") || e.contains("авторизац"),
+                _ => false,
+            };
+            if needs_auth_form {
+                let mut submit_auth = false;
+                let form_rect = Rect::from_center_size(canvas_rect.center(), Vec2::new(340.0, 190.0));
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(form_rect), |ui| {
+                    egui::Frame::window(ui.style())
+                        .fill(Color32::from_rgb(20, 25, 34))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(56, 189, 248)))
+                        .show(ui, |ui| {
+                            ui.set_min_width(310.0);
+                            ui.label(
+                                RichText::new(format!("🔑 Вход на RDP {}:{}", profile.host, profile.port))
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            );
+                            if let RdpStatus::Error(err) = &status {
+                                ui.label(
+                                    RichText::new(err)
+                                        .small()
+                                        .color(Color32::from_rgb(248, 113, 113)),
+                                );
+                            }
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.label("Логин:  ");
+                                ui.add(egui::TextEdit::singleline(user_buf).desired_width(210.0));
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Пароль:");
+                                let pw_edit = ui.add(
+                                    egui::TextEdit::singleline(pass_buf)
+                                        .password(true)
+                                        .desired_width(210.0)
+                                        .hint_text("введите пароль..."),
+                                );
+                                if pw_edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                                    submit_auth = true;
+                                }
+                            });
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                if ui.button(RichText::new("🔌 Подключиться").strong()).clicked() {
+                                    submit_auth = true;
+                                }
+                                if ui.button("🖥 Внешний клиент").clicked() {
+                                    if let Err(e) = launch_external_rdp(profile) {
+                                        ext_err = Some(e);
+                                    }
+                                }
+                            });
+                        });
+                });
+                if submit_auth {
+                    let mut updated_prof = profile.clone();
+                    updated_prof.username = user_buf.clone();
+                    if !pass_buf.is_empty() {
+                        save_vault_password(&vault_key_for_profile(&updated_prof), pass_buf);
+                    }
+                    rdp.connect_with_password(
+                        user_buf.clone(),
+                        pass_buf.clone(),
+                        geom.width,
+                        geom.height,
+                        geom.scale_pct,
+                    );
+                }
+            } else {
+                let msg = match &status {
+                    RdpStatus::NeedReconnect | RdpStatus::Connecting => format!("Подключение к RDP {}:{}...", profile.host, profile.port),
+                    RdpStatus::Error(e) => format!("Ошибка RDP:\n{e}"),
+                    RdpStatus::Closed => "RDP-сессия завершена".to_string(),
+                    RdpStatus::Connected | RdpStatus::NeedPassword => String::new(),
+                };
+                ui.painter().text(
+                    canvas_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    msg,
+                    FontId::proportional(15.0),
+                    Color32::WHITE,
+                );
+            }
+        }
+
+        if let Some(err) = ext_err {
+            ui.painter().text(
+                Pos2::new(canvas_rect.center().x, canvas_rect.min.y + 24.0),
+                egui::Align2::CENTER_TOP,
+                format!("⚠ {err}"),
+                FontId::proportional(13.0),
+                Color32::from_rgb(248, 113, 113),
+            );
+        }
+
+        if !rcx.modal_open && status == RdpStatus::Connected && fb_w > 0 && fb_h > 0 {
+            let interact_id = if is_active {
+                rcx.term_id
+            } else {
+                Id::new(("rdp_canvas", pane_idx))
+            };
+            let response = ui.interact(canvas_rect, interact_id, Sense::click_and_drag());
+
+            if response.clicked() || response.drag_started() || response.secondary_clicked() {
+                *rcx.focus_pane = Some(pane_idx);
+                rcx.ctx.memory_mut(|m| m.request_focus(rcx.term_id));
+            }
+            let map_pos = |pos: Pos2| -> (u16, u16) {
+                let nx = ((pos.x - draw_rect.min.x) / draw_rect.width().max(1.0)).clamp(0.0, 1.0);
+                let ny = ((pos.y - draw_rect.min.y) / draw_rect.height().max(1.0)).clamp(0.0, 1.0);
+                let rx = (nx * (fb_w as f32)).round().clamp(0.0, (fb_w - 1) as f32) as u16;
+                let ry = (ny * (fb_h as f32)).round().clamp(0.0, (fb_h - 1) as f32) as u16;
+                (rx, ry)
+            };
+
+            if response.hovered() {
+                if let Some(pos) = rcx.ctx.input(|i| i.pointer.hover_pos()) {
+                    let over_fs_toolbar = is_fs && show_toolbar && pos.y <= pane_rect.min.y + 28.0;
+                    if canvas_rect.contains(pos) && !over_fs_toolbar {
+                        let (rx, ry) = map_pos(pos);
+                        if rcx.ctx.input(|i| i.pointer.delta() != Vec2::ZERO) {
+                            rdp.send_mouse_move(rx, ry);
+                        }
+                        let (scroll_x, scroll_y) = rcx.ctx.input(|i| (i.smooth_scroll_delta.x, i.smooth_scroll_delta.y));
+                        if scroll_y.abs() > 0.5 {
+                            rdp.send_wheel(true, scroll_y, rx, ry);
+                        }
+                        if scroll_x.abs() > 0.5 {
+                            rdp.send_wheel(false, scroll_x, rx, ry);
+                        }
+                    }
+                }
+            }
+
+            if let Some(pos) = rcx.ctx.input(|i| i.pointer.interact_pos()) {
+                let over_fs_toolbar = is_fs && show_toolbar && pos.y <= pane_rect.min.y + 28.0;
+                if canvas_rect.contains(pos) && !over_fs_toolbar {
+                    let (rx, ry) = map_pos(pos);
+                    for (egui_btn, rdp_btn) in [
+                        (egui::PointerButton::Primary, ironrdp_input::MouseButton::Left),
+                        (egui::PointerButton::Secondary, ironrdp_input::MouseButton::Right),
+                        (egui::PointerButton::Middle, ironrdp_input::MouseButton::Middle),
+                    ] {
+                        if rcx.ctx.input(|i| i.pointer.button_pressed(egui_btn)) {
+                            rdp.send_mouse_button(rdp_btn, true, rx, ry);
+                        }
+                        if rcx.ctx.input(|i| i.pointer.button_released(egui_btn)) {
+                            rdp.send_mouse_button(rdp_btn, false, rx, ry);
+                        }
+                    }
+                }
+            }
+
+            if is_active && !rcx.wants_kb_elsewhere && !rcx.suppress_input {
+                let cur_mods = rcx.ctx.input(|i| i.modifiers);
+                if cur_mods.ctrl != rcx.rdp_prev_mods.ctrl {
+                    rdp.send_key_scancode(ironrdp_input::Scancode::from_u16(0x1D), cur_mods.ctrl);
+                }
+                if cur_mods.shift != rcx.rdp_prev_mods.shift {
+                    rdp.send_key_scancode(ironrdp_input::Scancode::from_u16(0x2A), cur_mods.shift);
+                }
+                if cur_mods.alt != rcx.rdp_prev_mods.alt {
+                    rdp.send_key_scancode(ironrdp_input::Scancode::from_u16(0x38), cur_mods.alt);
+                }
+                *rcx.rdp_prev_mods = cur_mods;
+
+                let events = rcx.ctx.input(|i| i.events.clone());
+                for ev in events {
+                    match ev {
+                        egui::Event::Key {
+                            key,
+                            pressed,
+                            modifiers,
+                            ..
+                        } => {
+                            if modifiers.mac_cmd || cur_mods.mac_cmd {
+                                continue;
+                            }
+                            if let Some(sc) = egui_key_to_scancode(key) {
+                                rdp.send_key_scancode(sc, pressed);
+                            }
+                        }
+                        egui::Event::Text(txt) => {
+                            if cur_mods.mac_cmd {
+                                continue;
+                            }
+                            for ch in txt.chars() {
+                                if !ch.is_control() {
+                                    rdp.send_unicode_char(ch);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // Плавающий тулбар в полноэкранном режиме (появляется поверх экрана при наведении на верхние 40px)
+        if is_fs && show_toolbar {
+            egui::Area::new(Id::new("rdp_fs_toolbar"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(Pos2::new(pane_rect.min.x, pane_rect.min.y))
+                .show(rcx.ctx, |ui| {
+                    egui::Frame::none()
+                        .fill(Color32::from_rgba_unmultiplied(16, 20, 28, 235))
+                        .inner_margin(egui::Margin::symmetric(8.0, 4.0))
+                        .show(ui, |ui| {
+                            ui.set_min_width(pane_rect.width());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "🟢 RDP: {}:{} ({} — выход)",
+                                        profile.host, profile.port, rcx.rdp_fs_hotkey_label
+                                    ))
+                                    .color(Color32::from_rgb(74, 222, 128))
+                                    .small(),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.small_button("⛶ Выйти").clicked() {
+                                        *rcx.rdp_fullscreen = false;
+                                        rcx.ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                                    }
+                                    if ui.small_button("🔄 Переподкл.").clicked() {
+                                        *texture = None;
+                                        rdp.reconnect(geom.width, geom.height, geom.scale_pct);
+                                    }
+                                    if ui
+                                        .small_button(profile.rdp_quality.short_label())
+                                        .on_hover_text(&quality_tip)
+                                        .clicked()
+                                    {
+                                        profile.rdp_quality = profile.rdp_quality.next();
+                                        rdp.profile.rdp_quality = profile.rdp_quality;
+                                        let new_geom = compute_rdp_target_geometry(
+                                            canvas_rect.width(),
+                                            canvas_rect.height(),
+                                            ppp,
+                                            profile.rdp_quality,
+                                        );
+                                        rdp.force_resize_now(new_geom.width, new_geom.height, new_geom.scale_pct);
+                                        *rcx.save_rdp_quality_req = Some((profile.id.clone(), profile.rdp_quality));
+                                    }
+                                    let stretch_label = if profile.rdp_stretch_to_fit {
+                                        "↔ Заполнить"
+                                    } else {
+                                        "📐 Пропорции"
+                                    };
+                                    if ui.small_button(stretch_label).clicked() {
+                                        profile.rdp_stretch_to_fit = !profile.rdp_stretch_to_fit;
+                                        rdp.profile.rdp_stretch_to_fit = profile.rdp_stretch_to_fit;
+                                        *rcx.save_rdp_stretch_req = Some((profile.id.clone(), profile.rdp_stretch_to_fit));
+                                    }
+                                    if ui.small_button("⌨ Ctrl+Shift+Esc").clicked() {
+                                        rdp.send_ctrl_shift_esc();
+                                    }
+                                    if ui.small_button("⌨ Ctrl+Alt+Del").clicked() {
+                                        rdp.send_ctrl_alt_del();
+                                    }
+                                });
+                            });
+                        });
+                });
+        }
+    }
+}
+
+pub(super) fn apply_rdp_credential(profile: &mut Profile, store: &ProfileStore) {
+    if profile.protocol != ProtocolKind::Rdp {
+        return;
+    }
+    let cred_id = profile.rdp_credential_id.as_deref().or_else(|| {
+        if profile.username.trim().is_empty() {
+            store.default_rdp_credential_id.as_deref()
+        } else {
+            None
+        }
+    });
+    if let Some(cid) = cred_id {
+        if let Some(cred) = store.saved_credentials.iter().find(|c| c.id == cid) {
+            profile.username = cred.username.clone();
+            profile.rdp_domain = cred.domain.clone();
+            if let Some(pw) = crate::profile::load_vault_password(&vault_key_for_credential(cid)) {
+                profile.session_password = Some(pw);
+            }
+        }
+    }
+}
+// === END: [2026-11-30] Модуль RDP-панели с пропорциональной адаптацией 34"/HiDPI и переключением качества ===

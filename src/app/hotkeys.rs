@@ -1,0 +1,418 @@
+// === START: [2026-11-30] Модуль горячих клавиш (без клонирования InputState и с изоляцией модалок) ===
+use super::{BroadcastMode, SshApp};
+use crate::profile::HotkeyBinding;
+use eframe::egui::{self, Key};
+
+enum ShortcutAction {
+    SwitchTab(usize),
+    NewLocalTab,
+    QuickConnect,
+    SplitRight,
+    SplitDown,
+    NextPane,
+    PrevPane,
+    ClosePaneOrTab,
+    CopySelection,
+    MoveTabLeft,
+    MoveTabRight,
+    FontIncrease,
+    FontDecrease,
+    ReconnectPane,
+    ToggleRdpFullscreen,
+    ToggleBroadcast,
+}
+
+impl SshApp {
+    pub(super) fn handle_global_shortcuts(
+        &mut self,
+        ctx: &egui::Context,
+        modal_open: bool,
+        wants_kb_elsewhere: bool,
+    ) {
+        if self.capturing_hotkey.is_some() {
+            return;
+        }
+
+        let hk = &self.profile_store.hotkeys;
+        let num_tabs = self.tabs.len();
+        let rdp_fs_active = self.rdp_fullscreen;
+
+        let actions: Vec<ShortcutAction> = ctx.input(|input| {
+            let mut list = Vec::new();
+            if modal_open || wants_kb_elsewhere {
+                if rdp_fs_active && hotkey_matches(input, &hk.rdp_fullscreen) {
+                    list.push(ShortcutAction::ToggleRdpFullscreen);
+                }
+                return list;
+            }
+
+            let cmd_key = if cfg!(target_os = "macos") {
+                input.modifiers.mac_cmd || input.modifiers.command
+            } else {
+                input.modifiers.ctrl
+            };
+
+            if cmd_key && !input.modifiers.shift && !input.modifiers.alt {
+                const DIGIT_KEYS: [Key; 9] = [
+                    Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5,
+                    Key::Num6, Key::Num7, Key::Num8, Key::Num9,
+                ];
+                for (idx, &k) in DIGIT_KEYS.iter().enumerate() {
+                    if idx < num_tabs && input.key_pressed(k) {
+                        list.push(ShortcutAction::SwitchTab(idx));
+                    }
+                }
+            }
+
+            if hotkey_matches(input, &hk.new_local_tab) {
+                list.push(ShortcutAction::NewLocalTab);
+            }
+            if hotkey_matches(input, &hk.quick_connect) {
+                list.push(ShortcutAction::QuickConnect);
+            }
+            if hotkey_matches(input, &hk.split_right) {
+                list.push(ShortcutAction::SplitRight);
+            }
+            if hotkey_matches(input, &hk.split_down) {
+                list.push(ShortcutAction::SplitDown);
+            }
+            if hotkey_matches(input, &hk.next_pane) {
+                list.push(ShortcutAction::NextPane);
+            }
+            if hotkey_matches(input, &hk.prev_pane) {
+                list.push(ShortcutAction::PrevPane);
+            }
+            if hotkey_matches(input, &hk.close_pane_or_tab) && num_tabs > 0 {
+                list.push(ShortcutAction::ClosePaneOrTab);
+            }
+            if hotkey_matches(input, &hk.copy_selection)
+                || input.events.iter().any(|e| matches!(e, egui::Event::Copy))
+            {
+                list.push(ShortcutAction::CopySelection);
+            }
+            if hotkey_matches(input, &hk.move_tab_left) {
+                list.push(ShortcutAction::MoveTabLeft);
+            }
+            if hotkey_matches(input, &hk.move_tab_right) {
+                list.push(ShortcutAction::MoveTabRight);
+            }
+            if hotkey_matches(input, &hk.font_increase)
+                || (hk.font_increase.key == "="
+                    && hotkey_matches(
+                        input,
+                        &HotkeyBinding::new(
+                            hk.font_increase.cmd,
+                            hk.font_increase.shift,
+                            hk.font_increase.alt,
+                            "+",
+                        ),
+                    ))
+            {
+                list.push(ShortcutAction::FontIncrease);
+            }
+            if hotkey_matches(input, &hk.font_decrease) {
+                list.push(ShortcutAction::FontDecrease);
+            }
+            if hotkey_matches(input, &hk.reconnect_pane) {
+                list.push(ShortcutAction::ReconnectPane);
+            }
+            if hotkey_matches(input, &hk.rdp_fullscreen) {
+                list.push(ShortcutAction::ToggleRdpFullscreen);
+            }
+            if hotkey_matches(input, &hk.toggle_broadcast) {
+                list.push(ShortcutAction::ToggleBroadcast);
+            }
+
+            list
+        });
+
+        for action in actions {
+            match action {
+                ShortcutAction::SwitchTab(idx) => {
+                    self.active_tab_index = idx;
+                    self.clear_selection();
+                }
+                ShortcutAction::NewLocalTab => self.open_local_tab(),
+                ShortcutAction::QuickConnect => {
+                    self.pending_split = None;
+                    self.open_quick_connect();
+                }
+                ShortcutAction::SplitRight => {
+                    self.pending_split = if self.tabs.is_empty() { None } else { Some(true) };
+                    self.open_quick_connect();
+                }
+                ShortcutAction::SplitDown => {
+                    self.pending_split = if self.tabs.is_empty() { None } else { Some(false) };
+                    self.open_quick_connect();
+                }
+                ShortcutAction::NextPane => {
+                    if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
+                        if tab.panes.len() > 1 {
+                            tab.active_pane = (tab.active_pane + 1) % tab.panes.len();
+                            self.clear_selection();
+                        }
+                    }
+                }
+                ShortcutAction::PrevPane => {
+                    if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
+                        if tab.panes.len() > 1 {
+                            tab.active_pane = if tab.active_pane == 0 {
+                                tab.panes.len() - 1
+                            } else {
+                                tab.active_pane - 1
+                            };
+                            self.clear_selection();
+                        }
+                    }
+                }
+                ShortcutAction::ClosePaneOrTab => self.close_active_pane_or_tab(),
+                ShortcutAction::CopySelection => self.copy_selection_to_clipboard(ctx),
+                ShortcutAction::MoveTabLeft => {
+                    if self.active_tab_index > 0 {
+                        self.tabs.swap(self.active_tab_index, self.active_tab_index - 1);
+                        self.active_tab_index -= 1;
+                        self.save_tabs_state();
+                    }
+                }
+                ShortcutAction::MoveTabRight => {
+                    if self.active_tab_index + 1 < self.tabs.len() {
+                        self.tabs.swap(self.active_tab_index, self.active_tab_index + 1);
+                        self.active_tab_index += 1;
+                        self.save_tabs_state();
+                    }
+                }
+                ShortcutAction::FontIncrease => {
+                    self.profile_store.font_size = (self.profile_store.font_size + 1.0).min(28.0);
+                    self.save_config_now();
+                }
+                ShortcutAction::FontDecrease => {
+                    self.profile_store.font_size = (self.profile_store.font_size - 1.0).max(10.0);
+                    self.save_config_now();
+                }
+                ShortcutAction::ReconnectPane => {
+                    let ctx_opt = Some(ctx.clone());
+                    if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
+                        let idx = tab.active_pane;
+                        tab.reconnect_pane(idx, ctx_opt);
+                    }
+                }
+                ShortcutAction::ToggleRdpFullscreen => {
+                    let is_rdp = self
+                        .tabs
+                        .get(self.active_tab_index)
+                        .and_then(|t| t.active_session())
+                        .map(|s| s.is_rdp())
+                        .unwrap_or(false);
+                    if is_rdp {
+                        self.rdp_fullscreen = !self.rdp_fullscreen;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.rdp_fullscreen));
+                    }
+                }
+                ShortcutAction::ToggleBroadcast => {
+                    if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
+                        if tab.panes.len() > 1 {
+                            if tab.broadcast_mode == BroadcastMode::Off {
+                                tab.broadcast_mode = BroadcastMode::All;
+                                tab.broadcast_targets = (0..tab.panes.len()).collect();
+                            } else {
+                                tab.broadcast_mode = BroadcastMode::Off;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn key_to_ctrl_byte(key: Key) -> Option<u8> {
+    match key {
+        Key::A => Some(0x01),
+        Key::B => Some(0x02),
+        Key::C => Some(0x03),
+        Key::D => Some(0x04),
+        Key::E => Some(0x05),
+        Key::F => Some(0x06),
+        Key::G => Some(0x07),
+        Key::H => Some(0x08),
+        Key::I => Some(0x09),
+        Key::J => Some(0x0A),
+        Key::K => Some(0x0B),
+        Key::L => Some(0x0C),
+        Key::M => Some(0x0D),
+        Key::N => Some(0x0E),
+        Key::O => Some(0x0F),
+        Key::P => Some(0x10),
+        Key::Q => Some(0x11),
+        Key::R => Some(0x12),
+        Key::S => Some(0x13),
+        Key::T => Some(0x14),
+        Key::U => Some(0x15),
+        Key::V => Some(0x16),
+        Key::W => Some(0x17),
+        Key::X => Some(0x18),
+        Key::Y => Some(0x19),
+        Key::Z => Some(0x1A),
+        _ => None,
+    }
+}
+
+pub(super) fn key_to_str(key: Key) -> Option<&'static str> {
+    Some(match key {
+        Key::A => "A",
+        Key::B => "B",
+        Key::C => "C",
+        Key::D => "D",
+        Key::E => "E",
+        Key::F => "F",
+        Key::G => "G",
+        Key::H => "H",
+        Key::I => "I",
+        Key::J => "J",
+        Key::K => "K",
+        Key::L => "L",
+        Key::M => "M",
+        Key::N => "N",
+        Key::O => "O",
+        Key::P => "P",
+        Key::Q => "Q",
+        Key::R => "R",
+        Key::S => "S",
+        Key::T => "T",
+        Key::U => "U",
+        Key::V => "V",
+        Key::W => "W",
+        Key::X => "X",
+        Key::Y => "Y",
+        Key::Z => "Z",
+        Key::Num0 => "0",
+        Key::Num1 => "1",
+        Key::Num2 => "2",
+        Key::Num3 => "3",
+        Key::Num4 => "4",
+        Key::Num5 => "5",
+        Key::Num6 => "6",
+        Key::Num7 => "7",
+        Key::Num8 => "8",
+        Key::Num9 => "9",
+        Key::ArrowLeft => "Left",
+        Key::ArrowRight => "Right",
+        Key::ArrowUp => "Up",
+        Key::ArrowDown => "Down",
+        Key::OpenBracket => "[",
+        Key::CloseBracket => "]",
+        Key::Equals => "=",
+        Key::Plus => "+",
+        Key::Minus => "-",
+        Key::Slash => "/",
+        Key::Backslash => "\\",
+        Key::Comma => ",",
+        Key::Period => ".",
+        Key::Semicolon => ";",
+        Key::Enter => "Enter",
+        Key::Space => "Space",
+        Key::Tab => "Tab",
+        Key::Backspace => "Backspace",
+        Key::F1 => "F1",
+        Key::F2 => "F2",
+        Key::F3 => "F3",
+        Key::F4 => "F4",
+        Key::F5 => "F5",
+        Key::F6 => "F6",
+        Key::F7 => "F7",
+        Key::F8 => "F8",
+        Key::F9 => "F9",
+        Key::F10 => "F10",
+        Key::F11 => "F11",
+        Key::F12 => "F12",
+        _ => return None,
+    })
+}
+
+fn str_to_key(s: &str) -> Option<Key> {
+    Some(match s {
+        "A" => Key::A,
+        "B" => Key::B,
+        "C" => Key::C,
+        "D" => Key::D,
+        "E" => Key::E,
+        "F" => Key::F,
+        "G" => Key::G,
+        "H" => Key::H,
+        "I" => Key::I,
+        "J" => Key::J,
+        "K" => Key::K,
+        "L" => Key::L,
+        "M" => Key::M,
+        "N" => Key::N,
+        "O" => Key::O,
+        "P" => Key::P,
+        "Q" => Key::Q,
+        "R" => Key::R,
+        "S" => Key::S,
+        "T" => Key::T,
+        "U" => Key::U,
+        "V" => Key::V,
+        "W" => Key::W,
+        "X" => Key::X,
+        "Y" => Key::Y,
+        "Z" => Key::Z,
+        "0" => Key::Num0,
+        "1" => Key::Num1,
+        "2" => Key::Num2,
+        "3" => Key::Num3,
+        "4" => Key::Num4,
+        "5" => Key::Num5,
+        "6" => Key::Num6,
+        "7" => Key::Num7,
+        "8" => Key::Num8,
+        "9" => Key::Num9,
+        "Left" => Key::ArrowLeft,
+        "Right" => Key::ArrowRight,
+        "Up" => Key::ArrowUp,
+        "Down" => Key::ArrowDown,
+        "[" => Key::OpenBracket,
+        "]" => Key::CloseBracket,
+        "=" => Key::Equals,
+        "+" => Key::Plus,
+        "-" => Key::Minus,
+        "/" => Key::Slash,
+        "\\" => Key::Backslash,
+        "," => Key::Comma,
+        "." => Key::Period,
+        ";" => Key::Semicolon,
+        "Enter" => Key::Enter,
+        "Space" => Key::Space,
+        "Tab" => Key::Tab,
+        "Backspace" => Key::Backspace,
+        "F1" => Key::F1,
+        "F2" => Key::F2,
+        "F3" => Key::F3,
+        "F4" => Key::F4,
+        "F5" => Key::F5,
+        "F6" => Key::F6,
+        "F7" => Key::F7,
+        "F8" => Key::F8,
+        "F9" => Key::F9,
+        "F10" => Key::F10,
+        "F11" => Key::F11,
+        "F12" => Key::F12,
+        _ => return None,
+    })
+}
+
+fn hotkey_matches(input: &egui::InputState, hb: &HotkeyBinding) -> bool {
+    let Some(k) = str_to_key(&hb.key) else {
+        return false;
+    };
+    let cmd_held = if cfg!(target_os = "macos") {
+        input.modifiers.mac_cmd || input.modifiers.command
+    } else {
+        input.modifiers.ctrl
+    };
+    cmd_held == hb.cmd
+        && input.modifiers.shift == hb.shift
+        && input.modifiers.alt == hb.alt
+        && input.key_pressed(k)
+}
+// === END: [2026-11-30] Модуль горячих клавиш (без клонирования InputState и с изоляцией модалок) ===

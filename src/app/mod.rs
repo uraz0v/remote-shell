@@ -1,0 +1,950 @@
+// === START: [2026-11-30] Модульная структура SshApp (выделение подмодулей, кеш UI/SFTP и debounce сохранения) ===
+mod hotkeys;
+mod quick_connect;
+mod rdp_pane;
+mod settings;
+mod sftp_panel;
+mod tabs;
+mod terminal_pane;
+
+use self::rdp_pane::apply_rdp_credential;
+use self::tabs::{BroadcastMode, SplitNode, Tab};
+use self::terminal_pane::{render_split_node, PaneRenderCtx};
+use crate::profile::{
+    load_vault_password, save_vault_password, vault_key_for_profile, Profile, ProfileStore,
+    ProtocolKind, RdpQuality, SavedTab, TerminalTheme,
+};
+use crate::rdp::{compute_rdp_target_geometry, launch_external_rdp, RdpStatus};
+use crate::session::Session;
+use crate::terminal::{get_theme_palette, set_global_scrollback};
+use eframe::egui::{
+    self, Color32, EventFilter, FontData, FontDefinitions, FontFamily, FontId, Id, Pos2,
+    RichText, Stroke, TextStyle, Vec2,
+};
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+#[derive(PartialEq, Eq)]
+pub enum SettingsTab {
+    Appearance,
+    Highlight,
+    Hotkeys,
+    Profiles,
+    Credentials,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ProfileFilter {
+    All,
+    Ssh,
+    Rdp,
+}
+
+pub struct SshApp {
+    pub profile_store: ProfileStore,
+    pub tabs: Vec<Tab>,
+    pub active_tab_index: usize,
+    pub pending_split: Option<bool>,
+
+    // Переименование и перетаскивание вкладок
+    pub renaming_tab_index: Option<usize>,
+    pub renaming_tab_buf: String,
+    pub renaming_just_started: bool,
+    pub dragging_tab_index: Option<usize>,
+
+    // Quick Connect (Cmd+E)
+    pub show_quick_connect: bool,
+    pub quick_connect_just_opened: bool,
+    pub quick_connect_query: String,
+    pub quick_connect_username: String,
+    pub quick_connect_port: String,
+    pub quick_connect_password: String,
+    pub quick_connect_cisco: bool,
+    pub quick_connect_save: bool,
+    pub quick_connect_selected_idx: usize,
+    pub quick_connect_protocol: ProtocolKind,
+    pub quick_connect_rdp_external: bool,
+
+    // Окно Настроек и Профилей
+    pub show_settings_modal: bool,
+    pub settings_tab: SettingsTab,
+    pub capturing_hotkey: Option<&'static str>,
+
+    // Редактор профиля
+    pub editing_profile: Option<Profile>,
+    pub editing_key_path: String,
+    pub editing_port_str: String,
+    pub editing_delay_str: String,
+    pub editing_rdp_width_str: String,
+    pub editing_rdp_height_str: String,
+    pub editing_password_str: String,
+    pub rdp_notice: Option<(String, Instant)>,
+    pub rdp_fullscreen: bool,
+    pub rdp_prev_mods: egui::Modifiers,
+    pub profiles_filter: ProfileFilter,
+    pub new_cred_label: String,
+    pub new_cred_domain: String,
+    pub new_cred_user: String,
+    pub new_cred_pass: String,
+    pub quick_connect_rdp_cred_id: Option<String>,
+    pub confirm_delete_profile: Option<(String, String)>,
+    pub egui_ctx: egui::Context,
+
+    // Защита от утечки Enter/Esc после закрытия модалки
+    pub suppress_terminal_input_frames: u8,
+    pub checked_monitor_bounds: bool,
+    pub loaded_font_family: String,
+
+    // Кеши визуалов/ширины SFTP и debounce сохранения профиля
+    pub applied_visuals_sig: Option<(TerminalTheme, u32)>,
+    pub config_dirty_since: Option<Instant>,
+    pub sftp_cached_width: f32,
+    pub sftp_cached_width_sig: (String, usize, u32),
+
+    // SFTP панель
+    pub sftp_selected: HashSet<String>,
+    pub sftp_filter: String,
+    pub show_sftp_mkdir: bool,
+    pub sftp_mkdir_name: String,
+    pub sftp_panel_gen: u64,
+    pub sftp_last_sig: (String, usize),
+
+    // Выделение текста мышью в терминале: (row, col)
+    pub selection_start: Option<(usize, usize)>,
+    pub selection_end: Option<(usize, usize)>,
+    pub is_selecting: bool,
+}
+
+impl SshApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let store = ProfileStore::load();
+        set_global_scrollback(store.scrollback_lines);
+        let default_user = store.default_username.clone();
+        let store_default_cred = store.default_rdp_credential_id.clone();
+        let font_family = store.font_family.clone();
+        Self::setup_fonts(&cc.egui_ctx, &font_family);
+
+        let mut app = Self {
+            profile_store: store,
+            tabs: Vec::new(),
+            active_tab_index: 0,
+            pending_split: None,
+            renaming_tab_index: None,
+            renaming_tab_buf: String::new(),
+            renaming_just_started: false,
+            dragging_tab_index: None,
+            show_quick_connect: false,
+            quick_connect_just_opened: false,
+            quick_connect_query: String::new(),
+            quick_connect_username: default_user,
+            quick_connect_port: "22".to_string(),
+            quick_connect_password: String::new(),
+            quick_connect_cisco: false,
+            quick_connect_save: true,
+            quick_connect_selected_idx: 0,
+            quick_connect_protocol: ProtocolKind::Ssh,
+            quick_connect_rdp_external: false,
+            show_settings_modal: false,
+            settings_tab: SettingsTab::Appearance,
+            capturing_hotkey: None,
+            editing_profile: None,
+            editing_key_path: String::new(),
+            editing_port_str: "22".to_string(),
+            editing_delay_str: "0".to_string(),
+            editing_rdp_width_str: "1280".to_string(),
+            editing_rdp_height_str: "800".to_string(),
+            editing_password_str: String::new(),
+            rdp_notice: None,
+            rdp_fullscreen: false,
+            rdp_prev_mods: egui::Modifiers::NONE,
+            profiles_filter: ProfileFilter::All,
+            new_cred_label: String::new(),
+            new_cred_domain: String::new(),
+            new_cred_user: String::new(),
+            new_cred_pass: String::new(),
+            quick_connect_rdp_cred_id: store_default_cred,
+            confirm_delete_profile: None,
+            egui_ctx: cc.egui_ctx.clone(),
+            suppress_terminal_input_frames: 0,
+            checked_monitor_bounds: false,
+            loaded_font_family: font_family,
+            applied_visuals_sig: None,
+            config_dirty_since: None,
+            sftp_cached_width: 660.0,
+            sftp_cached_width_sig: (String::new(), 0, 0),
+            sftp_selected: HashSet::new(),
+            sftp_filter: String::new(),
+            show_sftp_mkdir: false,
+            sftp_mkdir_name: String::new(),
+            sftp_panel_gen: 0,
+            sftp_last_sig: (String::new(), 0),
+            selection_start: None,
+            selection_end: None,
+            is_selecting: false,
+        };
+
+        if app.profile_store.restore_tabs_on_startup && !app.profile_store.saved_tabs.is_empty() {
+            let saved = app.profile_store.saved_tabs.clone();
+            let saved_active = app.profile_store.saved_active_tab;
+            for tab in saved {
+                if !tab.panes.is_empty() {
+                    let mut panes = Vec::new();
+                    for sp in &tab.panes {
+                        let res = if let Some(prof) = &sp.profile {
+                            let mut p = prof.clone();
+                            apply_rdp_credential(&mut p, &app.profile_store);
+                            if p.session_password.is_none() {
+                                p.session_password = load_vault_password(&vault_key_for_profile(&p));
+                            }
+                            if p.protocol == ProtocolKind::Rdp {
+                                Ok(Session::new_rdp(
+                                    p,
+                                    0,
+                                    0,
+                                    100,
+                                    Some(cc.egui_ctx.clone()),
+                                ))
+                            } else {
+                                Session::new_ssh(p, 120, 36)
+                            }
+                        } else {
+                            Session::new_local(120, 36)
+                        };
+                        if let Ok(mut sess) = res {
+                            sess.title = sp.title.clone();
+                            if !sp.history_lines.is_empty() {
+                                let mut preview = String::from("\x1b[90m--- [История прошлой сессии] ---\r\n");
+                                for line in &sp.history_lines {
+                                    preview.push_str(line);
+                                    preview.push_str("\r\n");
+                                }
+                                preview.push_str("--- [Новая сессия] ---\x1b[0m\r\n");
+                                sess.terminal.write_bytes(preview.as_bytes());
+                            }
+                            panes.push(sess);
+                        }
+                    }
+                    if !panes.is_empty() {
+                        let layout = tab
+                            .layout
+                            .as_ref()
+                            .map(SplitNode::from_saved)
+                            .unwrap_or(SplitNode::Leaf(0));
+                        let active_pane = tab.active_pane.min(panes.len() - 1);
+                        app.tabs.push(Tab {
+                            title: tab.title,
+                            panes,
+                            layout,
+                            active_pane,
+                            broadcast_mode: BroadcastMode::Off,
+                            broadcast_targets: HashSet::new(),
+                        });
+                    }
+                } else {
+                    let res = if let Some(mut prof) = tab.profile {
+                        apply_rdp_credential(&mut prof, &app.profile_store);
+                        if prof.session_password.is_none() {
+                            prof.session_password = load_vault_password(&vault_key_for_profile(&prof));
+                        }
+                        if prof.protocol == ProtocolKind::Rdp {
+                            Ok(Session::new_rdp(
+                                prof,
+                                0,
+                                0,
+                                100,
+                                Some(cc.egui_ctx.clone()),
+                            ))
+                        } else {
+                            Session::new_ssh(prof, 120, 36)
+                        }
+                    } else {
+                        Session::new_local(120, 36)
+                    };
+                    if let Ok(mut sess) = res {
+                        sess.title = tab.title;
+                        if !tab.history_lines.is_empty() {
+                            let mut preview = String::from("\x1b[90m--- [История прошлой сессии] ---\r\n");
+                            for line in &tab.history_lines {
+                                preview.push_str(line);
+                                preview.push_str("\r\n");
+                            }
+                            preview.push_str("--- [Новая сессия] ---\x1b[0m\r\n");
+                            sess.terminal.write_bytes(preview.as_bytes());
+                        }
+                        app.tabs.push(Tab::from_session(sess));
+                    }
+                }
+            }
+            if !app.tabs.is_empty() {
+                app.active_tab_index = saved_active.min(app.tabs.len() - 1);
+            }
+        }
+
+        if app.tabs.is_empty() {
+            if let Ok(sess) = Session::new_local(120, 36) {
+                app.tabs.push(Tab::from_session(sess));
+            }
+        }
+
+        app
+    }
+
+    pub(super) fn mark_config_dirty(&mut self) {
+        self.config_dirty_since = Some(Instant::now());
+    }
+
+    pub(super) fn save_config_now(&mut self) {
+        self.config_dirty_since = None;
+        let _ = self.profile_store.save();
+    }
+
+    pub(super) fn flush_pending_config_save(&mut self, force: bool) {
+        if let Some(since) = self.config_dirty_since {
+            if force || since.elapsed() >= Duration::from_millis(450) {
+                self.config_dirty_since = None;
+                let _ = self.profile_store.save();
+            }
+        }
+    }
+
+    fn setup_fonts(ctx: &egui::Context, preferred: &str) {
+        let mut fonts = FontDefinitions::default();
+        let mut candidates: Vec<&str> = Vec::new();
+        match preferred {
+            "SF Mono" => candidates.push("/System/Library/Fonts/SFNSMono.ttf"),
+            "Monaco" => candidates.push("/System/Library/Fonts/Monaco.ttf"),
+            _ => candidates.push("/System/Library/Fonts/Menlo.ttc"),
+        }
+        candidates.extend_from_slice(&[
+            "/System/Library/Fonts/Menlo.ttc",
+            "/System/Library/Fonts/SFNSMono.ttf",
+            "/System/Library/Fonts/Monaco.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+            "C:\\Windows\\Fonts\\consola.ttf",
+        ]);
+
+        for path in candidates {
+            if let Ok(bytes) = std::fs::read(path) {
+                fonts
+                    .font_data
+                    .insert("system_mono".to_owned(), FontData::from_owned(bytes));
+                if let Some(family) = fonts.families.get_mut(&FontFamily::Monospace) {
+                    family.insert(0, "system_mono".to_owned());
+                }
+                if let Some(family) = fonts.families.get_mut(&FontFamily::Proportional) {
+                    family.push("system_mono".to_owned());
+                }
+                break;
+            }
+        }
+        ctx.set_fonts(fonts);
+    }
+
+    fn apply_ui_visuals(&mut self, ctx: &egui::Context) {
+        let sig = (
+            self.profile_store.theme,
+            self.profile_store.ui_font_size.to_bits(),
+        );
+        if self.applied_visuals_sig == Some(sig) {
+            return;
+        }
+        self.applied_visuals_sig = Some(sig);
+
+        let palette = get_theme_palette(self.profile_store.theme);
+        let mut visuals = egui::Visuals::dark();
+
+        visuals.panel_fill = palette.ui_panel_bg;
+        visuals.window_fill = palette.ui_bar_bg;
+        visuals.extreme_bg_color = palette.bg;
+        visuals.faint_bg_color = Color32::from_rgb(24, 27, 34);
+
+        visuals.widgets.noninteractive.bg_fill = palette.ui_panel_bg;
+        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(241, 245, 249));
+        visuals.widgets.inactive.bg_fill = Color32::from_rgb(26, 29, 38);
+        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(226, 232, 240));
+        visuals.widgets.hovered.bg_fill = Color32::from_rgb(42, 48, 62);
+        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+        visuals.widgets.active.bg_fill = Color32::from_rgb(59, 130, 246);
+        visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
+        visuals.selection.bg_fill = Color32::from_rgb(37, 99, 235);
+        visuals.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(96, 165, 250));
+        visuals.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(45, 52, 68));
+
+        ctx.set_visuals(visuals);
+
+        let ui_sz = self.profile_store.ui_font_size;
+        let mut style = (*ctx.style()).clone();
+        style.text_styles = [
+            (TextStyle::Small, FontId::new((ui_sz - 2.0).max(10.0), FontFamily::Proportional)),
+            (TextStyle::Body, FontId::new(ui_sz, FontFamily::Proportional)),
+            (TextStyle::Button, FontId::new(ui_sz, FontFamily::Proportional)),
+            (TextStyle::Heading, FontId::new(ui_sz + 3.0, FontFamily::Proportional)),
+            (TextStyle::Monospace, FontId::new(ui_sz, FontFamily::Monospace)),
+        ]
+        .into();
+        ctx.set_style(style);
+    }
+
+    fn sync_window_state(&mut self, ctx: &egui::Context) {
+        let (outer_rect, inner_rect, maximized, monitor_size) = ctx.input(|i| {
+            let vp = i.viewport();
+            (vp.outer_rect, vp.inner_rect, vp.maximized.unwrap_or(false), vp.monitor_size)
+        });
+
+        if !self.checked_monitor_bounds {
+            if let (Some(mon), Some(rect)) = (monitor_size, outer_rect) {
+                self.checked_monitor_bounds = true;
+                let invalid = !rect.min.x.is_finite()
+                    || !rect.min.y.is_finite()
+                    || rect.min.x < -6000.0
+                    || rect.min.y < -4000.0
+                    || rect.min.x > 8000.0
+                    || rect.min.y > 5000.0;
+                if invalid {
+                    let safe_x = (mon.x - rect.width()).max(40.0) * 0.5;
+                    let safe_y = (mon.y - rect.height()).max(40.0) * 0.5;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(Pos2::new(
+                        safe_x, safe_y,
+                    )));
+                }
+            }
+        }
+
+        let mut changed = false;
+        if self.profile_store.window_state.maximized != maximized {
+            self.profile_store.window_state.maximized = maximized;
+            changed = true;
+        }
+        if !maximized {
+            if let Some(rect) = outer_rect {
+                if (self.profile_store.window_state.x - rect.min.x).abs() > 2.0
+                    || (self.profile_store.window_state.y - rect.min.y).abs() > 2.0
+                {
+                    self.profile_store.window_state.x = rect.min.x;
+                    self.profile_store.window_state.y = rect.min.y;
+                    changed = true;
+                }
+            }
+            if let Some(rect) = inner_rect {
+                if (self.profile_store.window_state.width - rect.width()).abs() > 2.0
+                    || (self.profile_store.window_state.height - rect.height()).abs() > 2.0
+                {
+                    self.profile_store.window_state.width = rect.width();
+                    self.profile_store.window_state.height = rect.height();
+                    changed = true;
+                }
+            }
+        }
+
+        if changed {
+            self.mark_config_dirty();
+        }
+    }
+
+    pub(super) fn open_local_tab(&mut self) {
+        if let Ok(mut s) = Session::new_local(120, 36) {
+            s.title = "local".to_string();
+            self.tabs.push(Tab::from_session(s));
+            self.active_tab_index = self.tabs.len().saturating_sub(1);
+            self.clear_selection();
+            self.save_tabs_state();
+        }
+    }
+
+    fn split_active_with_local(&mut self, horizontal: bool) {
+        if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
+            if let Ok(mut s) = Session::new_local(120, 36) {
+                s.title = "local".to_string();
+                tab.split_active(horizontal, s);
+                self.clear_selection();
+                self.save_tabs_state();
+            }
+        }
+    }
+
+    pub(super) fn close_active_pane_or_tab(&mut self) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        let close_tab = if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
+            let idx = tab.active_pane;
+            tab.close_pane(idx)
+        } else {
+            false
+        };
+        if close_tab {
+            self.close_current_tab();
+        } else {
+            self.clear_selection();
+            self.save_tabs_state();
+        }
+    }
+
+    pub(super) fn close_current_tab(&mut self) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        self.tabs.remove(self.active_tab_index);
+        if self.active_tab_index >= self.tabs.len() && !self.tabs.is_empty() {
+            self.active_tab_index = self.tabs.len() - 1;
+        }
+        self.clear_selection();
+        self.save_tabs_state();
+    }
+
+    pub(super) fn clear_selection(&mut self) {
+        self.selection_start = None;
+        self.selection_end = None;
+        self.is_selecting = false;
+    }
+
+    pub(super) fn copy_selection_to_clipboard(&self, ctx: &egui::Context) {
+        if let (Some(start), Some(end)) = (self.selection_start, self.selection_end) {
+            if let Some(tab) = self.tabs.get(self.active_tab_index) {
+                if let Some(session) = tab.active_session() {
+                    let text = session.terminal.get_selected_text(start, end);
+                    if !text.is_empty() {
+                        ctx.copy_text(text.clone());
+                        if let Ok(mut cb) = arboard::Clipboard::new() {
+                            let _ = cb.set_text(text);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn insert_new_session(&mut self, session: Session, split_dir: Option<bool>) {
+        if let Some(horizontal) = split_dir {
+            if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
+                tab.split_active(horizontal, session);
+            } else {
+                self.tabs.push(Tab::from_session(session));
+                self.active_tab_index = self.tabs.len().saturating_sub(1);
+            }
+        } else {
+            self.tabs.push(Tab::from_session(session));
+            self.active_tab_index = self.tabs.len().saturating_sub(1);
+        }
+        self.clear_selection();
+    }
+
+    pub(super) fn connect_with_profile(&mut self, mut profile: Profile) {
+        if profile.protocol == ProtocolKind::Rdp {
+            apply_rdp_credential(&mut profile, &self.profile_store);
+        }
+        if !self.quick_connect_password.is_empty() {
+            profile.session_password = Some(self.quick_connect_password.clone());
+            if self.quick_connect_save || profile.protocol == ProtocolKind::Rdp {
+                save_vault_password(
+                    &vault_key_for_profile(&profile),
+                    &self.quick_connect_password,
+                );
+            }
+        } else if profile.session_password.is_none() {
+            profile.session_password = load_vault_password(&vault_key_for_profile(&profile));
+        }
+        let split_dir = self.pending_split.take();
+
+        if profile.protocol == ProtocolKind::Rdp {
+            if profile.rdp_open_external {
+                match launch_external_rdp(&profile) {
+                    Ok(()) => {
+                        self.rdp_notice = Some((
+                            format!("🖥 RDP запущен во внешнем клиенте: {}", profile.host),
+                            Instant::now(),
+                        ));
+                    }
+                    Err(err) => {
+                        self.rdp_notice = Some((format!("⚠ {err}"), Instant::now()));
+                    }
+                }
+            } else {
+                let (init_w, init_h, init_scale) = if profile.rdp_auto_resize {
+                    let sr = self.egui_ctx.screen_rect();
+                    let ppp = self.egui_ctx.pixels_per_point();
+                    let g = compute_rdp_target_geometry(
+                        (sr.width() - 6.0).max(320.0),
+                        (sr.height() - 66.0).max(240.0),
+                        ppp,
+                        profile.rdp_quality,
+                    );
+                    (g.width, g.height, g.scale_pct)
+                } else {
+                    (profile.rdp_width, profile.rdp_height, 100)
+                };
+                let s = Session::new_rdp(
+                    profile,
+                    init_w,
+                    init_h,
+                    init_scale,
+                    Some(self.egui_ctx.clone()),
+                );
+                self.insert_new_session(s, split_dir);
+            }
+        } else if let Ok(s) = Session::new_ssh(profile, 120, 36) {
+            self.insert_new_session(s, split_dir);
+        }
+
+        self.show_quick_connect = false;
+        self.quick_connect_query.clear();
+        self.quick_connect_password.clear();
+        self.suppress_terminal_input_frames = 3;
+        self.save_tabs_state();
+    }
+
+    pub(super) fn save_tabs_state(&mut self) {
+        self.profile_store.saved_tabs = self
+            .tabs
+            .iter()
+            .map(|t| {
+                let first_saved = t.active_session().map(|s| s.to_saved_tab());
+                SavedTab {
+                    title: t.title.clone(),
+                    profile: first_saved.as_ref().and_then(|s| s.profile.clone()),
+                    history_lines: first_saved.map(|s| s.history_lines).unwrap_or_default(),
+                    panes: t.panes.iter().map(|p| p.to_saved_pane()).collect(),
+                    layout: Some(t.layout.to_saved()),
+                    active_pane: t.active_pane,
+                }
+            })
+            .collect();
+        self.profile_store.saved_active_tab = self.active_tab_index;
+        self.save_config_now();
+    }
+}
+
+impl eframe::App for SshApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_tabs_state();
+        self.flush_pending_config_save(true);
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.apply_ui_visuals(ctx);
+
+        let app_focused = ctx.input(|i| i.focused);
+        let notify_cfg = self.profile_store.notify_config();
+        for i in 0..self.tabs.len() {
+            let is_active = i == self.active_tab_index;
+            self.tabs[i].poll_all(is_active, app_focused, &notify_cfg);
+            for pane in &self.tabs[i].panes {
+                if let Some(rdp) = pane.rdp_ref() {
+                    rdp.set_visible(is_active);
+                }
+            }
+        }
+
+        if (ctx.zoom_factor() - self.profile_store.ui_scale).abs() > 0.005 {
+            ctx.set_zoom_factor(self.profile_store.ui_scale);
+        }
+
+        if self.loaded_font_family != self.profile_store.font_family {
+            self.loaded_font_family = self.profile_store.font_family.clone();
+            Self::setup_fonts(ctx, &self.loaded_font_family);
+        }
+
+        self.sync_window_state(ctx);
+
+        if self.suppress_terminal_input_frames > 0 {
+            self.suppress_terminal_input_frames -= 1;
+        }
+
+        let palette = get_theme_palette(self.profile_store.theme);
+        let term_id = Id::new("terminal_canvas");
+        let modal_open = self.show_quick_connect
+            || self.show_settings_modal
+            || self.editing_profile.is_some()
+            || self.renaming_tab_index.is_some()
+            || self.show_sftp_mkdir;
+
+        let wants_kb_elsewhere = ctx.wants_keyboard_input()
+            && ctx.memory(|m| m.focused()) != Some(term_id);
+
+        self.handle_global_shortcuts(ctx, modal_open, wants_kb_elsewhere);
+
+        let active_rdp_auth = self
+            .tabs
+            .get(self.active_tab_index)
+            .and_then(|t| t.active_session())
+            .and_then(|s| s.rdp_ref())
+            .map(|r| {
+                let st = r.get_status();
+                matches!(st, RdpStatus::NeedPassword)
+                    || matches!(st, RdpStatus::Error(e) if e.contains("CredSSP") || e.contains("авторизац"))
+            })
+            .unwrap_or(false);
+
+        if !modal_open && !wants_kb_elsewhere && !active_rdp_auth && !self.tabs.is_empty() {
+            ctx.memory_mut(|m| {
+                m.request_focus(term_id);
+                m.set_focus_lock_filter(
+                    term_id,
+                    EventFilter {
+                        tab: true,
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        escape: true,
+                    },
+                );
+            });
+        }
+
+        let active_is_rdp = self
+            .tabs
+            .get(self.active_tab_index)
+            .and_then(|t| t.active_session())
+            .map(|s| s.is_rdp())
+            .unwrap_or(false);
+        if self.rdp_fullscreen && !active_is_rdp {
+            self.rdp_fullscreen = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
+
+        if !self.rdp_fullscreen {
+            self.render_top_bar(ctx, &palette);
+        }
+
+        if self.show_quick_connect {
+            self.render_quick_connect_modal(ctx);
+        }
+        if self.show_settings_modal {
+            self.render_settings_modal(ctx);
+        }
+        if self.editing_profile.is_some() {
+            self.render_profile_editor_modal(ctx);
+        }
+
+        let dropped_files = ctx.input(|i| i.raw.dropped_files.clone());
+        if !dropped_files.is_empty() {
+            if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
+                if let Some(session) = tab.active_session_mut() {
+                    if session.is_ssh() {
+                        if !session.sftp_open {
+                            session.sftp_open = true;
+                            session.request_sftp_list("");
+                        }
+                        let cwd = session
+                            .sftp_state
+                            .lock()
+                            .map(|s| s.cwd.clone())
+                            .unwrap_or_else(|_| "/".to_string());
+                        let paths: Vec<_> = dropped_files.into_iter().filter_map(|df| df.path).collect();
+                        if !paths.is_empty() {
+                            session.request_sftp_upload_items(paths, cwd);
+                        }
+                    }
+                }
+            }
+        }
+
+        self.render_sftp_panel(ctx);
+
+        let font_size = self.profile_store.font_size;
+        let mut sel_start = self.selection_start;
+        let mut sel_end = self.selection_end;
+        let mut is_selecting = self.is_selecting;
+        let suppress_input = self.suppress_terminal_input_frames > 0;
+        let rdp_fs_hotkey_label = self.profile_store.hotkeys.rdp_fullscreen.display_label();
+
+        let mut close_tab_after = false;
+        let mut save_tabs_after = false;
+        let mut split_local_after: Option<bool> = None;
+        let mut split_ssh_after: Option<bool> = None;
+        let mut dup_ssh_after: Option<(Profile, bool)> = None;
+        let mut save_rdp_stretch_after: Option<(String, bool)> = None;
+        let mut save_rdp_quality_after: Option<(String, RdpQuality)> = None;
+
+        if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
+            let frame = egui::Frame::none().fill(palette.bg).inner_margin(4.0);
+            egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+                let full_rect = ui.available_rect_before_wrap();
+                let mut focus_pane: Option<usize> = None;
+                let mut close_pane_idx: Option<usize> = None;
+                let mut reconnect_pane_idx: Option<usize> = None;
+                let mut toggle_bcast_idx: Option<usize> = None;
+                let mut toggle_notify_idx: Option<usize> = None;
+                let mut pending_input: Vec<u8> = Vec::new();
+                let mut pending_paste: Option<String> = None;
+
+                let total_panes = tab.panes.len();
+                let mut ctx_bundle = PaneRenderCtx {
+                    ctx,
+                    font_size,
+                    palette: &palette,
+                    modal_open,
+                    wants_kb_elsewhere,
+                    suppress_input,
+                    highlight_settings: &self.profile_store.highlight_settings,
+                    term_id,
+                    active_pane: tab.active_pane,
+                    total_panes,
+                    broadcast_mode: tab.broadcast_mode,
+                    broadcast_targets: &tab.broadcast_targets,
+                    rdp_fs_hotkey_label: &rdp_fs_hotkey_label,
+                    sel_start: &mut sel_start,
+                    sel_end: &mut sel_end,
+                    is_selecting: &mut is_selecting,
+                    focus_pane: &mut focus_pane,
+                    close_pane_idx: &mut close_pane_idx,
+                    reconnect_pane_idx: &mut reconnect_pane_idx,
+                    toggle_bcast_idx: &mut toggle_bcast_idx,
+                    toggle_notify_idx: &mut toggle_notify_idx,
+                    split_local_req: &mut split_local_after,
+                    split_ssh_req: &mut split_ssh_after,
+                    dup_ssh_req: &mut dup_ssh_after,
+                    save_rdp_stretch_req: &mut save_rdp_stretch_after,
+                    save_rdp_quality_req: &mut save_rdp_quality_after,
+                    pending_input: &mut pending_input,
+                    pending_paste: &mut pending_paste,
+                    rdp_fullscreen: &mut self.rdp_fullscreen,
+                    rdp_prev_mods: &mut self.rdp_prev_mods,
+                };
+
+                render_split_node(
+                    ui,
+                    &mut tab.layout,
+                    &mut tab.panes,
+                    full_rect,
+                    "split_root",
+                    &mut ctx_bundle,
+                );
+
+                if !pending_input.is_empty() {
+                    tab.send_input_targets(&pending_input);
+                }
+                if let Some(text) = pending_paste {
+                    tab.send_paste_targets(&text);
+                }
+                if let Some(idx) = focus_pane {
+                    if idx != tab.active_pane && idx < tab.panes.len() {
+                        tab.active_pane = idx;
+                        sel_start = None;
+                        sel_end = None;
+                        is_selecting = false;
+                    }
+                }
+                if let Some(idx) = toggle_bcast_idx {
+                    match tab.broadcast_mode {
+                        BroadcastMode::Off => {
+                            tab.broadcast_mode = BroadcastMode::Selected;
+                            tab.broadcast_targets.insert(idx);
+                        }
+                        BroadcastMode::All => {
+                            tab.broadcast_mode = BroadcastMode::Selected;
+                            tab.broadcast_targets.clear();
+                            for i in 0..tab.panes.len() {
+                                if i != idx {
+                                    tab.broadcast_targets.insert(i);
+                                }
+                            }
+                        }
+                        BroadcastMode::Selected => {
+                            if tab.broadcast_targets.contains(&idx) {
+                                tab.broadcast_targets.remove(&idx);
+                            } else {
+                                tab.broadcast_targets.insert(idx);
+                            }
+                        }
+                    }
+                }
+                if let Some(idx) = reconnect_pane_idx {
+                    tab.reconnect_pane(idx, Some(ctx.clone()));
+                }
+                if let Some(idx) = toggle_notify_idx {
+                    if let Some(p) = tab.panes.get_mut(idx) {
+                        p.notify_on_finish = !p.notify_on_finish;
+                    }
+                }
+                if let Some(idx) = close_pane_idx {
+                    if tab.close_pane(idx) {
+                        close_tab_after = true;
+                    } else {
+                        sel_start = None;
+                        sel_end = None;
+                        is_selecting = false;
+                        save_tabs_after = true;
+                    }
+                }
+            });
+            self.selection_start = sel_start;
+            self.selection_end = sel_end;
+            self.is_selecting = is_selecting;
+        } else {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::none().fill(palette.bg))
+                .show(ctx, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(120.0);
+                        ui.heading(RichText::new("Нет активных сессий").color(Color32::WHITE));
+                        ui.label("Cmd+T — новая вкладка | Cmd+E — быстрое подключение к серверу");
+                    });
+                });
+        }
+
+        if close_tab_after {
+            self.close_current_tab();
+        } else if save_tabs_after {
+            self.save_tabs_state();
+        }
+        if let Some(horiz) = split_local_after {
+            self.split_active_with_local(horiz);
+        }
+        if let Some(horiz) = split_ssh_after {
+            self.pending_split = Some(horiz);
+            self.open_quick_connect();
+        }
+        if let Some((prof, horiz)) = dup_ssh_after {
+            self.pending_split = Some(horiz);
+            self.connect_with_profile(prof);
+        }
+        if let Some((prof_id, stretch)) = save_rdp_stretch_after {
+            if let Some(p) = self.profile_store.profiles.iter_mut().find(|p| p.id == prof_id) {
+                p.rdp_stretch_to_fit = stretch;
+                self.save_config_now();
+            }
+        }
+        if let Some((prof_id, quality)) = save_rdp_quality_after {
+            if let Some(p) = self.profile_store.profiles.iter_mut().find(|p| p.id == prof_id) {
+                p.rdp_quality = quality;
+                self.save_config_now();
+            }
+        }
+
+        self.flush_pending_config_save(false);
+
+        if let Some((msg, at)) = &self.rdp_notice {
+            if at.elapsed() < Duration::from_secs(5) {
+                egui::Area::new(Id::new("rdp_notice_toast"))
+                    .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -16.0))
+                    .show(ctx, |ui| {
+                        egui::Frame::popup(ui.style())
+                            .fill(Color32::from_rgb(24, 32, 46))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(56, 189, 248)))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(msg).color(Color32::WHITE));
+                            });
+                    });
+            } else {
+                self.rdp_notice = None;
+            }
+        }
+
+        let recently_active_output = self.tabs.iter().any(|t| {
+            t.panes
+                .iter()
+                .any(|p| p.terminal.last_output_elapsed_ms() < 1500)
+        });
+        let has_input_events = ctx.input(|i| !i.events.is_empty());
+        let mut repaint_ms = if recently_active_output || has_input_events || modal_open {
+            25
+        } else {
+            1000
+        };
+        if self.config_dirty_since.is_some() {
+            repaint_ms = repaint_ms.min(250);
+        }
+        ctx.request_repaint_after(Duration::from_millis(repaint_ms));
+    }
+}
+// === END: [2026-11-30] Модульная структура SshApp (выделение подмодулей, кеш UI/SFTP и debounce сохранения) ===

@@ -2,6 +2,9 @@
 #import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
 #import <UserNotifications/UserNotifications.h>
+// === START: [2026-11-30] Подключение stdint.h для счётчика изменений NSPasteboard ===
+#import <stdint.h>
+// === END: [2026-11-30] Подключение stdint.h для счётчика изменений NSPasteboard ===
 
 @interface UrazovNotifyDelegate : NSObject <UNUserNotificationCenterDelegate>
 @end
@@ -102,4 +105,12 @@ void urazov_set_dock_icon_rgba(const unsigned char *rgba, int width, int height)
         });
     }
 }
+
+// === START: [2026-11-30] Быстрая O(1) проверка изменений системного буфера обмена macOS ===
+int64_t urazov_pasteboard_change_count(void) {
+    @autoreleasepool {
+        return (int64_t)[[NSPasteboard generalPasteboard] changeCount];
+    }
+}
+// === END: [2026-11-30] Быстрая O(1) проверка изменений системного буфера обмена macOS ===
 // === END: [2026-11-27] Нативные уведомления macOS (UNUserNotificationCenter) и установка иконки Dock ===
