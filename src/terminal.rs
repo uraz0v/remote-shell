@@ -1,11 +1,14 @@
 // === START: [2026-11-27] Эмулятор vt100 с поддержкой тем оформления (PureBlack, DarkPro, Dracula, Solarized, Gruvbox) ===
 // === START: [2026-11-27] Импорты AtomicU64 и Instant для отслеживания активности и прогресса ===
+// === START: [2026-11-30] Импорт BTreeMap и chrono для меток времени строк ===
+use chrono::{Local, NaiveDate, TimeZone};
+// === END: [2026-11-30] Импорт BTreeMap и chrono для меток времени строк ===
 use crate::profile::TerminalTheme;
 use egui::Color32;
 // === START: [2026-11-30] Импорт Cow для zero-alloc нормализации ANSI-последовательностей ===
 use std::borrow::Cow;
 // === END: [2026-11-30] Импорт Cow для zero-alloc нормализации ANSI-последовательностей ===
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -178,6 +181,18 @@ fn trim_raw_history(hist: &mut VecDeque<u8>, max_bytes: usize) {
         while cut < hist.len() && (hist[cut] & 0xC0) == 0x80 {
             cut += 1;
         }
+// === START: [2026-11-30] Защита от разрезания OSC-маркера времени при fallback-обрезке ===
+        let bel_end = (cut + 32).min(hist.len());
+        let esc_before_bel = (cut..bel_end).position(|idx| hist[idx] == 0x1b);
+        if let Some(rel_bel) = (cut..bel_end).position(|idx| hist[idx] == 0x07) {
+            if esc_before_bel.map(|e| rel_bel < e).unwrap_or(true) {
+                cut = (cut + rel_bel + 1).min(hist.len());
+                while cut < hist.len() && (hist[cut] & 0xC0) == 0x80 {
+                    cut += 1;
+                }
+            }
+        }
+// === END: [2026-11-30] Защита от разрезания OSC-маркера времени при fallback-обрезке ===
     }
     hist.drain(..cut);
 }
@@ -290,6 +305,294 @@ impl AnsiNormalizer {
 }
 // === END: [2026-11-30] Потоковый нормализатор CSI-последовательностей (CPL/CNL/HPA/HVP/SCOSC/SCORC) для vt100 0.15 ===
 
+// === START: [2026-11-30] Метки даты/времени строк терминала (по Enter и выводу с поддержкой scrollback и reflow) ===
+const TS_OSC_PREFIX: &[u8] = b"\x1b]7770;";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineStamp {
+    pub unix_secs: i64,
+    pub is_command: bool,
+}
+
+pub fn format_line_timestamp(unix_secs: i64, today: NaiveDate) -> String {
+    if let Some(dt) = Local.timestamp_opt(unix_secs, 0).single() {
+        if dt.date_naive() == today {
+            dt.format("%H:%M:%S").to_string()
+        } else {
+            dt.format("%d.%m %H:%M:%S").to_string()
+        }
+    } else {
+        String::new()
+    }
+}
+
+#[derive(Default)]
+struct LineTimestamps {
+    total_scrolled: u64,
+    stamps: BTreeMap<u64, LineStamp>,
+    last_raw_ts_sec: i64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EscScan {
+    Normal,
+    AfterEsc,
+    Csi,
+    Osc,
+    OscEsc,
+}
+
+fn next_safe_subchunk(chunk: &[u8], start: usize, max_newlines: usize) -> usize {
+    let mut esc = EscScan::Normal;
+    let mut newlines = 0usize;
+    let mut i = start;
+    while i < chunk.len() {
+        let b = chunk[i];
+        match esc {
+            EscScan::Normal => {
+                if b == 0x1b {
+                    esc = EscScan::AfterEsc;
+                } else if b == b'\n' {
+                    newlines += 1;
+                    if newlines >= max_newlines || (i - start) >= 1536 {
+                        return i + 1;
+                    }
+                } else if (i - start) >= 2048
+                    && i + 1 < chunk.len()
+                    && (chunk[i + 1] & 0xC0) != 0x80
+                {
+                    return i + 1;
+                }
+            }
+            EscScan::AfterEsc => {
+                esc = match b {
+                    b'[' => EscScan::Csi,
+                    b']' => EscScan::Osc,
+                    _ => EscScan::Normal,
+                };
+            }
+            EscScan::Csi => {
+                if (0x40..=0x7e).contains(&b) {
+                    esc = EscScan::Normal;
+                }
+            }
+            EscScan::Osc => {
+                if b == 0x07 {
+                    esc = EscScan::Normal;
+                } else if b == 0x1b {
+                    esc = EscScan::OscEsc;
+                }
+            }
+            EscScan::OscEsc => {
+                esc = if b == b'\\' {
+                    EscScan::Normal
+                } else {
+                    EscScan::Osc
+                };
+            }
+        }
+        if (i - start) >= 4096 {
+            return i + 1;
+        }
+        i += 1;
+    }
+    chunk.len()
+}
+
+fn process_chunk_tracking_scroll(
+    parser: &mut Parser,
+    ts: &mut LineTimestamps,
+    chunk: &[u8],
+    now_sec: i64,
+    sb_cap: usize,
+) {
+    if chunk.is_empty() {
+        return;
+    }
+    let max_newlines = (sb_cap / 4).clamp(16, 80);
+    let mut pos = 0usize;
+    while pos < chunk.len() {
+        let end = next_safe_subchunk(chunk, pos, max_newlines);
+        let sub = &chunk[pos..end];
+        pos = end;
+
+        if parser.screen().alternate_screen() {
+            parser.process(sub);
+            continue;
+        }
+
+        let saved_sb = parser.screen().scrollback();
+        let prev_row = parser.screen().cursor_position().0;
+        parser.set_scrollback(usize::MAX);
+        let prev_max_sb = parser.screen().scrollback();
+        parser.set_scrollback(if prev_max_sb > 0 { 1 } else { 0 });
+
+        parser.process(sub);
+
+        if parser.screen().alternate_screen() {
+            continue;
+        }
+
+        let scrolled = if prev_max_sb > 0 {
+            parser.screen().scrollback().saturating_sub(1)
+        } else {
+            parser.set_scrollback(usize::MAX);
+            parser.screen().scrollback()
+        };
+
+        parser.set_scrollback(usize::MAX);
+        let new_max_sb = parser.screen().scrollback();
+        let restore_sb = if saved_sb == 0 {
+            0
+        } else {
+            (saved_sb + scrolled).min(new_max_sb)
+        };
+        parser.set_scrollback(restore_sb);
+
+        let prev_base = ts.total_scrolled;
+        ts.total_scrolled += scrolled as u64;
+        let cur_row = parser.screen().cursor_position().0;
+        let start_abs = prev_base + prev_row as u64;
+        let end_abs = ts.total_scrolled + cur_row as u64;
+
+        if end_abs >= start_abs {
+            let from_abs = if end_abs - start_abs <= 512 {
+                start_abs
+            } else {
+                end_abs.saturating_sub(512)
+            };
+            for abs_r in from_abs..=end_abs {
+                ts.stamps
+                    .entry(abs_r)
+                    .and_modify(|st| {
+                        if !st.is_command {
+                            st.unix_secs = now_sec;
+                        }
+                    })
+                    .or_insert(LineStamp {
+                        unix_secs: now_sec,
+                        is_command: false,
+                    });
+            }
+        } else {
+            ts.stamps
+                .entry(end_abs)
+                .and_modify(|st| {
+                    if !st.is_command {
+                        st.unix_secs = now_sec;
+                    }
+                })
+                .or_insert(LineStamp {
+                    unix_secs: now_sec,
+                    is_command: false,
+                });
+        }
+
+        let keep_from = ts.total_scrolled.saturating_sub(sb_cap as u64 + 64);
+        if ts.stamps.keys().next().is_some_and(|&k| k < keep_from) {
+            ts.stamps = ts.stamps.split_off(&keep_from);
+        }
+    }
+}
+
+fn mark_command_on_parser(parser: &Parser, ts: &mut LineTimestamps, now_sec: i64) -> bool {
+    let screen = parser.screen();
+    if screen.alternate_screen() {
+        return false;
+    }
+    let (cur_row, _) = screen.cursor_position();
+    let (_, cols) = screen.size();
+    let mut cmd_row = cur_row;
+    while cmd_row > 0 && screen.row_wrapped(cmd_row - 1) {
+        cmd_row -= 1;
+    }
+
+    let mut has_non_ws = false;
+    'outer: for r in cmd_row..=cur_row {
+        for c in 0..cols {
+            if let Some(cell) = screen.cell(r, c) {
+                if cell.has_contents() && !cell.contents().trim().is_empty() {
+                    has_non_ws = true;
+                    break 'outer;
+                }
+            }
+        }
+    }
+    if !has_non_ws {
+        return false;
+    }
+
+    let abs_row = ts.total_scrolled + cmd_row as u64;
+    ts.stamps.insert(
+        abs_row,
+        LineStamp {
+            unix_secs: now_sec,
+            is_command: true,
+        },
+    );
+    true
+}
+
+fn find_ts_marker(buf: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    while i + TS_OSC_PREFIX.len() <= buf.len() {
+        let rel = buf[i..buf.len() - TS_OSC_PREFIX.len() + 1]
+            .iter()
+            .position(|&b| b == 0x1b)?;
+        let pos = i + rel;
+        if buf[pos..].starts_with(TS_OSC_PREFIX) {
+            return Some(pos);
+        }
+        i = pos + 1;
+    }
+    None
+}
+
+fn replay_history_with_timestamps(
+    history: &[u8],
+    parser: &mut Parser,
+    ts: &mut LineTimestamps,
+    fallback_sec: i64,
+    sb_cap: usize,
+) {
+    let mut cur_sec = fallback_sec;
+    let mut pos = 0usize;
+    while let Some(m_pos) = find_ts_marker(history, pos) {
+        if m_pos > pos {
+            process_chunk_tracking_scroll(parser, ts, &history[pos..m_pos], cur_sec, sb_cap);
+        }
+        let body_start = m_pos + TS_OSC_PREFIX.len();
+        let search_end = (body_start + 32).min(history.len());
+        if let Some(rel_bel) = history[body_start..search_end]
+            .iter()
+            .position(|&b| b == 0x07)
+        {
+            let bel_pos = body_start + rel_bel;
+            if let Ok(tag) = std::str::from_utf8(&history[body_start..bel_pos]) {
+                if let Some(sec_str) = tag.strip_prefix("T;") {
+                    if let Ok(sec) = sec_str.parse::<i64>() {
+                        cur_sec = sec;
+                        ts.last_raw_ts_sec = sec;
+                    }
+                } else if let Some(sec_str) = tag.strip_prefix("C;") {
+                    if let Ok(sec) = sec_str.parse::<i64>() {
+                        cur_sec = sec;
+                        mark_command_on_parser(parser, ts, sec);
+                    }
+                }
+            }
+            pos = bel_pos + 1;
+        } else {
+            process_chunk_tracking_scroll(parser, ts, &history[m_pos..body_start], cur_sec, sb_cap);
+            pos = body_start;
+        }
+    }
+    if pos < history.len() {
+        process_chunk_tracking_scroll(parser, ts, &history[pos..], cur_sec, sb_cap);
+    }
+}
+// === END: [2026-11-30] Метки даты/времени строк терминала (по Enter и выводу с поддержкой scrollback и reflow) ===
+
 #[derive(Clone)]
 pub struct SharedTerminal {
     pub parser: Arc<Mutex<Parser>>,
@@ -297,6 +600,9 @@ pub struct SharedTerminal {
 // === START: [2026-11-30] Поле ansi_norm в SharedTerminal ===
     ansi_norm: Arc<Mutex<AnsiNormalizer>>,
 // === END: [2026-11-30] Поле ansi_norm в SharedTerminal ===
+// === START: [2026-11-30] Поле timestamps в SharedTerminal ===
+    timestamps: Arc<Mutex<LineTimestamps>>,
+// === END: [2026-11-30] Поле timestamps в SharedTerminal ===
     output_seq: Arc<AtomicU64>,
     last_output_ms: Arc<AtomicU64>,
     progress: Arc<Mutex<Option<(f32, Instant)>>>,
@@ -310,9 +616,10 @@ impl SharedTerminal {
         Self {
             parser: Arc::new(Mutex::new(Parser::new(rows, cols, sb))),
             raw_history: Arc::new(Mutex::new(VecDeque::with_capacity(16 * 1024))),
-// === START: [2026-11-30] Инициализация ansi_norm в SharedTerminal::new ===
+// === START: [2026-11-30] Инициализация ansi_norm и timestamps в SharedTerminal::new ===
             ansi_norm: Arc::new(Mutex::new(AnsiNormalizer::default())),
-// === END: [2026-11-30] Инициализация ansi_norm в SharedTerminal::new ===
+            timestamps: Arc::new(Mutex::new(LineTimestamps::default())),
+// === END: [2026-11-30] Инициализация ansi_norm и timestamps в SharedTerminal::new ===
             output_seq: Arc::new(AtomicU64::new(0)),
             last_output_ms: Arc::new(AtomicU64::new(now_millis())),
             progress: Arc::new(Mutex::new(None)),
@@ -326,9 +633,10 @@ impl SharedTerminal {
         Self {
             parser: Arc::new(Mutex::new(Parser::new(1, 1, 0))),
             raw_history: Arc::new(Mutex::new(VecDeque::new())),
-// === START: [2026-11-30] Инициализация ansi_norm в SharedTerminal::empty_stub ===
+// === START: [2026-11-30] Инициализация ansi_norm и timestamps в SharedTerminal::empty_stub ===
             ansi_norm: Arc::new(Mutex::new(AnsiNormalizer::default())),
-// === END: [2026-11-30] Инициализация ansi_norm в SharedTerminal::empty_stub ===
+            timestamps: Arc::new(Mutex::new(LineTimestamps::default())),
+// === END: [2026-11-30] Инициализация ansi_norm и timestamps в SharedTerminal::empty_stub ===
             output_seq: Arc::new(AtomicU64::new(0)),
             last_output_ms: Arc::new(AtomicU64::new(now_millis())),
             progress: Arc::new(Mutex::new(None)),
@@ -421,15 +729,37 @@ impl SharedTerminal {
         };
         let data: &[u8] = normalized.as_ref();
 
+// === START: [2026-11-30] Запись маркеров времени в raw_history и трекинг скролла ===
+        let now_sec = Local::now().timestamp();
+        let need_raw_ts = if !data.is_empty() {
+            self.timestamps
+                .lock()
+                .map(|mut ts| {
+                    if ts.last_raw_ts_sec != now_sec {
+                        ts.last_raw_ts_sec = now_sec;
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false)
+        } else {
+            false
+        };
+
         if let Ok(mut hist) = self.raw_history.lock() {
+            if need_raw_ts {
+                hist.extend(format!("\x1b]7770;T;{}\x07", now_sec).as_bytes());
+            }
             hist.extend(data);
 // === START: [2026-11-30] Безопасная обрезка raw_history по границам строк и UTF-8 ===
             trim_raw_history(&mut hist, MAX_RAW_HISTORY_BYTES);
 // === END: [2026-11-30] Безопасная обрезка raw_history по границам строк и UTF-8 ===
         }
 
+        let sb_cap = GLOBAL_SCROLLBACK_LINES.load(Ordering::Relaxed);
         let mut replies = Vec::new();
-        if let Ok(mut parser) = self.parser.lock() {
+        if let (Ok(mut parser), Ok(mut ts)) = (self.parser.lock(), self.timestamps.lock()) {
             let mut i = 0usize;
             let mut processed_up_to = 0usize;
             while i < data.len() {
@@ -454,7 +784,13 @@ impl SharedTerminal {
                     };
 
                     if let Some((qlen, kind)) = matched {
-                        parser.process(&data[processed_up_to..i + qlen]);
+                        process_chunk_tracking_scroll(
+                            &mut parser,
+                            &mut ts,
+                            &data[processed_up_to..i + qlen],
+                            now_sec,
+                            sb_cap,
+                        );
                         processed_up_to = i + qlen;
                         let (row, col) = parser.screen().cursor_position();
                         match kind {
@@ -476,9 +812,16 @@ impl SharedTerminal {
                 i += 1;
             }
             if processed_up_to < data.len() {
-                parser.process(&data[processed_up_to..]);
+                process_chunk_tracking_scroll(
+                    &mut parser,
+                    &mut ts,
+                    &data[processed_up_to..],
+                    now_sec,
+                    sb_cap,
+                );
             }
         }
+// === END: [2026-11-30] Запись маркеров времени в raw_history и трекинг скролла ===
 
         self.output_seq.fetch_add(1, Ordering::Relaxed);
         self.last_output_ms.store(now_millis(), Ordering::Relaxed);
@@ -555,15 +898,58 @@ impl SharedTerminal {
                     .unwrap_or_default();
                 if !history_snapshot.is_empty() {
                     let sb = GLOBAL_SCROLLBACK_LINES.load(Ordering::Relaxed);
+// === START: [2026-11-30] Переигрывание маркеров времени при resize/reflow из raw_history ===
                     let mut new_parser = Parser::new(rows, cols, sb);
-                    new_parser.process(&history_snapshot);
+                    let mut new_ts = LineTimestamps::default();
+                    let fallback_sec = Local::now().timestamp();
+                    replay_history_with_timestamps(
+                        &history_snapshot,
+                        &mut new_parser,
+                        &mut new_ts,
+                        fallback_sec,
+                        sb,
+                    );
                     *parser = new_parser;
+                    if let Ok(mut ts) = self.timestamps.lock() {
+                        *ts = new_ts;
+                    }
                     return;
+// === END: [2026-11-30] Переигрывание маркеров времени при resize/reflow из raw_history ===
                 }
             }
             parser.set_size(rows, cols);
         }
     }
+
+// === START: [2026-11-30] Методы фиксации времени запуска команды (Enter) и выборки меток для видимых строк ===
+    pub fn mark_command_timestamp(&self) {
+        let now_sec = Local::now().timestamp();
+        let marked = if let (Ok(parser), Ok(mut ts)) = (self.parser.lock(), self.timestamps.lock()) {
+            mark_command_on_parser(&parser, &mut ts, now_sec)
+        } else {
+            false
+        };
+        if marked {
+            if let Ok(mut hist) = self.raw_history.lock() {
+                hist.extend(format!("\x1b]7770;C;{}\x07", now_sec).as_bytes());
+                trim_raw_history(&mut hist, MAX_RAW_HISTORY_BYTES);
+            }
+        }
+    }
+
+    pub fn visible_line_stamps(&self, rows: u16, scrollback_offset: usize) -> Vec<Option<LineStamp>> {
+        let Ok(ts) = self.timestamps.lock() else {
+            return vec![None; rows as usize];
+        };
+        (0..rows as usize)
+            .map(|r| {
+                (ts.total_scrolled + r as u64)
+                    .checked_sub(scrollback_offset as u64)
+                    .and_then(|abs_row| ts.stamps.get(&abs_row).copied())
+            })
+            .collect()
+    }
+// === END: [2026-11-30] Методы фиксации времени запуска команды (Enter) и выборки меток для видимых строк ===
 
     pub fn size(&self) -> (u16, u16) {
         if let Ok(parser) = self.parser.lock() {
@@ -1290,6 +1676,100 @@ mod tests {
         );
     }
 // === END: [2026-11-30] Unit-тесты AnsiNormalizer и перезаписи многострочного прогресса ===
+
+// === START: [2026-11-30] Unit-тесты меток времени строк (команды, scrollback, reflow и форматирование) ===
+    #[test]
+    fn format_line_timestamp_today_vs_other_day() {
+        let today = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
+        let same_day = Local
+            .with_ymd_and_hms(2026, 11, 30, 3, 5, 29)
+            .single()
+            .unwrap()
+            .timestamp();
+        let prev_day = Local
+            .with_ymd_and_hms(2026, 11, 29, 23, 40, 12)
+            .single()
+            .unwrap()
+            .timestamp();
+
+        assert_eq!(format_line_timestamp(same_day, today), "03:05:29");
+        assert_eq!(format_line_timestamp(prev_day, today), "29.11 23:40:12");
+    }
+
+    #[test]
+    fn line_timestamps_track_commands_scroll_and_reflow() {
+        let term = SharedTerminal::new(80, 16);
+        term.write_bytes(b"uragan@mac ~ % echo hello");
+        term.mark_command_timestamp();
+
+        let stamps_before = term.visible_line_stamps(16, 0);
+        assert!(stamps_before[0].is_some_and(|s| s.is_command));
+
+        // Генерируем вывод, который утащит строку команды вверх в scrollback (без превышения rows для vt100 debug)
+        let mut out = String::from("\r\nhello\r\n");
+        for i in 1..=20 {
+            out.push_str(&format!("line-{}\r\n", i));
+        }
+        term.write_bytes(out.as_bytes());
+
+        let (sb_max, cmd_idx) = {
+            let mut p = term.parser.lock().unwrap();
+            p.set_scrollback(usize::MAX);
+            let max_sb = p.screen().scrollback();
+            let mut found = None;
+            for r in 0..16 {
+                let mut line = String::new();
+                for c in 0..80 {
+                    if let Some(cell) = p.screen().cell(r, c) {
+                        if cell.has_contents() {
+                            line.push_str(&cell.contents());
+                        } else {
+                            line.push(' ');
+                        }
+                    }
+                }
+                if line.contains("echo hello") {
+                    found = Some(r as usize);
+                    break;
+                }
+            }
+            (max_sb, found.expect("command line must be in scrollback"))
+        };
+
+        let stamps_scrolled = term.visible_line_stamps(16, sb_max);
+        assert!(stamps_scrolled[cmd_idx].is_some_and(|s| s.is_command));
+        // Следующие строки вывода имеют отметку времени без флага is_command
+        assert!(stamps_scrolled[cmd_idx + 1].is_some_and(|s| !s.is_command));
+
+        // Проверяем сохранность метки после resize / reflow
+        term.resize(16, 60);
+        let (sb_after_resize, cmd_idx_after) = {
+            let mut p = term.parser.lock().unwrap();
+            p.set_scrollback(usize::MAX);
+            let max_sb = p.screen().scrollback();
+            let mut found = None;
+            for r in 0..16 {
+                let mut line = String::new();
+                for c in 0..60 {
+                    if let Some(cell) = p.screen().cell(r, c) {
+                        if cell.has_contents() {
+                            line.push_str(&cell.contents());
+                        } else {
+                            line.push(' ');
+                        }
+                    }
+                }
+                if line.contains("echo hello") {
+                    found = Some(r as usize);
+                    break;
+                }
+            }
+            (max_sb, found.expect("command line must remain after reflow"))
+        };
+        let stamps_after_resize = term.visible_line_stamps(16, sb_after_resize);
+        assert!(stamps_after_resize[cmd_idx_after].is_some_and(|s| s.is_command));
+    }
+// === END: [2026-11-30] Unit-тесты меток времени строк (команды, scrollback, reflow и форматирование) ===
 }
 // === END: [2026-11-30] Unit-тесты подсветки, прогресса и безопасной обрезки raw_history ===
 // === END: [2026-11-27] Семантическая подсветка вывода терминала (IPv4, IPv6, MAC, URL, ошибки и статусы) ===

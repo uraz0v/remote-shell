@@ -2,9 +2,11 @@
 use super::hotkeys::key_to_ctrl_byte;
 use super::rdp_pane::render_rdp_pane;
 use super::tabs::{BroadcastMode, SplitNode};
-use crate::profile::{HighlightSettings, Profile, RdpQuality};
+// === START: [2026-11-30] Импорт TimestampMode и format_line_timestamp ===
+use crate::profile::{HighlightSettings, Profile, RdpQuality, TimestampMode};
 use crate::session::Session;
-use crate::terminal::{vt_color_to_egui, ThemePalette};
+use crate::terminal::{format_line_timestamp, vt_color_to_egui, ThemePalette};
+// === END: [2026-11-30] Импорт TimestampMode и format_line_timestamp ===
 use eframe::egui::{self, Color32, FontId, Id, Key, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use std::collections::HashSet;
 
@@ -16,6 +18,9 @@ pub(super) struct PaneRenderCtx<'a> {
     pub wants_kb_elsewhere: bool,
     pub suppress_input: bool,
     pub highlight_settings: &'a HighlightSettings,
+// === START: [2026-11-30] Поле timestamp_mode в PaneRenderCtx ===
+    pub timestamp_mode: TimestampMode,
+// === END: [2026-11-30] Поле timestamp_mode в PaneRenderCtx ===
     pub term_id: Id,
     pub active_pane: usize,
     pub total_panes: usize,
@@ -563,6 +568,34 @@ fn render_single_pane(
         };
         let mut run_text = String::with_capacity(cols as usize);
 
+// === START: [2026-11-30] Подготовка меток времени и отслеживание наведённой строки ===
+        let show_timestamps = !is_alt_screen && rcx.timestamp_mode != TimestampMode::Off;
+        let line_stamps = if show_timestamps {
+            Some(session.terminal.visible_line_stamps(rows, scrollback_offset))
+        } else {
+            None
+        };
+        let today = chrono::Local::now().date_naive();
+        let hovered_row = if show_timestamps && !rcx.modal_open {
+            rcx.ctx.input(|i| i.pointer.hover_pos()).and_then(|pos| {
+                if term_rect.contains(pos) {
+                    let rr = ((pos.y - term_rect.min.y).max(0.0) / line_h).floor() as usize;
+                    (rr < rows as usize).then_some(rr)
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        let ts_font = FontId::monospace((rcx.font_size * 0.80).clamp(10.0, 14.0));
+        let ts_right_x = if sb_info.is_some() {
+            term_rect.max.x - 14.0
+        } else {
+            term_rect.max.x - 6.0
+        };
+// === END: [2026-11-30] Подготовка меток времени и отслеживание наведённой строки ===
+
         for r in 0..rows as usize {
             let y = term_rect.min.y + (r as f32) * line_h;
             let y_min = y.floor();
@@ -625,6 +658,7 @@ fn render_single_pane(
             run_text.clear();
             let mut run_text_start_col: usize = 0;
             let mut run_text_fg = palette.fg;
+            let mut last_non_space_col: Option<usize> = None;
 
             for c in 0..cols as usize {
                 let x = term_rect.min.x + (c as f32) * char_w;
@@ -655,6 +689,9 @@ fn render_single_pane(
                         String::new()
                     };
                     // === END: [2026-11-30] Zero-alloc на пустых ячейках (has_contents) ===
+                    if !text.is_empty() && text != " " {
+                        last_non_space_col = Some(c);
+                    }
                     let is_ascii_run = !is_cursor
                         && text.len() == 1
                         && text.as_bytes()[0].is_ascii_graphic();
@@ -733,6 +770,85 @@ fn render_single_pane(
                 );
                 run_text.clear();
             }
+
+// === START: [2026-11-30] Отрисовка бейджа даты/времени справа от строки (не попадает в копирование) ===
+            if let Some(stamps) = &line_stamps {
+                if let Some(stamp) = stamps.get(r).and_then(|s| *s) {
+                    let is_hovered = hovered_row == Some(r);
+                    let visible_for_mode = match rcx.timestamp_mode {
+                        TimestampMode::CommandsAndHover => {
+                            stamp.is_command || (is_hovered && last_non_space_col.is_some())
+                        }
+                        TimestampMode::AllLines => last_non_space_col.is_some(),
+                        TimestampMode::Off => false,
+                    };
+                    if visible_for_mode {
+                        let ts_text = format_line_timestamp(stamp.unix_secs, today);
+                        if !ts_text.is_empty() {
+                            let text_col = if stamp.is_command {
+                                if is_hovered {
+                                    Color32::from_rgb(196, 224, 255)
+                                } else {
+                                    Color32::from_rgb(148, 184, 224)
+                                }
+                            } else {
+                                Color32::from_rgb(140, 152, 168)
+                            };
+                            let galley = painter.layout_no_wrap(ts_text, ts_font.clone(), text_col);
+                            let pill_w = galley.size().x + 10.0;
+                            let pill_h = (galley.size().y + 2.0).min(line_h);
+                            let pill_left = (ts_right_x - pill_w).max(term_rect.min.x);
+                            let text_end_x = last_non_space_col
+                                .map(|c| term_rect.min.x + ((c + 1) as f32) * char_w)
+                                .unwrap_or(term_rect.min.x);
+                            let overlap_hidden = rcx.timestamp_mode == TimestampMode::AllLines
+                                && !stamp.is_command
+                                && !is_hovered
+                                && text_end_x + 4.0 > pill_left;
+                            if !overlap_hidden {
+                                let pill_top = y + (line_h - pill_h) * 0.5;
+                                let pill_rect = Rect::from_min_max(
+                                    Pos2::new(pill_left, pill_top),
+                                    Pos2::new(ts_right_x, pill_top + pill_h),
+                                );
+                                let bg_col = if stamp.is_command {
+                                    Color32::from_rgba_unmultiplied(
+                                        24,
+                                        34,
+                                        48,
+                                        if is_hovered { 235 } else { 195 },
+                                    )
+                                } else {
+                                    Color32::from_rgba_unmultiplied(
+                                        palette.bg.r(),
+                                        palette.bg.g(),
+                                        palette.bg.b(),
+                                        220,
+                                    )
+                                };
+                                painter.rect_filled(pill_rect, 3.0, bg_col);
+                                if !stamp.is_command {
+                                    painter.rect_stroke(
+                                        pill_rect,
+                                        3.0,
+                                        Stroke::new(
+                                            0.8_f32,
+                                            Color32::from_rgba_unmultiplied(100, 116, 139, 90),
+                                        ),
+                                    );
+                                }
+                                let text_y = pill_top + (pill_h - galley.size().y) * 0.5;
+                                painter.galley(
+                                    Pos2::new(pill_left + 5.0, text_y),
+                                    galley,
+                                    text_col,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+// === END: [2026-11-30] Отрисовка бейджа даты/времени справа от строки (не попадает в копирование) ===
         }
         if scrollback_offset > 0 {
             let badge_text = format!("↑ {}", scrollback_offset);

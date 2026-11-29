@@ -288,6 +288,30 @@ impl TerminalTheme {
     }
 }
 
+// === START: [2026-11-30] Режим отображения меток времени в терминале (TimestampMode) ===
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TimestampMode {
+    Off,
+    #[default]
+    CommandsAndHover,
+    AllLines,
+}
+
+impl TimestampMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::CommandsAndHover => "Команды + наведение",
+            Self::AllLines => "Все строки",
+            Self::Off => "Выключено",
+        }
+    }
+
+    pub fn all() -> &'static [Self] {
+        &[Self::CommandsAndHover, Self::AllLines, Self::Off]
+    }
+}
+// === END: [2026-11-30] Режим отображения меток времени в терминале (TimestampMode) ===
+
 // === START: [2026-11-27] Добавление SavedTab и настройки restore_tabs_on_startup ===
 // === START: [2026-11-27] Сохранение split-панелей и их макета в SavedTab ===
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -371,6 +395,10 @@ pub struct ProfileStore {
     pub hotkeys: HotkeySettings,
     #[serde(default = "default_scrollback_lines")]
     pub scrollback_lines: usize,
+// === START: [2026-11-30] Поле timestamp_mode в ProfileStore ===
+    #[serde(default)]
+    pub timestamp_mode: TimestampMode,
+// === END: [2026-11-30] Поле timestamp_mode в ProfileStore ===
     #[serde(default)]
     pub saved_tabs: Vec<SavedTab>,
     #[serde(default)]
@@ -609,6 +637,9 @@ impl Default for ProfileStore {
             highlight_settings: HighlightSettings::default(),
             hotkeys: HotkeySettings::default(),
             scrollback_lines: default_scrollback_lines(),
+// === START: [2026-11-30] Значение по умолчанию timestamp_mode в ProfileStore ===
+            timestamp_mode: TimestampMode::default(),
+// === END: [2026-11-30] Значение по умолчанию timestamp_mode в ProfileStore ===
             saved_tabs: Vec::new(),
             saved_active_tab: 0,
         }
@@ -687,6 +718,9 @@ impl ProfileStore {
             highlight_settings: HighlightSettings::default(),
             hotkeys: HotkeySettings::default(),
             scrollback_lines: default_scrollback_lines(),
+// === START: [2026-11-30] Значение по умолчанию timestamp_mode в ProfileStore ===
+            timestamp_mode: TimestampMode::default(),
+// === END: [2026-11-30] Значение по умолчанию timestamp_mode в ProfileStore ===
             saved_tabs: Vec::new(),
             saved_active_tab: 0,
             saved_credentials: Vec::new(),

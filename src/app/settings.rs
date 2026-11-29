@@ -5,7 +5,9 @@ use crate::profile::{
     delete_vault_password, load_vault_password, save_vault_password, uuid_simple,
     vault_key_for_credential, vault_key_for_profile, AuthType, HighlightSettings, HotkeyBinding,
     HotkeySettings, Profile, ProtocolKind, RdpQuality, RdpSharedFolder, SavedCredential,
-    TerminalTheme,
+// === START: [2026-11-30] Импорт TimestampMode для настройки меток времени ===
+    TerminalTheme, TimestampMode,
+// === END: [2026-11-30] Импорт TimestampMode для настройки меток времени ===
 };
 use crate::terminal::set_global_scrollback;
 use eframe::egui::{self, Color32, Key, RichText, Vec2};
@@ -218,6 +220,27 @@ impl SshApp {
                                     save_dirty = true;
                                 }
                                 ui.end_row();
+
+// === START: [2026-11-30] Выбор режима отображения даты и времени строк в терминале ===
+                                ui.label("Метки времени в терминале:");
+                                egui::ComboBox::from_id_salt("timestamp_mode_combo")
+                                    .selected_text(self.profile_store.timestamp_mode.label())
+                                    .show_ui(ui, |ui| {
+                                        for &mode in TimestampMode::all() {
+                                            if ui
+                                                .selectable_label(
+                                                    self.profile_store.timestamp_mode == mode,
+                                                    mode.label(),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.profile_store.timestamp_mode = mode;
+                                                save_now = true;
+                                            }
+                                        }
+                                    });
+                                ui.end_row();
+// === END: [2026-11-30] Выбор режима отображения даты и времени строк в терминале ===
 
                                 ui.label("Строк вывода в уведомлении:");
                                 if ui

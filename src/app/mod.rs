@@ -785,6 +785,9 @@ impl eframe::App for SshApp {
                     wants_kb_elsewhere,
                     suppress_input,
                     highlight_settings: &self.profile_store.highlight_settings,
+// === START: [2026-11-30] Передача timestamp_mode в PaneRenderCtx ===
+                    timestamp_mode: self.profile_store.timestamp_mode,
+// === END: [2026-11-30] Передача timestamp_mode в PaneRenderCtx ===
                     term_id,
                     active_pane: tab.active_pane,
                     total_panes,
