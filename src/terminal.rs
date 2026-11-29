@@ -2,6 +2,9 @@
 // === START: [2026-11-27] Импорты AtomicU64 и Instant для отслеживания активности и прогресса ===
 use crate::profile::TerminalTheme;
 use egui::Color32;
+// === START: [2026-11-30] Импорт Cow для zero-alloc нормализации ANSI-последовательностей ===
+use std::borrow::Cow;
+// === END: [2026-11-30] Импорт Cow для zero-alloc нормализации ANSI-последовательностей ===
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -181,10 +184,119 @@ fn trim_raw_history(hist: &mut VecDeque<u8>, max_bytes: usize) {
 // === END: [2026-11-30] Безопасная обрезка raw_history по границам строк и UTF-8 ===
 // === END: [2026-11-27] Кеш семантической подсветки и прямое пробуждение UI из SharedTerminal ===
 
+// === START: [2026-11-30] Потоковый нормализатор CSI-последовательностей (CPL/CNL/HPA/HVP/SCOSC/SCORC) для vt100 0.15 ===
+const MAX_CSI_PENDING: usize = 24;
+
+#[derive(Default)]
+struct AnsiNormalizer {
+    pending: Vec<u8>,
+}
+
+impl AnsiNormalizer {
+    /// Транслирует стандартные CSI-команды, отсутствующие в парсере vt100 0.15
+    /// (например CSI F / CSI E из многострочного прогресса Homebrew), сохраняя буфер между чанками.
+    fn normalize<'a>(&mut self, input: &'a [u8]) -> Cow<'a, [u8]> {
+        if self.pending.is_empty() && !input.contains(&0x1b) {
+            return Cow::Borrowed(input);
+        }
+
+        let mut out = Vec::with_capacity(self.pending.len() + input.len() + 8);
+        for &b in input {
+            if self.pending.is_empty() {
+                if b == 0x1b {
+                    self.pending.push(0x1b);
+                } else {
+                    out.push(b);
+                }
+            } else if self.pending.len() == 1 {
+                if b == b'[' {
+                    self.pending.push(b'[');
+                } else if b == 0x1b {
+                    out.push(0x1b);
+                } else {
+                    out.push(0x1b);
+                    out.push(b);
+                    self.pending.clear();
+                }
+            } else if b.is_ascii_digit() || b == b';' {
+                self.pending.push(b);
+                if self.pending.len() >= MAX_CSI_PENDING {
+                    out.extend_from_slice(&self.pending);
+                    self.pending.clear();
+                }
+            } else {
+                let params = &self.pending[2..];
+                let digits_only = params.iter().all(|c| c.is_ascii_digit());
+                match b {
+                    b'F' if digits_only => {
+                        out.extend_from_slice(b"\x1b[");
+                        out.extend_from_slice(params);
+                        out.extend_from_slice(b"A\r");
+                        self.pending.clear();
+                    }
+                    b'E' if digits_only => {
+                        out.extend_from_slice(b"\x1b[");
+                        out.extend_from_slice(params);
+                        out.extend_from_slice(b"B\r");
+                        self.pending.clear();
+                    }
+                    b'`' if digits_only => {
+                        out.extend_from_slice(b"\x1b[");
+                        out.extend_from_slice(params);
+                        out.push(b'G');
+                        self.pending.clear();
+                    }
+                    b'a' if digits_only => {
+                        out.extend_from_slice(b"\x1b[");
+                        out.extend_from_slice(params);
+                        out.push(b'C');
+                        self.pending.clear();
+                    }
+                    b'e' if digits_only => {
+                        out.extend_from_slice(b"\x1b[");
+                        out.extend_from_slice(params);
+                        out.push(b'B');
+                        self.pending.clear();
+                    }
+                    b'f' => {
+                        out.extend_from_slice(b"\x1b[");
+                        out.extend_from_slice(params);
+                        out.push(b'H');
+                        self.pending.clear();
+                    }
+                    b's' if params.is_empty() => {
+                        out.extend_from_slice(b"\x1b7");
+                        self.pending.clear();
+                    }
+                    b'u' if params.is_empty() => {
+                        out.extend_from_slice(b"\x1b8");
+                        self.pending.clear();
+                    }
+                    0x1b => {
+                        out.extend_from_slice(&self.pending);
+                        self.pending.clear();
+                        self.pending.push(0x1b);
+                    }
+                    _ => {
+                        out.extend_from_slice(&self.pending);
+                        out.push(b);
+                        self.pending.clear();
+                    }
+                }
+            }
+        }
+        Cow::Owned(out)
+    }
+}
+// === END: [2026-11-30] Потоковый нормализатор CSI-последовательностей (CPL/CNL/HPA/HVP/SCOSC/SCORC) для vt100 0.15 ===
+
 #[derive(Clone)]
 pub struct SharedTerminal {
     pub parser: Arc<Mutex<Parser>>,
     raw_history: Arc<Mutex<VecDeque<u8>>>,
+// === START: [2026-11-30] Поле ansi_norm в SharedTerminal ===
+    ansi_norm: Arc<Mutex<AnsiNormalizer>>,
+// === END: [2026-11-30] Поле ansi_norm в SharedTerminal ===
     output_seq: Arc<AtomicU64>,
     last_output_ms: Arc<AtomicU64>,
     progress: Arc<Mutex<Option<(f32, Instant)>>>,
@@ -198,6 +310,9 @@ impl SharedTerminal {
         Self {
             parser: Arc::new(Mutex::new(Parser::new(rows, cols, sb))),
             raw_history: Arc::new(Mutex::new(VecDeque::with_capacity(16 * 1024))),
+// === START: [2026-11-30] Инициализация ansi_norm в SharedTerminal::new ===
+            ansi_norm: Arc::new(Mutex::new(AnsiNormalizer::default())),
+// === END: [2026-11-30] Инициализация ansi_norm в SharedTerminal::new ===
             output_seq: Arc::new(AtomicU64::new(0)),
             last_output_ms: Arc::new(AtomicU64::new(now_millis())),
             progress: Arc::new(Mutex::new(None)),
@@ -211,6 +326,9 @@ impl SharedTerminal {
         Self {
             parser: Arc::new(Mutex::new(Parser::new(1, 1, 0))),
             raw_history: Arc::new(Mutex::new(VecDeque::new())),
+// === START: [2026-11-30] Инициализация ansi_norm в SharedTerminal::empty_stub ===
+            ansi_norm: Arc::new(Mutex::new(AnsiNormalizer::default())),
+// === END: [2026-11-30] Инициализация ansi_norm в SharedTerminal::empty_stub ===
             output_seq: Arc::new(AtomicU64::new(0)),
             last_output_ms: Arc::new(AtomicU64::new(now_millis())),
             progress: Arc::new(Mutex::new(None)),
@@ -292,8 +410,19 @@ impl SharedTerminal {
     }
 
     pub fn write_bytes_with_replies(&self, bytes: &[u8]) -> Vec<u8> {
+// === START: [2026-11-30] Нормализация CSI-последовательностей до сохранения в raw_history и разбора vt100 ===
+        let normalized: Cow<'_, [u8]> = if let Ok(mut norm) = self.ansi_norm.lock() {
+            match norm.normalize(bytes) {
+                Cow::Borrowed(_) => Cow::Borrowed(bytes),
+                Cow::Owned(v) => Cow::Owned(v),
+            }
+        } else {
+            Cow::Borrowed(bytes)
+        };
+        let data: &[u8] = normalized.as_ref();
+
         if let Ok(mut hist) = self.raw_history.lock() {
-            hist.extend(bytes);
+            hist.extend(data);
 // === START: [2026-11-30] Безопасная обрезка raw_history по границам строк и UTF-8 ===
             trim_raw_history(&mut hist, MAX_RAW_HISTORY_BYTES);
 // === END: [2026-11-30] Безопасная обрезка raw_history по границам строк и UTF-8 ===
@@ -303,9 +432,9 @@ impl SharedTerminal {
         if let Ok(mut parser) = self.parser.lock() {
             let mut i = 0usize;
             let mut processed_up_to = 0usize;
-            while i < bytes.len() {
-                if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
-                    let rest = &bytes[i + 2..];
+            while i < data.len() {
+                if data[i] == 0x1b && i + 1 < data.len() && data[i + 1] == b'[' {
+                    let rest = &data[i + 2..];
                     let matched: Option<(usize, u8)> = if rest.starts_with(b"6n") {
                         Some((4, 1)) // CPR: ESC[row;colR
                     } else if rest.starts_with(b"?6n") {
@@ -325,7 +454,7 @@ impl SharedTerminal {
                     };
 
                     if let Some((qlen, kind)) = matched {
-                        parser.process(&bytes[processed_up_to..i + qlen]);
+                        parser.process(&data[processed_up_to..i + qlen]);
                         processed_up_to = i + qlen;
                         let (row, col) = parser.screen().cursor_position();
                         match kind {
@@ -346,27 +475,28 @@ impl SharedTerminal {
                 }
                 i += 1;
             }
-            if processed_up_to < bytes.len() {
-                parser.process(&bytes[processed_up_to..]);
+            if processed_up_to < data.len() {
+                parser.process(&data[processed_up_to..]);
             }
         }
 
         self.output_seq.fetch_add(1, Ordering::Relaxed);
         self.last_output_ms.store(now_millis(), Ordering::Relaxed);
 
-        if let Some(p_update) = parse_terminal_progress(bytes) {
+        if let Some(p_update) = parse_terminal_progress(data) {
             if let Ok(mut pr) = self.progress.lock() {
                 *pr = p_update.map(|v| (v, Instant::now()));
             }
         }
 
-        if !bytes.is_empty() {
+        if !data.is_empty() {
             if let Ok(ctx_guard) = self.repaint_ctx.try_lock() {
                 if let Some(ctx) = ctx_guard.as_ref() {
                     ctx.request_repaint();
                 }
             }
         }
+// === END: [2026-11-30] Нормализация CSI-последовательностей до сохранения в raw_history и разбора vt100 ===
 
         replies
     }
@@ -1108,6 +1238,58 @@ mod tests {
         let kept_nl: Vec<u8> = hist_nl.iter().copied().collect();
         assert_eq!(kept_nl, b"second-line\nthird-line\n");
     }
+
+// === START: [2026-11-30] Unit-тесты AnsiNormalizer и перезаписи многострочного прогресса ===
+    #[test]
+    fn ansi_normalizer_handles_cpl_cnl_and_split_chunks() {
+        let mut norm = AnsiNormalizer::default();
+        assert_eq!(norm.normalize(b"\x1b[5F").as_ref(), b"\x1b[5A\r");
+        assert_eq!(norm.normalize(b"\x1b[F").as_ref(), b"\x1b[A\r");
+        assert_eq!(norm.normalize(b"\x1b[3E").as_ref(), b"\x1b[3B\r");
+        assert_eq!(norm.normalize(b"\x1b[10`").as_ref(), b"\x1b[10G");
+        assert_eq!(norm.normalize(b"\x1b[4a").as_ref(), b"\x1b[4C");
+        assert_eq!(norm.normalize(b"\x1b[2e").as_ref(), b"\x1b[2B");
+        assert_eq!(norm.normalize(b"\x1b[5;10f").as_ref(), b"\x1b[5;10H");
+        assert_eq!(norm.normalize(b"\x1b[s").as_ref(), b"\x1b7");
+        assert_eq!(norm.normalize(b"\x1b[u").as_ref(), b"\x1b8");
+
+        // Приватные режимы Homebrew, области прокрутки, DSR, SGR и OSC остаются нетронутыми
+        let passthrough =
+            b"\x1b[?7s\x1b[?7l\x1b[1;20s\x1b[?2026h\x1b[6n\x1b[32m\x1b]9;4;1;50\x07";
+        assert_eq!(norm.normalize(passthrough).as_ref(), passthrough);
+
+        // Разрыв CSI-последовательности на границе чанков чтения
+        let mut combined = Vec::new();
+        combined.extend_from_slice(norm.normalize(b"abc\x1b").as_ref());
+        combined.extend_from_slice(norm.normalize(b"[5").as_ref());
+        combined.extend_from_slice(norm.normalize(b"Fxyz").as_ref());
+        assert_eq!(combined, b"abc\x1b[5A\rxyz");
+    }
+
+    #[test]
+    fn shared_terminal_brew_style_multiline_progress_overwrites_in_place() {
+        let term = SharedTerminal::new(80, 12);
+        // Кадр 1
+        term.write_bytes(b"A1\r\nB1\r\nC1");
+        // Кадр 2 с разрывом ESC[2F между чанками чтения
+        term.write_bytes(b"\x1b[");
+        term.write_bytes(b"2FA2\x1b[K\r\nB2\x1b[K\r\nC2\x1b[K");
+        // Кадр 3
+        term.write_bytes(b"\x1b[2FA3\x1b[K\r\nB3\x1b[K\r\nC3\x1b[K");
+
+        assert_eq!(
+            term.get_recent_lines(10),
+            vec!["A3".to_string(), "B3".to_string(), "C3".to_string()]
+        );
+
+        // Reflow при изменении ширины переигрывает нормализованную raw_history без дублей
+        term.resize(12, 60);
+        assert_eq!(
+            term.get_recent_lines(10),
+            vec!["A3".to_string(), "B3".to_string(), "C3".to_string()]
+        );
+    }
+// === END: [2026-11-30] Unit-тесты AnsiNormalizer и перезаписи многострочного прогресса ===
 }
 // === END: [2026-11-30] Unit-тесты подсветки, прогресса и безопасной обрезки raw_history ===
 // === END: [2026-11-27] Семантическая подсветка вывода терминала (IPv4, IPv6, MAC, URL, ошибки и статусы) ===
