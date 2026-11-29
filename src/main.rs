@@ -189,10 +189,35 @@ fn main() -> Result<(), eframe::Error> {
         .with_icon(Arc::new(icon))
         .with_title("Urazov SSH");
 
+// === START: [2026-11-30] Настройка нативного Metal (wgpu) на macOS с latency=1 и MemoryUsage ===
+    #[cfg(target_os = "macos")]
+    let native_options = eframe::NativeOptions {
+        viewport,
+        wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
+            supported_backends: eframe::wgpu::Backends::METAL,
+            present_mode: eframe::wgpu::PresentMode::AutoVsync,
+            desired_maximum_frame_latency: Some(1),
+            power_preference: eframe::wgpu::PowerPreference::LowPower,
+            device_descriptor: Arc::new(|_adapter| eframe::wgpu::DeviceDescriptor {
+                label: Some("urazov-ssh-metal"),
+                required_features: eframe::wgpu::Features::default(),
+                required_limits: eframe::wgpu::Limits {
+                    max_texture_dimension_2d: 8192,
+                    ..eframe::wgpu::Limits::default()
+                },
+                memory_hints: eframe::wgpu::MemoryHints::MemoryUsage,
+            }),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    #[cfg(not(target_os = "macos"))]
     let native_options = eframe::NativeOptions {
         viewport,
         ..Default::default()
     };
+// === END: [2026-11-30] Настройка нативного Metal (wgpu) на macOS с latency=1 и MemoryUsage ===
 
     eframe::run_native(
         "Urazov SSH",

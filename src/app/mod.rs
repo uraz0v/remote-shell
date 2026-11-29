@@ -615,10 +615,19 @@ impl SshApp {
 }
 
 impl eframe::App for SshApp {
+// === START: [2026-11-30] Адаптация App::on_exit под wgpu на macOS и glow на остальных ОС ===
+    #[cfg(target_os = "macos")]
+    fn on_exit(&mut self) {
+        self.save_tabs_state();
+        self.flush_pending_config_save(true);
+    }
+
+    #[cfg(not(target_os = "macos"))]
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_tabs_state();
         self.flush_pending_config_save(true);
     }
+// === END: [2026-11-30] Адаптация App::on_exit под wgpu на macOS и glow на остальных ОС ===
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.apply_ui_visuals(ctx);
