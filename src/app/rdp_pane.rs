@@ -94,22 +94,22 @@ pub(super) fn render_rdp_pane(
                                 Color32::from_rgb(250, 204, 21),
                             ),
                             RdpStatus::NeedReconnect | RdpStatus::Connecting => (
-                                "🟡",
+                                "●",
                                 format!("Подключение к {}:{}...", profile.host, profile.port),
                                 Color32::from_rgb(250, 204, 21),
                             ),
                             RdpStatus::Connected => (
-                                "🟢",
+                                "●",
                                 format!("RDP: {}:{}", profile.host, profile.port),
                                 Color32::from_rgb(74, 222, 128),
                             ),
                             RdpStatus::Error(e) => (
-                                "🔴",
+                                "●",
                                 format!("Ошибка: {e}"),
                                 Color32::from_rgb(248, 113, 113),
                             ),
                             RdpStatus::Closed => (
-                                "⚪",
+                                "●",
                                 "Соединение закрыто".to_string(),
                                 Color32::from_rgb(150, 160, 175),
                             ),
@@ -439,6 +439,15 @@ pub(super) fn render_rdp_pane(
                 }
             }
 
+// === START: [2026-11-30] Устранение задваивания букв в RDP (разделение сканкодов и Event::Text) ===
+            if !is_active && !rcx.rdp_pressed_keys.is_empty() {
+                for key in rcx.rdp_pressed_keys.drain() {
+                    if let Some(sc) = egui_key_to_scancode(key) {
+                        rdp.send_key_scancode(sc, false);
+                    }
+                }
+            }
+
             if is_active && !rcx.wants_kb_elsewhere && !rcx.suppress_input {
                 let cur_mods = rcx.ctx.input(|i| i.modifiers);
                 if cur_mods.ctrl != rcx.rdp_prev_mods.ctrl {
@@ -453,10 +462,22 @@ pub(super) fn render_rdp_pane(
                 *rcx.rdp_prev_mods = cur_mods;
 
                 let events = rcx.ctx.input(|i| i.events.clone());
+                let frame_has_space_key = events.iter().any(|ev| {
+                    matches!(
+                        ev,
+                        egui::Event::Key {
+                            key: Key::Space,
+                            pressed: true,
+                            modifiers,
+                            ..
+                        } if !modifiers.mac_cmd && !cur_mods.mac_cmd
+                    )
+                });
                 for ev in events {
                     match ev {
                         egui::Event::Key {
                             key,
+                            physical_key,
                             pressed,
                             modifiers,
                             ..
@@ -464,12 +485,40 @@ pub(super) fn render_rdp_pane(
                             if modifiers.mac_cmd || cur_mods.mac_cmd {
                                 continue;
                             }
-                            if let Some(sc) = egui_key_to_scancode(key) {
-                                rdp.send_key_scancode(sc, pressed);
+                            if pressed {
+                                let ctrl_or_alt = modifiers.ctrl
+                                    || modifiers.alt
+                                    || cur_mods.ctrl
+                                    || cur_mods.alt;
+                                let eff_key = if ctrl_or_alt {
+                                    physical_key.unwrap_or(key)
+                                } else {
+                                    key
+                                };
+                                if is_rdp_scancode_only_key(eff_key) || ctrl_or_alt {
+                                    if let Some(sc) = egui_key_to_scancode(eff_key) {
+                                        rcx.rdp_pressed_keys.insert(eff_key);
+                                        rdp.send_key_scancode(sc, true);
+                                    }
+                                }
+                            } else {
+                                for cand in [physical_key.unwrap_or(key), key] {
+                                    if rcx.rdp_pressed_keys.remove(&cand)
+                                        || is_rdp_scancode_only_key(cand)
+                                    {
+                                        if let Some(sc) = egui_key_to_scancode(cand) {
+                                            rdp.send_key_scancode(sc, false);
+                                        }
+                                        break;
+                                    }
+                                }
                             }
                         }
                         egui::Event::Text(txt) => {
-                            if cur_mods.mac_cmd {
+                            if cur_mods.mac_cmd || cur_mods.ctrl || cur_mods.alt {
+                                continue;
+                            }
+                            if frame_has_space_key && txt == " " {
                                 continue;
                             }
                             for ch in txt.chars() {
@@ -482,6 +531,7 @@ pub(super) fn render_rdp_pane(
                     }
                 }
             }
+// === END: [2026-11-30] Устранение задваивания букв в RDP (разделение сканкодов и Event::Text) ===
         }
 
         // Плавающий тулбар в полноэкранном режиме (появляется поверх экрана при наведении на верхние 40px)
@@ -498,7 +548,7 @@ pub(super) fn render_rdp_pane(
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new(format!(
-                                        "🟢 RDP: {}:{} ({} — выход)",
+                                        "● RDP: {}:{} ({} — выход)",
                                         profile.host, profile.port, rcx.rdp_fs_hotkey_label
                                     ))
                                     .color(Color32::from_rgb(74, 222, 128))
@@ -574,4 +624,58 @@ pub(super) fn apply_rdp_credential(profile: &mut Profile, store: &ProfileStore) 
         }
     }
 }
+// === START: [2026-11-30] Классификация служебных клавиш RDP (отправка сканкодом без дублирования Event::Text) ===
+pub(crate) fn is_rdp_scancode_only_key(key: Key) -> bool {
+    matches!(
+        key,
+        Key::Escape
+            | Key::Backspace
+            | Key::Tab
+            | Key::Enter
+            | Key::Space
+            | Key::F1
+            | Key::F2
+            | Key::F3
+            | Key::F4
+            | Key::F5
+            | Key::F6
+            | Key::F7
+            | Key::F8
+            | Key::F9
+            | Key::F10
+            | Key::F11
+            | Key::F12
+            | Key::Home
+            | Key::ArrowUp
+            | Key::PageUp
+            | Key::ArrowLeft
+            | Key::ArrowRight
+            | Key::End
+            | Key::ArrowDown
+            | Key::PageDown
+            | Key::Insert
+            | Key::Delete
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_rdp_scancode_only_key;
+    use eframe::egui::Key;
+
+    #[test]
+    fn rdp_scancode_only_key_classification() {
+        assert!(is_rdp_scancode_only_key(Key::Enter));
+        assert!(is_rdp_scancode_only_key(Key::Space));
+        assert!(is_rdp_scancode_only_key(Key::Backspace));
+        assert!(is_rdp_scancode_only_key(Key::ArrowUp));
+        assert!(is_rdp_scancode_only_key(Key::F5));
+
+        assert!(!is_rdp_scancode_only_key(Key::A));
+        assert!(!is_rdp_scancode_only_key(Key::Num1));
+        assert!(!is_rdp_scancode_only_key(Key::Period));
+        assert!(!is_rdp_scancode_only_key(Key::Minus));
+    }
+}
+// === END: [2026-11-30] Классификация служебных клавиш RDP (отправка сканкодом без дублирования Event::Text) ===
 // === END: [2026-11-30] Модуль RDP-панели с пропорциональной адаптацией 34"/HiDPI и переключением качества ===

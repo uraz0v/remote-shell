@@ -1,8 +1,8 @@
 // === START: [2026-11-30] Модуль вкладок и Split-дерева (выделен из app.rs) ===
 use super::SshApp;
 use crate::profile::SavedSplitNode;
-use crate::session::Session;
-use eframe::egui::{self, Color32, Pos2, Rect, RichText, Sense};
+use crate::session::{Session, SessionConnState};
+use eframe::egui::{self, Color32, FontId, Pos2, Rect, RichText, Sense};
 use std::collections::HashSet;
 
 // === START: [2026-11-27] Поддержка Split Panes (SplitNode, Tab) и рассылки команд (BroadcastMode) ===
@@ -247,20 +247,54 @@ impl Tab {
         is_tab_active: bool,
         app_focused: bool,
         cfg: &crate::profile::NotifyConfig<'_>,
+        ssh_auto_reconnect: bool,
     ) {
         let suppress = is_tab_active && app_focused;
         for p in &mut self.panes {
             p.poll_activity_and_notify(is_tab_active, suppress, cfg);
+            p.tick_auto_reconnect(ssh_auto_reconnect);
         }
     }
 
+// === START: [2026-11-30] In-place переподключение SSH с сохранением истории и индикатор статуса вкладки ===
     pub fn reconnect_pane(&mut self, idx: usize, ctx: Option<egui::Context>) {
-        if let Some(old_s) = self.panes.get(idx) {
-            if let Some(new_s) = old_s.reconnect_clone(ctx) {
-                self.panes[idx] = new_s;
+        if let Some(old_s) = self.panes.get_mut(idx) {
+            if old_s.is_ssh() {
+                old_s.reconnect_ssh_in_place(false);
+            } else if let Some(new_s) = old_s.reconnect_clone(ctx) {
+                *old_s = new_s;
             }
         }
     }
+
+    pub fn ssh_conn_badge(&self) -> Option<(Color32, Option<String>)> {
+        let mut connecting = false;
+        for p in &self.panes {
+            if !p.is_ssh() {
+                continue;
+            }
+            match p.conn_state() {
+                SessionConnState::Disconnected { reason, clean_exit } => {
+                    let col = if clean_exit {
+                        Color32::from_rgb(156, 163, 175)
+                    } else {
+                        Color32::from_rgb(248, 113, 113)
+                    };
+                    return Some((col, Some(reason)));
+                }
+                SessionConnState::Connecting => {
+                    connecting = true;
+                }
+                _ => {}
+            }
+        }
+        if connecting {
+            Some((Color32::from_rgb(250, 204, 21), None))
+        } else {
+            None
+        }
+    }
+// === END: [2026-11-30] In-place переподключение SSH с сохранением истории и индикатор статуса вкладки ===
 
     pub fn reconnect_all(&mut self, ctx: Option<egui::Context>) {
         for idx in 0..self.panes.len() {
@@ -337,17 +371,58 @@ impl SshApp {
                             };
                             let label_text = format!("{}  {}{}{}", i + 1, notify_icon, self.tabs[i].title, pane_badge);
                             let unread = self.tabs[i].has_unread();
-                            let rich = if is_active {
-                                RichText::new(label_text).color(Color32::WHITE).strong()
+                            let text_col = if is_active {
+                                Color32::WHITE
                             } else if unread {
-                                RichText::new(label_text).color(Color32::from_rgb(226, 232, 240))
+                                Color32::from_rgb(226, 232, 240)
                             } else {
-                                RichText::new(label_text).color(Color32::from_rgb(155, 165, 180))
+                                Color32::from_rgb(155, 165, 180)
                             };
-
-                            let tab_resp = ui
-                                .add(egui::Button::selectable(is_active, rich))
-                                .interact(Sense::click_and_drag());
+// === START: [2026-11-30] Цветная точка статуса SSH (обрыв / подключение) на заголовке вкладки ===
+                            let conn_badge = self.tabs[i].ssh_conn_badge();
+                            let tab_resp = if let Some((dot_col, _)) = &conn_badge {
+                                let mut job = egui::text::LayoutJob::default();
+                                let body_font = ui
+                                    .style()
+                                    .text_styles
+                                    .get(&egui::TextStyle::Button)
+                                    .cloned()
+                                    .unwrap_or_else(|| FontId::proportional(14.0));
+                                job.append(
+                                    "● ",
+                                    0.0,
+                                    egui::TextFormat {
+                                        font_id: body_font.clone(),
+                                        color: *dot_col,
+                                        ..Default::default()
+                                    },
+                                );
+                                job.append(
+                                    &label_text,
+                                    0.0,
+                                    egui::TextFormat {
+                                        font_id: body_font,
+                                        color: text_col,
+                                        ..Default::default()
+                                    },
+                                );
+                                ui.add(egui::Button::selectable(is_active, job))
+                                    .interact(Sense::click_and_drag())
+                            } else {
+                                let rich = if is_active {
+                                    RichText::new(label_text).color(text_col).strong()
+                                } else {
+                                    RichText::new(label_text).color(text_col)
+                                };
+                                ui.add(egui::Button::selectable(is_active, rich))
+                                    .interact(Sense::click_and_drag())
+                            };
+                            let tab_resp = if let Some((_, Some(reason))) = conn_badge {
+                                tab_resp.on_hover_text(format!("SSH отключён: {reason}"))
+                            } else {
+                                tab_resp
+                            };
+// === END: [2026-11-30] Цветная точка статуса SSH (обрыв / подключение) на заголовке вкладки ===
                             let t_rect = tab_resp.rect;
                             tab_rects.push((i, t_rect));
 

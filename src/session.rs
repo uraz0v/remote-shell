@@ -6,9 +6,9 @@ use crate::profile::{AuthType, Profile, SavedTab};
 use crate::rdp::RdpSession;
 // === END: [2026-11-27] Импорт RdpSession ===
 use crate::terminal::SharedTerminal;
-// === START: [2026-11-30] Импорт TryRecvError для корректного завершения SSH-потоков ===
-use crossbeam_channel::{unbounded, Receiver, Sender, TryRecvError};
-// === END: [2026-11-30] Импорт TryRecvError для корректного завершения SSH-потоков ===
+// === START: [2026-11-30] Импорт TryRecvError/RecvTimeoutError и атомиков для keepalive и авто-реконнекта SSH ===
+use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, Sender, TryRecvError};
+// === END: [2026-11-30] Импорт TryRecvError/RecvTimeoutError и атомиков для keepalive и авто-реконнекта SSH ===
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 // === START: [2026-11-27] Поддержка legacy KEX/HostKey/Ciphers/MAC и keyboard-interactive для Cisco ASA ===
 use ssh2::{KeyboardInteractivePrompt, MethodType, Prompt, Session as Ssh2Session, Sftp};
@@ -17,11 +17,38 @@ use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const SFTP_CHUNK_SIZE: usize = 1024 * 1024; // 1 МБ буфер для максимального pipelining в libssh2
+
+// === START: [2026-11-30] Глобальный интервал SSH Keepalive и расписание пауз авто-реконнекта ===
+static SSH_KEEPALIVE_SECS: AtomicU32 = AtomicU32::new(15);
+
+pub fn set_global_ssh_keepalive_secs(secs: u32) {
+    SSH_KEEPALIVE_SECS.store(secs.min(120), Ordering::Relaxed);
+}
+
+pub fn global_ssh_keepalive_secs() -> u32 {
+    SSH_KEEPALIVE_SECS.load(Ordering::Relaxed)
+}
+
+pub fn ssh_reconnect_backoff_secs(attempt: u32) -> u64 {
+    const SCHEDULE: [u64; 5] = [3, 6, 12, 20, 30];
+    let idx = (attempt as usize).min(SCHEDULE.len() - 1);
+    SCHEDULE[idx]
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionConnState {
+    Local,
+    Connecting,
+    Connected,
+    Disconnected { reason: String, clean_exit: bool },
+}
+// === END: [2026-11-30] Глобальный интервал SSH Keepalive и расписание пауз авто-реконнекта ===
 
 #[derive(Clone, Debug)]
 pub struct RemoteFileEntry {
@@ -56,6 +83,9 @@ pub struct SftpState {
 pub enum SessionCommand {
     Input(Vec<u8>),
     Resize(u16, u16),
+// === START: [2026-11-30] Внеочередная проверка keepalive после пробуждения macOS ===
+    ProbeNow,
+// === END: [2026-11-30] Внеочередная проверка keepalive после пробуждения macOS ===
 }
 
 pub enum SftpCommand {
@@ -111,6 +141,14 @@ pub struct Session {
     pub last_command: Option<String>,
     pending_resize: Option<((u16, u16), Instant)>,
     has_resized_once: bool,
+// === START: [2026-11-30] Состояние соединения, отмена старого потока и авто-реконнект SSH ===
+    conn_state: Arc<Mutex<SessionConnState>>,
+    worker_cancelled: Arc<AtomicBool>,
+    had_connected_once: bool,
+    pub auto_reconnect_attempts: u32,
+    pub next_reconnect_at: Option<Instant>,
+    pub auto_reconnect_cancelled: bool,
+// === END: [2026-11-30] Состояние соединения, отмена старого потока и авто-реконнект SSH ===
 }
 // === END: [2026-11-27] Поля активности, прогресса и уведомлений в Session ===
 // === END: [2026-11-30] Вынесение состояния RDP в Box<RdpPaneState> (large_enum_variant) и debounce ресайза в Session ===
@@ -128,6 +166,104 @@ impl KeyboardInteractivePrompt for PasswordPrompt {
         prompts.iter().map(|_| self.0.clone()).collect()
     }
 }
+
+// === START: [2026-11-30] Настройка TCP_KEEPALIVE и TCP_RXT_CONNDROPTIME/TCP_USER_TIMEOUT на сокете ===
+#[cfg(target_os = "macos")]
+fn configure_tcp_keepalive(tcp: &TcpStream, keepalive_secs: u32) {
+    use std::os::unix::io::AsRawFd;
+    unsafe extern "C" {
+        fn setsockopt(
+            socket: i32,
+            level: i32,
+            option_name: i32,
+            option_value: *const std::ffi::c_void,
+            option_len: u32,
+        ) -> i32;
+    }
+    const SOL_SOCKET: i32 = 0xFFFF;
+    const SO_KEEPALIVE: i32 = 0x0008;
+    const IPPROTO_TCP: i32 = 6;
+    const TCP_KEEPALIVE: i32 = 0x10;
+    const TCP_RXT_CONNDROPTIME: i32 = 0x80;
+    const TCP_KEEPINTVL: i32 = 0x101;
+    const TCP_KEEPCNT: i32 = 0x102;
+
+    if keepalive_secs == 0 {
+        return;
+    }
+    let fd = tcp.as_raw_fd();
+    let enable: i32 = 1;
+    let idle: i32 = keepalive_secs.max(10) as i32;
+    let intvl: i32 = 5;
+    let cnt: i32 = 3;
+    let rxt_drop: i32 = 12;
+    unsafe {
+        let sz = std::mem::size_of::<i32>() as u32;
+        setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, (&raw const enable).cast(), sz);
+        setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, (&raw const idle).cast(), sz);
+        setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, (&raw const intvl).cast(), sz);
+        setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, (&raw const cnt).cast(), sz);
+        setsockopt(fd, IPPROTO_TCP, TCP_RXT_CONNDROPTIME, (&raw const rxt_drop).cast(), sz);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn configure_tcp_keepalive(tcp: &TcpStream, keepalive_secs: u32) {
+    use std::os::unix::io::AsRawFd;
+    unsafe extern "C" {
+        fn setsockopt(
+            socket: i32,
+            level: i32,
+            option_name: i32,
+            option_value: *const std::ffi::c_void,
+            option_len: u32,
+        ) -> i32;
+    }
+    const SOL_SOCKET: i32 = 1;
+    const SO_KEEPALIVE: i32 = 9;
+    const IPPROTO_TCP: i32 = 6;
+    const TCP_KEEPIDLE: i32 = 4;
+    const TCP_KEEPINTVL: i32 = 5;
+    const TCP_KEEPCNT: i32 = 6;
+    const TCP_USER_TIMEOUT: i32 = 18;
+
+    if keepalive_secs == 0 {
+        return;
+    }
+    let fd = tcp.as_raw_fd();
+    let enable: i32 = 1;
+    let idle: i32 = keepalive_secs.max(10) as i32;
+    let intvl: i32 = 5;
+    let cnt: i32 = 3;
+    let user_timeout_ms: i32 = 12_000;
+    unsafe {
+        let sz = std::mem::size_of::<i32>() as u32;
+        setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, (&raw const enable).cast(), sz);
+        setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, (&raw const idle).cast(), sz);
+        setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, (&raw const intvl).cast(), sz);
+        setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, (&raw const cnt).cast(), sz);
+        setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, (&raw const user_timeout_ms).cast(), sz);
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn configure_tcp_keepalive(_tcp: &TcpStream, _keepalive_secs: u32) {}
+
+fn set_conn_state(
+    conn_state: &Arc<Mutex<SessionConnState>>,
+    term: &SharedTerminal,
+    cancelled: &Arc<AtomicBool>,
+    new_state: SessionConnState,
+) {
+    if cancelled.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Ok(mut guard) = conn_state.lock() {
+        *guard = new_state;
+    }
+    term.request_repaint();
+}
+// === END: [2026-11-30] Настройка TCP_KEEPALIVE и TCP_RXT_CONNDROPTIME/TCP_USER_TIMEOUT на сокете ===
 
 /// Установление и аутентификация SSH-сессии по профилю
 fn establish_ssh_session(profile: &Profile) -> Result<Ssh2Session, String> {
@@ -158,6 +294,9 @@ fn establish_ssh_session(profile: &Profile) -> Result<Ssh2Session, String> {
     let tcp = tcp_opt.ok_or(last_err)?;
 // === END: [2026-11-27] Перебор всех DNS-адресов с приоритетом IPv4 (fallback с IPv6 при No route to host) ===
     let _ = tcp.set_nodelay(true);
+// === START: [2026-11-30] TCP Keepalive и таймаут ретрансляции (защита от мёртвого туннеля после сна) ===
+    configure_tcp_keepalive(&tcp, global_ssh_keepalive_secs());
+// === END: [2026-11-30] TCP Keepalive и таймаут ретрансляции (защита от мёртвого туннеля после сна) ===
 
     let mut sess = Ssh2Session::new().map_err(|e| format!("Ошибка инициализации SSH: {}", e))?;
     sess.set_tcp_stream(tcp);
@@ -399,12 +538,15 @@ fn upload_recursive(
 }
 
 // === START: [2026-11-27] Резервный PTY-транспорт через системный OpenSSH с legacy-алгоритмами для Cisco ASA ===
+// === START: [2026-11-30] Keepalive и отслеживание обрыва для резервного OpenSSH PTY ===
 fn run_legacy_openssh_pty(
     profile: &Profile,
     term: &SharedTerminal,
     rx: &Receiver<SessionCommand>,
     cols: u16,
     rows: u16,
+    conn_state: &Arc<Mutex<SessionConnState>>,
+    cancelled: &Arc<AtomicBool>,
 ) {
     let pty_system = native_pty_system();
     let pair = match pty_system.openpty(PtySize {
@@ -415,28 +557,48 @@ fn run_legacy_openssh_pty(
     }) {
         Ok(p) => p,
         Err(e) => {
-            term.write_bytes(format!("\r\n[Ошибка открытия PTY для legacy SSH: {}]\r\n", e).as_bytes());
+            let msg = format!("Ошибка открытия PTY для legacy SSH: {}", e);
+            term.write_bytes(format!("\r\n[{}]\r\n", msg).as_bytes());
+            set_conn_state(
+                conn_state,
+                term,
+                cancelled,
+                SessionConnState::Disconnected {
+                    reason: msg,
+                    clean_exit: false,
+                },
+            );
             return;
         }
     };
 
     let mut cmd = CommandBuilder::new("ssh");
-    cmd.args([
-        "-tt",
-        "-o",
-        "KexAlgorithms=+diffie-hellman-group14-sha1,diffie-hellman-group1-sha1,diffie-hellman-group-exchange-sha1",
-        "-o",
-        "HostKeyAlgorithms=+ssh-rsa",
-        "-o",
-        "PubkeyAcceptedAlgorithms=+ssh-rsa",
-        "-o",
-        "Ciphers=+aes128-cbc,aes256-cbc,3des-cbc",
-        "-o",
-        "StrictHostKeyChecking=accept-new",
-        "-p",
-        &profile.port.to_string(),
-        &format!("{}@{}", profile.username, profile.host),
-    ]);
+    let mut args: Vec<String> = vec![
+        "-tt".to_string(),
+        "-o".to_string(),
+        "KexAlgorithms=+diffie-hellman-group14-sha1,diffie-hellman-group1-sha1,diffie-hellman-group-exchange-sha1".to_string(),
+        "-o".to_string(),
+        "HostKeyAlgorithms=+ssh-rsa".to_string(),
+        "-o".to_string(),
+        "PubkeyAcceptedAlgorithms=+ssh-rsa".to_string(),
+        "-o".to_string(),
+        "Ciphers=+aes128-cbc,aes256-cbc,3des-cbc".to_string(),
+        "-o".to_string(),
+        "StrictHostKeyChecking=accept-new".to_string(),
+    ];
+    let ka = global_ssh_keepalive_secs();
+    if ka > 0 {
+        args.push("-o".to_string());
+        args.push(format!("ServerAliveInterval={}", ka));
+        args.push("-o".to_string());
+        args.push("ServerAliveCountMax=3".to_string());
+        args.push("-o".to_string());
+        args.push("TCPKeepAlive=yes".to_string());
+    }
+    args.push("-p".to_string());
+    args.push(profile.port.to_string());
+    args.push(format!("{}@{}", profile.username, profile.host));
+    cmd.args(args);
     let term_type = if profile.cisco_mode { "vt100" } else { &profile.term_type };
     cmd.env("TERM", term_type);
     cmd.env("LANG", "en_US.UTF-8");
@@ -445,7 +607,17 @@ fn run_legacy_openssh_pty(
     let mut child = match pair.slave.spawn_command(cmd) {
         Ok(c) => c,
         Err(e) => {
-            term.write_bytes(format!("\r\n[Ошибка запуска ssh: {}]\r\n", e).as_bytes());
+            let msg = format!("Ошибка запуска ssh: {}", e);
+            term.write_bytes(format!("\r\n[{}]\r\n", msg).as_bytes());
+            set_conn_state(
+                conn_state,
+                term,
+                cancelled,
+                SessionConnState::Disconnected {
+                    reason: msg,
+                    clean_exit: false,
+                },
+            );
             return;
         }
     };
@@ -456,7 +628,17 @@ fn run_legacy_openssh_pty(
         Err(e) => {
             let _ = child.kill();
             let _ = child.wait();
-            term.write_bytes(format!("\r\n[Ошибка PTY reader: {}]\r\n", e).as_bytes());
+            let msg = format!("Ошибка PTY reader: {}", e);
+            term.write_bytes(format!("\r\n[{}]\r\n", msg).as_bytes());
+            set_conn_state(
+                conn_state,
+                term,
+                cancelled,
+                SessionConnState::Disconnected {
+                    reason: msg,
+                    clean_exit: false,
+                },
+            );
             return;
         }
     };
@@ -465,12 +647,26 @@ fn run_legacy_openssh_pty(
         Err(e) => {
             let _ = child.kill();
             let _ = child.wait();
-            term.write_bytes(format!("\r\n[Ошибка PTY writer: {}]\r\n", e).as_bytes());
+            let msg = format!("Ошибка PTY writer: {}", e);
+            term.write_bytes(format!("\r\n[{}]\r\n", msg).as_bytes());
+            set_conn_state(
+                conn_state,
+                term,
+                cancelled,
+                SessionConnState::Disconnected {
+                    reason: msg,
+                    clean_exit: false,
+                },
+            );
             return;
         }
     };
     let master_pty = Arc::new(Mutex::new(pair.master));
     let term_read = term.clone();
+    let reader_eof = Arc::new(AtomicBool::new(false));
+    let reader_eof_bg = reader_eof.clone();
+
+    set_conn_state(conn_state, term, cancelled, SessionConnState::Connected);
 
     thread::spawn(move || {
         let mut buf = [0u8; 8192];
@@ -480,17 +676,24 @@ fn run_legacy_openssh_pty(
             }
             term_read.write_bytes(&buf[..n]);
         }
+        reader_eof_bg.store(true, Ordering::Relaxed);
+        term_read.request_repaint();
     });
 
-    while let Ok(c) = rx.recv() {
-        match c {
-            SessionCommand::Input(data) => {
-                if writer.write_all(&data).is_err() {
+    let mut disconnect_info: Option<(String, bool)> = None;
+    loop {
+        if cancelled.load(Ordering::Relaxed) {
+            break;
+        }
+        match rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(SessionCommand::Input(data)) => {
+                if let Err(e) = writer.write_all(&data) {
+                    disconnect_info = Some((format!("Ошибка записи: {}", e), false));
                     break;
                 }
                 let _ = writer.flush();
             }
-            SessionCommand::Resize(nc, nr) => {
+            Ok(SessionCommand::Resize(nc, nr)) => {
                 if let Ok(m) = master_pty.lock() {
                     let _ = m.resize(PtySize {
                         rows: nr,
@@ -500,12 +703,48 @@ fn run_legacy_openssh_pty(
                     });
                 }
             }
+            Ok(SessionCommand::ProbeNow) => {}
+            Err(RecvTimeoutError::Timeout) => {
+                if let Ok(Some(status)) = child.try_wait() {
+                    let ok = status.success();
+                    let reason = if ok {
+                        "Сессия завершена".to_string()
+                    } else {
+                        "Соединение разорвано".to_string()
+                    };
+                    disconnect_info = Some((reason, ok));
+                    break;
+                }
+                if reader_eof.load(Ordering::Relaxed) {
+                    let ok = child.try_wait().ok().flatten().map(|s| s.success()).unwrap_or(false);
+                    let reason = if ok {
+                        "Сессия завершена".to_string()
+                    } else {
+                        "Соединение разорвано".to_string()
+                    };
+                    disconnect_info = Some((reason, ok));
+                    break;
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
         }
     }
     let _ = child.kill();
     let _ = child.wait();
+    if let Some((reason, clean_exit)) = disconnect_info {
+        if !cancelled.load(Ordering::Relaxed) {
+            term.write_bytes(format!("\r\n[{}]\r\n", reason).as_bytes());
+            set_conn_state(
+                conn_state,
+                term,
+                cancelled,
+                SessionConnState::Disconnected { reason, clean_exit },
+            );
+        }
+    }
 // === END: [2026-11-30] Завершение дочернего процесса legacy OpenSSH PTY при закрытии сессии ===
 }
+// === END: [2026-11-30] Keepalive и отслеживание обрыва для резервного OpenSSH PTY ===
 // === END: [2026-11-27] Резервный PTY-транспорт через системный OpenSSH с legacy-алгоритмами для Cisco ASA ===
 
 impl Session {
@@ -584,6 +823,7 @@ impl Session {
                             });
                         }
                     }
+                    SessionCommand::ProbeNow => {}
                 }
             }
             let _ = child.kill();
@@ -615,25 +855,25 @@ impl Session {
             last_command: None,
             pending_resize: None,
             has_resized_once: false,
+            conn_state: Arc::new(Mutex::new(SessionConnState::Local)),
+            worker_cancelled: Arc::new(AtomicBool::new(false)),
+            had_connected_once: false,
+            auto_reconnect_attempts: 0,
+            next_reconnect_at: None,
+            auto_reconnect_cancelled: false,
         })
     }
 
-    pub fn new_ssh(profile: Profile, cols: u16, rows: u16) -> Result<Self, Box<dyn std::error::Error>> {
-        let terminal = SharedTerminal::new(cols, rows);
-        let term_clone = terminal.clone();
-        let (tx, rx): (Sender<SessionCommand>, Receiver<SessionCommand>) = unbounded();
-
-// === START: [2026-11-27] Учёт опции hide_host_in_tab_title при формировании заголовка вкладки ===
-        let title = if profile.hide_host_in_tab_title || profile.name == profile.host {
-            profile.name.clone()
-        } else {
-            format!("{} ({})", profile.name, profile.host)
-        };
-// === END: [2026-11-27] Учёт опции hide_host_in_tab_title при формировании заголовка вкладки ===
-        let paste_delay = profile.paste_line_delay_ms;
-        let p_clone = profile.clone();
-
-        // Интерактивный SSH shell
+// === START: [2026-11-30] Фоновый рабочий поток SSH с keepalive, ProbeNow и отслеживанием обрыва ===
+    fn spawn_ssh_worker(
+        p_clone: Profile,
+        term_clone: SharedTerminal,
+        rx: Receiver<SessionCommand>,
+        cols: u16,
+        rows: u16,
+        conn_state: Arc<Mutex<SessionConnState>>,
+        cancelled: Arc<AtomicBool>,
+    ) {
         thread::spawn(move || {
             term_clone.write_bytes(
                 format!(
@@ -643,7 +883,6 @@ impl Session {
                 .as_bytes(),
             );
 
-// === START: [2026-11-27] Переключение на интерактивный OpenSSH PTY при -5 и при необходимости интерактивного ввода пароля/ключа ===
             let sess = match establish_ssh_session(&p_clone) {
                 Ok(s) => s,
                 Err(err) => {
@@ -652,20 +891,45 @@ impl Session {
                         || err.contains("Ошибка авторизации")
                     {
                         term_clone.write_bytes("[Режим совместимости SSH...]\r\n".as_bytes());
-                        run_legacy_openssh_pty(&p_clone, &term_clone, &rx, cols, rows);
+                        run_legacy_openssh_pty(
+                            &p_clone,
+                            &term_clone,
+                            &rx,
+                            cols,
+                            rows,
+                            &conn_state,
+                            &cancelled,
+                        );
                         return;
                     }
-// === END: [2026-11-27] Переключение на интерактивный OpenSSH PTY при -5 и при необходимости интерактивного ввода пароля/ключа ===
                     term_clone.write_bytes(format!("\r\n[{}]\r\n", err).as_bytes());
+                    set_conn_state(
+                        &conn_state,
+                        &term_clone,
+                        &cancelled,
+                        SessionConnState::Disconnected {
+                            reason: err,
+                            clean_exit: false,
+                        },
+                    );
                     return;
                 }
             };
-// === END: [2026-11-27] Вызов резервного PTY-транспорта при ошибке обмена ключами -5 ===
 
             let mut channel = match sess.channel_session() {
                 Ok(c) => c,
                 Err(e) => {
-                    term_clone.write_bytes(format!("\r\n[Ошибка открытия канала: {}]\r\n", e).as_bytes());
+                    let msg = format!("Ошибка открытия канала: {}", e);
+                    term_clone.write_bytes(format!("\r\n[{}]\r\n", msg).as_bytes());
+                    set_conn_state(
+                        &conn_state,
+                        &term_clone,
+                        &cancelled,
+                        SessionConnState::Disconnected {
+                            reason: msg,
+                            clean_exit: false,
+                        },
+                    );
                     return;
                 }
             };
@@ -680,27 +944,57 @@ impl Session {
             }
 
             if let Err(e) = channel.shell() {
-                term_clone.write_bytes(format!("\r\n[Ошибка запуска shell: {}]\r\n", e).as_bytes());
+                let msg = format!("Ошибка запуска shell: {}", e);
+                term_clone.write_bytes(format!("\r\n[{}]\r\n", msg).as_bytes());
+                set_conn_state(
+                    &conn_state,
+                    &term_clone,
+                    &cancelled,
+                    SessionConnState::Disconnected {
+                        reason: msg,
+                        clean_exit: false,
+                    },
+                );
                 return;
             }
 
+            set_conn_state(&conn_state, &term_clone, &cancelled, SessionConnState::Connected);
             sess.set_blocking(false);
+
+            let mut active_ka = global_ssh_keepalive_secs();
+            // want_reply=false: libssh2 не освобождает SSH_MSG_REQUEST_FAILURE, а TCP ACK всё равно проверяет канал
+            sess.set_keepalive(false, active_ka);
+            let mut last_keepalive = Instant::now();
 
             let mut buf = [0u8; 8192];
             let mut idle_polls: u32 = 0;
-// === START: [2026-11-30] Корректное завершение SSH-потока при закрытии вкладки и объединение Resize ===
             'ssh_loop: loop {
+                if cancelled.load(Ordering::Relaxed) {
+                    let _ = channel.close();
+                    break 'ssh_loop;
+                }
                 let mut did_work = false;
+                let mut force_probe = false;
 
                 match channel.read(&mut buf) {
                     Ok(0) => {
                         if channel.eof() {
-                            term_clone.write_bytes("\r\n[Соединение закрыто сервером]\r\n".as_bytes());
+                            if !cancelled.load(Ordering::Relaxed) {
+                                term_clone.write_bytes("\r\n[Соединение закрыто сервером]\r\n".as_bytes());
+                                set_conn_state(
+                                    &conn_state,
+                                    &term_clone,
+                                    &cancelled,
+                                    SessionConnState::Disconnected {
+                                        reason: "Соединение закрыто сервером".to_string(),
+                                        clean_exit: true,
+                                    },
+                                );
+                            }
                             break;
                         }
                     }
                     Ok(n) => {
-// === START: [2026-11-27] Отправка ответов терминала (ESC[6n / ESC[c) обратно в SSH-канал ===
                         let replies = term_clone.write_bytes_with_replies(&buf[..n]);
                         if !replies.is_empty() {
                             let mut offset = 0;
@@ -711,16 +1005,45 @@ impl Session {
                                     Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
                                         thread::sleep(Duration::from_millis(1));
                                     }
-                                    Err(_) => break,
+                                    Err(e) => {
+                                        if !cancelled.load(Ordering::Relaxed) {
+                                            let msg = format!("Ошибка записи SSH: {}", e);
+                                            term_clone.write_bytes(format!("\r\n\x1b[31m[{}]\x1b[0m\r\n", msg).as_bytes());
+                                            set_conn_state(
+                                                &conn_state,
+                                                &term_clone,
+                                                &cancelled,
+                                                SessionConnState::Disconnected {
+                                                    reason: msg,
+                                                    clean_exit: false,
+                                                },
+                                            );
+                                        }
+                                        break 'ssh_loop;
+                                    }
                                 }
                             }
                             let _ = channel.flush();
                         }
-// === END: [2026-11-27] Отправка ответов терминала (ESC[6n / ESC[c) обратно в SSH-канал ===
                         did_work = true;
                     }
                     Err(ref e) if e.kind() == ErrorKind::WouldBlock => {}
-                    Err(_) => break,
+                    Err(e) => {
+                        if !cancelled.load(Ordering::Relaxed) {
+                            let msg = format!("Соединение разорвано: {}", e);
+                            term_clone.write_bytes(format!("\r\n\x1b[31m[{}]\x1b[0m\r\n", msg).as_bytes());
+                            set_conn_state(
+                                &conn_state,
+                                &term_clone,
+                                &cancelled,
+                                SessionConnState::Disconnected {
+                                    reason: msg,
+                                    clean_exit: false,
+                                },
+                            );
+                        }
+                        break;
+                    }
                 }
 
                 let mut latest_resize: Option<(u16, u16)> = None;
@@ -736,7 +1059,22 @@ impl Session {
                                     Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
                                         thread::sleep(Duration::from_millis(1));
                                     }
-                                    Err(_) => break,
+                                    Err(e) => {
+                                        if !cancelled.load(Ordering::Relaxed) {
+                                            let msg = format!("Ошибка записи SSH: {}", e);
+                                            term_clone.write_bytes(format!("\r\n\x1b[31m[{}]\x1b[0m\r\n", msg).as_bytes());
+                                            set_conn_state(
+                                                &conn_state,
+                                                &term_clone,
+                                                &cancelled,
+                                                SessionConnState::Disconnected {
+                                                    reason: msg,
+                                                    clean_exit: false,
+                                                },
+                                            );
+                                        }
+                                        break 'ssh_loop;
+                                    }
                                 }
                             }
                             let _ = channel.flush();
@@ -744,6 +1082,9 @@ impl Session {
                         Ok(SessionCommand::Resize(c, r)) => {
                             did_work = true;
                             latest_resize = Some((c, r));
+                        }
+                        Ok(SessionCommand::ProbeNow) => {
+                            force_probe = true;
                         }
                         Err(TryRecvError::Empty) => break,
                         Err(TryRecvError::Disconnected) => {
@@ -756,6 +1097,53 @@ impl Session {
                     sess.set_blocking(true);
                     let _ = channel.request_pty_size(c as u32, r as u32, None, None);
                     sess.set_blocking(false);
+                }
+
+                let cur_ka = global_ssh_keepalive_secs();
+                if cur_ka != active_ka {
+                    sess.set_keepalive(false, cur_ka);
+                    active_ka = cur_ka;
+                }
+
+                if force_probe {
+                    sess.set_keepalive(false, 2);
+                    let probe_res = sess.keepalive_send();
+                    sess.set_keepalive(false, active_ka);
+                    last_keepalive = Instant::now();
+                    if let Err(e) = probe_res {
+                        if !cancelled.load(Ordering::Relaxed) {
+                            let msg = format!("Соединение потеряно после пробуждения: {}", e);
+                            term_clone.write_bytes(format!("\r\n\x1b[31m[{}]\x1b[0m\r\n", msg).as_bytes());
+                            set_conn_state(
+                                &conn_state,
+                                &term_clone,
+                                &cancelled,
+                                SessionConnState::Disconnected {
+                                    reason: msg,
+                                    clean_exit: false,
+                                },
+                            );
+                        }
+                        break 'ssh_loop;
+                    }
+                } else if active_ka > 0 && last_keepalive.elapsed() >= Duration::from_secs(active_ka as u64) {
+                    last_keepalive = Instant::now();
+                    if let Err(e) = sess.keepalive_send() {
+                        if !cancelled.load(Ordering::Relaxed) {
+                            let msg = format!("Соединение разорвано (keepalive): {}", e);
+                            term_clone.write_bytes(format!("\r\n\x1b[31m[{}]\x1b[0m\r\n", msg).as_bytes());
+                            set_conn_state(
+                                &conn_state,
+                                &term_clone,
+                                &cancelled,
+                                SessionConnState::Disconnected {
+                                    reason: msg,
+                                    clean_exit: false,
+                                },
+                            );
+                        }
+                        break 'ssh_loop;
+                    }
                 }
 
                 if did_work {
@@ -772,8 +1160,34 @@ impl Session {
                     thread::sleep(Duration::from_millis(wait_ms));
                 }
             }
-// === END: [2026-11-30] Корректное завершение SSH-потока при закрытии вкладки и объединение Resize ===
         });
+    }
+// === END: [2026-11-30] Фоновый рабочий поток SSH с keepalive, ProbeNow и отслеживанием обрыва ===
+
+    pub fn new_ssh(profile: Profile, cols: u16, rows: u16) -> Result<Self, Box<dyn std::error::Error>> {
+        let terminal = SharedTerminal::new(cols, rows);
+        let term_clone = terminal.clone();
+        let (tx, rx): (Sender<SessionCommand>, Receiver<SessionCommand>) = unbounded();
+
+// === START: [2026-11-27] Учёт опции hide_host_in_tab_title при формировании заголовка вкладки ===
+        let title = if profile.hide_host_in_tab_title || profile.name == profile.host {
+            profile.name.clone()
+        } else {
+            format!("{} ({})", profile.name, profile.host)
+        };
+// === END: [2026-11-27] Учёт опции hide_host_in_tab_title при формировании заголовка вкладки ===
+        let paste_delay = profile.paste_line_delay_ms;
+        let conn_state = Arc::new(Mutex::new(SessionConnState::Connecting));
+        let worker_cancelled = Arc::new(AtomicBool::new(false));
+        Self::spawn_ssh_worker(
+            profile.clone(),
+            term_clone,
+            rx,
+            cols,
+            rows,
+            conn_state.clone(),
+            worker_cancelled.clone(),
+        );
 
         // Фоновый высокоскоростной поток SFTP
         let (tx_sftp, rx_sftp): (Sender<SftpCommand>, Receiver<SftpCommand>) = unbounded();
@@ -801,6 +1215,9 @@ impl Session {
                     }
                     match establish_ssh_session(&p_sftp) {
                         Ok(s) => {
+// === START: [2026-11-30] Таймаут 15с для фонового SFTP-канала (защита от зависания после сна) ===
+                            s.set_timeout(15_000);
+// === END: [2026-11-30] Таймаут 15с для фонового SFTP-канала (защита от зависания после сна) ===
                             if let Ok(sftp) = s.sftp() {
                                 if let Ok(home_path) = sftp.realpath(Path::new(".")) {
                                     if let Ok(mut st) = sftp_state_bg.lock() {
@@ -1007,6 +1424,12 @@ impl Session {
             last_command: None,
             pending_resize: None,
             has_resized_once: false,
+            conn_state,
+            worker_cancelled,
+            had_connected_once: false,
+            auto_reconnect_attempts: 0,
+            next_reconnect_at: None,
+            auto_reconnect_cancelled: false,
         })
     }
 
@@ -1074,6 +1497,12 @@ impl Session {
             last_command: None,
             pending_resize: None,
             has_resized_once: true,
+            conn_state: Arc::new(Mutex::new(SessionConnState::Local)),
+            worker_cancelled: Arc::new(AtomicBool::new(false)),
+            had_connected_once: false,
+            auto_reconnect_attempts: 0,
+            next_reconnect_at: None,
+            auto_reconnect_cancelled: false,
         }
     }
 
@@ -1131,6 +1560,113 @@ impl Session {
     pub fn is_ssh(&self) -> bool {
         matches!(self.kind, SessionKind::Ssh { .. })
     }
+
+// === START: [2026-11-30] Методы статуса соединения, пробуждения (probe), отмены и in-place авто-реконнекта SSH ===
+    pub fn conn_state(&self) -> SessionConnState {
+        self.conn_state
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or(SessionConnState::Local)
+    }
+
+    pub fn probe_keepalive(&mut self) {
+        if !self.is_ssh() {
+            return;
+        }
+        match self.conn_state() {
+            SessionConnState::Connected => {
+                let _ = self.tx_cmd.send(SessionCommand::ProbeNow);
+            }
+            SessionConnState::Disconnected { clean_exit: false, .. }
+                if self.next_reconnect_at.is_some() =>
+            {
+                self.next_reconnect_at = Some(Instant::now() + Duration::from_secs(1));
+            }
+            _ => {}
+        }
+    }
+
+    pub fn cancel_auto_reconnect(&mut self) {
+        self.auto_reconnect_cancelled = true;
+        self.next_reconnect_at = None;
+    }
+
+    pub fn reconnect_ssh_in_place(&mut self, is_auto: bool) {
+        let profile = match &self.kind {
+            SessionKind::Ssh { profile, .. } => (**profile).clone(),
+            _ => return,
+        };
+        self.worker_cancelled.store(true, Ordering::Relaxed);
+        let (tx, rx): (Sender<SessionCommand>, Receiver<SessionCommand>) = unbounded();
+        self.tx_cmd = tx;
+        let new_state = Arc::new(Mutex::new(SessionConnState::Connecting));
+        let new_cancelled = Arc::new(AtomicBool::new(false));
+        self.conn_state = new_state.clone();
+        self.worker_cancelled = new_cancelled.clone();
+        self.next_reconnect_at = None;
+        if !is_auto {
+            self.auto_reconnect_attempts = 0;
+            self.auto_reconnect_cancelled = false;
+        }
+        self.command_started_at = None;
+        self.input_line_buf.clear();
+
+        self.terminal.write_bytes(
+            format!(
+                "\r\n\x1b[33m--- [Переподключение к {}:{}...] ---\x1b[0m\r\n",
+                profile.host, profile.port
+            )
+            .as_bytes(),
+        );
+        let (rows, cols) = self.terminal.size();
+        Self::spawn_ssh_worker(
+            profile,
+            self.terminal.clone(),
+            rx,
+            cols,
+            rows,
+            new_state,
+            new_cancelled,
+        );
+    }
+
+    pub fn tick_auto_reconnect(&mut self, auto_enabled: bool) {
+        if !self.is_ssh() {
+            return;
+        }
+        match self.conn_state() {
+            SessionConnState::Connected => {
+                self.had_connected_once = true;
+                self.auto_reconnect_attempts = 0;
+                self.next_reconnect_at = None;
+                self.auto_reconnect_cancelled = false;
+            }
+            SessionConnState::Disconnected { clean_exit: false, .. } => {
+                if !auto_enabled
+                    || self.auto_reconnect_cancelled
+                    || (!self.had_connected_once && self.auto_reconnect_attempts == 0)
+                {
+                    self.next_reconnect_at = None;
+                    return;
+                }
+                if let Some(target) = self.next_reconnect_at {
+                    if Instant::now() >= target {
+                        self.auto_reconnect_attempts = self.auto_reconnect_attempts.saturating_add(1);
+                        self.next_reconnect_at = None;
+                        self.reconnect_ssh_in_place(true);
+                    }
+                } else {
+                    let delay = ssh_reconnect_backoff_secs(self.auto_reconnect_attempts);
+                    self.next_reconnect_at = Some(Instant::now() + Duration::from_secs(delay));
+                }
+            }
+            SessionConnState::Disconnected { clean_exit: true, .. } | SessionConnState::Local => {
+                self.next_reconnect_at = None;
+            }
+            SessionConnState::Connecting => {}
+        }
+    }
+// === END: [2026-11-30] Методы статуса соединения, пробуждения (probe), отмены и in-place авто-реконнекта SSH ===
 
 // === START: [2026-11-27] Умный трекинг имени запущенной команды и краткого вывода для уведомления ===
 // === START: [2026-11-27] Сброс scrollback в 0 при вводе с клавиатуры ===
@@ -1507,10 +2043,20 @@ fn send_system_notification(title: &str, body: &str) {
 // === END: [2026-11-27] Нативная отправка уведомлений macOS из .app-бандла (с иконкой приложения) и fallback на osascript ===
 // === END: [2026-11-27] Системное уведомление с подзаголовком команды и кратким выводом ===
 
-// === START: [2026-11-30] Unit-тесты распознавания промпта и ключевых слов ошибок ===
+// === START: [2026-11-30] Unit-тесты распознавания промпта, ключевых слов ошибок и расписания авто-реконнекта ===
 #[cfg(test)]
 mod tests {
-    use super::Session;
+    use super::{ssh_reconnect_backoff_secs, Session};
+
+    #[test]
+    fn ssh_reconnect_backoff_schedule() {
+        assert_eq!(ssh_reconnect_backoff_secs(0), 3);
+        assert_eq!(ssh_reconnect_backoff_secs(1), 6);
+        assert_eq!(ssh_reconnect_backoff_secs(2), 12);
+        assert_eq!(ssh_reconnect_backoff_secs(3), 20);
+        assert_eq!(ssh_reconnect_backoff_secs(4), 30);
+        assert_eq!(ssh_reconnect_backoff_secs(10), 30);
+    }
 
     #[test]
     fn prompt_detection_accepts_shells_and_rejects_noise() {

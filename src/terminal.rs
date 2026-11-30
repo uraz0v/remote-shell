@@ -934,6 +934,16 @@ impl SharedTerminal {
         }
     }
 
+// === START: [2026-11-30] Немедленное пробуждение UI при изменении состояния сессии ===
+    pub fn request_repaint(&self) {
+        if let Ok(ctx_guard) = self.repaint_ctx.try_lock() {
+            if let Some(ctx) = ctx_guard.as_ref() {
+                ctx.request_repaint();
+            }
+        }
+    }
+// === END: [2026-11-30] Немедленное пробуждение UI при изменении состояния сессии ===
+
     pub fn get_or_compute_highlights(
         &self,
         screen: &vt100::Screen,

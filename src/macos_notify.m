@@ -2,9 +2,10 @@
 #import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
 #import <UserNotifications/UserNotifications.h>
-// === START: [2026-11-30] Подключение stdint.h для счётчика изменений NSPasteboard ===
+// === START: [2026-11-30] Подключение stdint.h и stdatomic.h для NSPasteboard и отслеживания пробуждения macOS ===
 #import <stdint.h>
-// === END: [2026-11-30] Подключение stdint.h для счётчика изменений NSPasteboard ===
+#import <stdatomic.h>
+// === END: [2026-11-30] Подключение stdint.h и stdatomic.h для NSPasteboard и отслеживания пробуждения macOS ===
 
 @interface UrazovNotifyDelegate : NSObject <UNUserNotificationCenterDelegate>
 @end
@@ -113,4 +114,30 @@ int64_t urazov_pasteboard_change_count(void) {
     }
 }
 // === END: [2026-11-30] Быстрая O(1) проверка изменений системного буфера обмена macOS ===
+
+// === START: [2026-11-30] Отслеживание пробуждения macOS (NSWorkspaceDidWakeNotification) для проверки SSH-сессий ===
+static _Atomic uint64_t g_wake_count = 0;
+static BOOL g_wake_observer_registered = NO;
+
+void urazov_register_wake_observer(void) {
+    @autoreleasepool {
+        if (g_wake_observer_registered) {
+            return;
+        }
+        g_wake_observer_registered = YES;
+        [[[NSWorkspace sharedWorkspace] notificationCenter]
+            addObserverForName:NSWorkspaceDidWakeNotification
+                        object:nil
+                         queue:nil
+                    usingBlock:^(NSNotification * _Nonnull note) {
+            (void)note;
+            atomic_fetch_add(&g_wake_count, 1);
+        }];
+    }
+}
+
+uint64_t urazov_wake_count(void) {
+    return atomic_load(&g_wake_count);
+}
+// === END: [2026-11-30] Отслеживание пробуждения macOS (NSWorkspaceDidWakeNotification) для проверки SSH-сессий ===
 // === END: [2026-11-27] Нативные уведомления macOS (UNUserNotificationCenter) и установка иконки Dock ===

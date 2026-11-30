@@ -399,6 +399,12 @@ pub struct ProfileStore {
     #[serde(default)]
     pub timestamp_mode: TimestampMode,
 // === END: [2026-11-30] Поле timestamp_mode в ProfileStore ===
+// === START: [2026-11-30] Настройки SSH Keepalive и авто-реконнекта при обрыве (сон/VPN) ===
+    #[serde(default = "default_ssh_keepalive_secs")]
+    pub ssh_keepalive_secs: u32,
+    #[serde(default = "default_true")]
+    pub ssh_auto_reconnect: bool,
+// === END: [2026-11-30] Настройки SSH Keepalive и авто-реконнекта при обрыве (сон/VPN) ===
     #[serde(default)]
     pub saved_tabs: Vec<SavedTab>,
     #[serde(default)]
@@ -613,6 +619,12 @@ fn default_font_family() -> String {
     "Menlo".to_string()
 }
 
+// === START: [2026-11-30] Дефолтный интервал SSH Keepalive (15 сек) ===
+fn default_ssh_keepalive_secs() -> u32 {
+    15
+}
+// === END: [2026-11-30] Дефолтный интервал SSH Keepalive (15 сек) ===
+
 impl Default for ProfileStore {
     fn default() -> Self {
         Self {
@@ -640,6 +652,10 @@ impl Default for ProfileStore {
 // === START: [2026-11-30] Значение по умолчанию timestamp_mode в ProfileStore ===
             timestamp_mode: TimestampMode::default(),
 // === END: [2026-11-30] Значение по умолчанию timestamp_mode в ProfileStore ===
+// === START: [2026-11-30] Значения по умолчанию ssh_keepalive_secs и ssh_auto_reconnect ===
+            ssh_keepalive_secs: default_ssh_keepalive_secs(),
+            ssh_auto_reconnect: true,
+// === END: [2026-11-30] Значения по умолчанию ssh_keepalive_secs и ssh_auto_reconnect ===
             saved_tabs: Vec::new(),
             saved_active_tab: 0,
         }
@@ -721,6 +737,10 @@ impl ProfileStore {
 // === START: [2026-11-30] Значение по умолчанию timestamp_mode в ProfileStore ===
             timestamp_mode: TimestampMode::default(),
 // === END: [2026-11-30] Значение по умолчанию timestamp_mode в ProfileStore ===
+// === START: [2026-11-30] Значения по умолчанию ssh_keepalive_secs и ssh_auto_reconnect ===
+            ssh_keepalive_secs: default_ssh_keepalive_secs(),
+            ssh_auto_reconnect: true,
+// === END: [2026-11-30] Значения по умолчанию ssh_keepalive_secs и ssh_auto_reconnect ===
             saved_tabs: Vec::new(),
             saved_active_tab: 0,
             saved_credentials: Vec::new(),

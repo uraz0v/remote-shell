@@ -15,6 +15,9 @@ use std::sync::Arc;
 unsafe extern "C" {
     fn urazov_request_notification_auth();
     fn urazov_set_dock_icon_rgba(rgba: *const u8, width: i32, height: i32);
+// === START: [2026-11-30] Регистрация наблюдателя пробуждения macOS ===
+    fn urazov_register_wake_observer();
+// === END: [2026-11-30] Регистрация наблюдателя пробуждения macOS ===
 }
 
 fn sdf_rounded_box(px: f32, py: f32, cx: f32, cy: f32, hw: f32, hh: f32, r: f32) -> f32 {
@@ -179,6 +182,9 @@ fn main() -> Result<(), eframe::Error> {
     unsafe {
         urazov_set_dock_icon_rgba(icon.rgba.as_ptr(), icon.width as i32, icon.height as i32);
         urazov_request_notification_auth();
+// === START: [2026-11-30] Инициализация наблюдателя пробуждения macOS ===
+        urazov_register_wake_observer();
+// === END: [2026-11-30] Инициализация наблюдателя пробуждения macOS ===
     }
 
     let viewport = eframe::egui::ViewportBuilder::default()

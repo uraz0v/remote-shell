@@ -4,7 +4,7 @@ use super::rdp_pane::render_rdp_pane;
 use super::tabs::{BroadcastMode, SplitNode};
 // === START: [2026-11-30] Импорт TimestampMode и format_line_timestamp ===
 use crate::profile::{HighlightSettings, Profile, RdpQuality, TimestampMode};
-use crate::session::Session;
+use crate::session::{Session, SessionConnState};
 use crate::terminal::{format_line_timestamp, vt_color_to_egui, ThemePalette};
 // === END: [2026-11-30] Импорт TimestampMode и format_line_timestamp ===
 use eframe::egui::{self, Color32, FontId, Id, Key, Pos2, Rect, RichText, Sense, Stroke, Vec2};
@@ -33,6 +33,8 @@ pub(super) struct PaneRenderCtx<'a> {
     pub focus_pane: &'a mut Option<usize>,
     pub close_pane_idx: &'a mut Option<usize>,
     pub reconnect_pane_idx: &'a mut Option<usize>,
+// === START: [2026-11-30] Поля отмены авто-реконнекта и нажатых клавиш RDP в PaneRenderCtx ===
+    pub cancel_auto_reconnect_idx: &'a mut Option<usize>,
     pub toggle_bcast_idx: &'a mut Option<usize>,
     pub toggle_notify_idx: &'a mut Option<usize>,
     pub split_local_req: &'a mut Option<bool>,
@@ -44,6 +46,8 @@ pub(super) struct PaneRenderCtx<'a> {
     pub pending_paste: &'a mut Option<String>,
     pub rdp_fullscreen: &'a mut bool,
     pub rdp_prev_mods: &'a mut egui::Modifiers,
+    pub rdp_pressed_keys: &'a mut HashSet<Key>,
+// === END: [2026-11-30] Поля отмены авто-реконнекта и нажатых клавиш RDP в PaneRenderCtx ===
 }
 
 pub(super) fn render_split_node(
@@ -142,7 +146,7 @@ fn render_single_pane(
         BroadcastMode::Selected => rcx.broadcast_targets.contains(&rcx.active_pane),
     };
 
-    let term_rect;
+    let mut term_rect;
     if rcx.total_panes > 1 {
         let header_h = 22.0f32;
         let header_rect = Rect::from_min_max(
@@ -190,6 +194,20 @@ fn render_single_pane(
                     } else {
                         Color32::from_rgb(160, 170, 185)
                     };
+// === START: [2026-11-30] Индикатор состояния SSH-соединения в шапке сплит-панели ===
+                    if session.is_ssh() {
+                        let dot_col = match session.conn_state() {
+                            SessionConnState::Connected => Color32::from_rgb(74, 222, 128),
+                            SessionConnState::Connecting => Color32::from_rgb(250, 204, 21),
+                            SessionConnState::Disconnected { clean_exit: false, .. } => {
+                                Color32::from_rgb(248, 113, 113)
+                            }
+                            SessionConnState::Disconnected { clean_exit: true, .. }
+                            | SessionConnState::Local => Color32::from_rgb(156, 163, 175),
+                        };
+                        ui.label(RichText::new("●").size(10.0).color(dot_col));
+                    }
+// === END: [2026-11-30] Индикатор состояния SSH-соединения в шапке сплит-панели ===
                     let lbl = ui.add(
                         egui::Label::new(
                             RichText::new(format!("[{}] {}", pane_idx + 1, session.title))
@@ -251,6 +269,94 @@ fn render_single_pane(
         return;
     }
     session.terminal.set_repaint_ctx(rcx.ctx);
+
+// === START: [2026-11-30] Баннер обрыва SSH-сессии с таймером авто-реконнекта и кнопками ===
+    let ssh_conn_state = if session.is_ssh() {
+        Some(session.conn_state())
+    } else {
+        None
+    };
+    let is_ssh_disconnected = matches!(
+        ssh_conn_state,
+        Some(SessionConnState::Disconnected { .. })
+    );
+    if let Some(SessionConnState::Disconnected { reason, clean_exit }) = &ssh_conn_state {
+        let banner_h = 28.0_f32;
+        if term_rect.height() > banner_h + 24.0 {
+            let banner_rect = Rect::from_min_max(
+                term_rect.min,
+                Pos2::new(term_rect.max.x, term_rect.min.y + banner_h),
+            );
+            term_rect.min.y = banner_rect.max.y + 2.0;
+
+            let (bg_col, border_col, dot_col) = if *clean_exit {
+                (
+                    Color32::from_rgb(30, 36, 46),
+                    Color32::from_rgb(75, 85, 99),
+                    Color32::from_rgb(156, 163, 175),
+                )
+            } else {
+                (
+                    Color32::from_rgb(56, 22, 26),
+                    Color32::from_rgb(220, 68, 68),
+                    Color32::from_rgb(248, 113, 113),
+                )
+            };
+            ui.painter().rect_filled(banner_rect, 3.0, bg_col);
+            ui.painter().rect_stroke(
+                banner_rect,
+                3.0,
+                Stroke::new(1.0_f32, border_col),
+                egui::StrokeKind::Inside,
+            );
+
+            let auto_info = session.next_reconnect_at.map(|at| {
+                let rem = at.saturating_duration_since(std::time::Instant::now()).as_secs();
+                (rem.max(1), session.auto_reconnect_attempts + 1)
+            });
+
+            ui.scope_builder(
+                egui::UiBuilder::new().max_rect(banner_rect.shrink2(Vec2::new(8.0, 2.0))),
+                |ui| {
+                    ui.horizontal(|ui| {
+                        let status_msg = if *clean_exit {
+                            "Соединение закрыто сервером".to_string()
+                        } else {
+                            let short: String = reason.chars().take(65).collect();
+                            format!("Соединение потеряно: {short}")
+                        };
+                        ui.label(
+                            RichText::new(format!("● {status_msg}"))
+                                .color(dot_col)
+                                .small()
+                                .strong(),
+                        );
+                        if let Some((secs, attempt)) = auto_info {
+                            ui.label(
+                                RichText::new(format!("· Авто-реконнект через {secs}с (попытка {attempt})"))
+                                    .color(Color32::from_rgb(250, 204, 21))
+                                    .small(),
+                            );
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button("🔄 Переподключить (Enter)")
+                                .clicked()
+                            {
+                                *rcx.reconnect_pane_idx = Some(pane_idx);
+                            }
+                            if auto_info.is_some()
+                                && ui.small_button("✕ Отмена").clicked()
+                            {
+                                *rcx.cancel_auto_reconnect_idx = Some(pane_idx);
+                            }
+                        });
+                    });
+                },
+            );
+        }
+    }
+// === END: [2026-11-30] Баннер обрыва SSH-сессии с таймером авто-реконнекта и кнопками ===
 
     let font_id = FontId::monospace(rcx.font_size);
     let (char_w, line_h) = ui.fonts_mut(|f| {
@@ -450,7 +556,11 @@ fn render_single_pane(
                         *rcx.pending_paste = Some(text.clone());
                     }
                     egui::Event::Text(text) => {
-                        if !i.modifiers.command && !i.modifiers.ctrl && !i.modifiers.mac_cmd {
+                        if !is_ssh_disconnected
+                            && !i.modifiers.command
+                            && !i.modifiers.ctrl
+                            && !i.modifiers.mac_cmd
+                        {
                             rcx.pending_input.extend_from_slice(text.as_bytes());
                         }
                     }
@@ -460,6 +570,17 @@ fn render_single_pane(
                         modifiers,
                         ..
                     } => {
+                        if is_ssh_disconnected {
+                            if *key == Key::Enter
+                                && !modifiers.ctrl
+                                && !modifiers.alt
+                                && !modifiers.mac_cmd
+                                && !modifiers.command
+                            {
+                                *rcx.reconnect_pane_idx = Some(pane_idx);
+                            }
+                            continue;
+                        }
                         if modifiers.ctrl && !modifiers.mac_cmd {
                             if let Some(ctrl_byte) = key_to_ctrl_byte(*key) {
                                 rcx.pending_input.push(ctrl_byte);

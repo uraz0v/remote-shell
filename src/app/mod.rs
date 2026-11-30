@@ -22,7 +22,25 @@ use eframe::egui::{
     RichText, Stroke, TextStyle, Vec2,
 };
 use std::collections::HashSet;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
+
+// === START: [2026-11-30] Чтение счётчика пробуждений macOS ===
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn urazov_wake_count() -> u64;
+}
+
+fn macos_wake_count() -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe { urazov_wake_count() }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        0
+    }
+}
+// === END: [2026-11-30] Чтение счётчика пробуждений macOS ===
 
 #[derive(PartialEq, Eq)]
 pub enum SettingsTab {
@@ -113,12 +131,23 @@ pub struct SshApp {
     pub selection_start: Option<(usize, usize)>,
     pub selection_end: Option<(usize, usize)>,
     pub is_selecting: bool,
+
+// === START: [2026-11-30] Отслеживание пробуждения macOS и нажатых клавиш RDP ===
+    pub last_wake_count: u64,
+    pub last_wall_time: SystemTime,
+    pub last_mono_time: Instant,
+    pub pending_wake_probe_at: Option<Instant>,
+    pub rdp_pressed_keys: HashSet<egui::Key>,
+// === END: [2026-11-30] Отслеживание пробуждения macOS и нажатых клавиш RDP ===
 }
 
 impl SshApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let store = ProfileStore::load();
         set_global_scrollback(store.scrollback_lines);
+// === START: [2026-11-30] Инициализация глобального интервала SSH Keepalive из настроек ===
+        crate::session::set_global_ssh_keepalive_secs(store.ssh_keepalive_secs);
+// === END: [2026-11-30] Инициализация глобального интервала SSH Keepalive из настроек ===
         let default_user = store.default_username.clone();
         let store_default_cred = store.default_rdp_credential_id.clone();
         let font_family = store.font_family.clone();
@@ -181,6 +210,11 @@ impl SshApp {
             selection_start: None,
             selection_end: None,
             is_selecting: false,
+            last_wake_count: macos_wake_count(),
+            last_wall_time: SystemTime::now(),
+            last_mono_time: Instant::now(),
+            pending_wake_probe_at: None,
+            rdp_pressed_keys: HashSet::new(),
         };
 
         if app.profile_store.restore_tabs_on_startup && !app.profile_store.saved_tabs.is_empty() {
@@ -635,11 +669,37 @@ impl eframe::App for SshApp {
         let ctx = &ui.ctx().clone();
         self.apply_ui_visuals(ctx);
 
+// === START: [2026-11-30] Детект пробуждения после сна и внеочередная проверка SSH-сессий ===
+        let wake_cnt = macos_wake_count();
+        let now_wall = SystemTime::now();
+        let now_mono = Instant::now();
+        let wall_jump = now_wall.duration_since(self.last_wall_time).unwrap_or_default();
+        let mono_jump = now_mono.saturating_duration_since(self.last_mono_time);
+        if wake_cnt != self.last_wake_count || wall_jump > mono_jump + Duration::from_secs(15) {
+            self.pending_wake_probe_at = Some(now_mono + Duration::from_secs(2));
+        }
+        self.last_wake_count = wake_cnt;
+        self.last_wall_time = now_wall;
+        self.last_mono_time = now_mono;
+
+        if let Some(at) = self.pending_wake_probe_at {
+            if now_mono >= at {
+                self.pending_wake_probe_at = None;
+                for tab in &mut self.tabs {
+                    for pane in &mut tab.panes {
+                        pane.probe_keepalive();
+                    }
+                }
+            }
+        }
+// === END: [2026-11-30] Детект пробуждения после сна и внеочередная проверка SSH-сессий ===
+
         let app_focused = ctx.input(|i| i.focused);
         let notify_cfg = self.profile_store.notify_config();
+        let ssh_auto_reconnect = self.profile_store.ssh_auto_reconnect;
         for i in 0..self.tabs.len() {
             let is_active = i == self.active_tab_index;
-            self.tabs[i].poll_all(is_active, app_focused, &notify_cfg);
+            self.tabs[i].poll_all(is_active, app_focused, &notify_cfg, ssh_auto_reconnect);
             for pane in &self.tabs[i].panes {
                 if let Some(rdp) = pane.rdp_ref() {
                     rdp.set_visible(is_active);
@@ -777,6 +837,7 @@ impl eframe::App for SshApp {
                 let mut focus_pane: Option<usize> = None;
                 let mut close_pane_idx: Option<usize> = None;
                 let mut reconnect_pane_idx: Option<usize> = None;
+                let mut cancel_auto_reconnect_idx: Option<usize> = None;
                 let mut toggle_bcast_idx: Option<usize> = None;
                 let mut toggle_notify_idx: Option<usize> = None;
                 let mut pending_input: Vec<u8> = Vec::new();
@@ -806,6 +867,7 @@ impl eframe::App for SshApp {
                     focus_pane: &mut focus_pane,
                     close_pane_idx: &mut close_pane_idx,
                     reconnect_pane_idx: &mut reconnect_pane_idx,
+                    cancel_auto_reconnect_idx: &mut cancel_auto_reconnect_idx,
                     toggle_bcast_idx: &mut toggle_bcast_idx,
                     toggle_notify_idx: &mut toggle_notify_idx,
                     split_local_req: &mut split_local_after,
@@ -817,6 +879,7 @@ impl eframe::App for SshApp {
                     pending_paste: &mut pending_paste,
                     rdp_fullscreen: &mut self.rdp_fullscreen,
                     rdp_prev_mods: &mut self.rdp_prev_mods,
+                    rdp_pressed_keys: &mut self.rdp_pressed_keys,
                 };
 
                 render_split_node(
@@ -868,6 +931,11 @@ impl eframe::App for SshApp {
                 }
                 if let Some(idx) = reconnect_pane_idx {
                     tab.reconnect_pane(idx, Some(ctx.clone()));
+                }
+                if let Some(idx) = cancel_auto_reconnect_idx {
+                    if let Some(p) = tab.panes.get_mut(idx) {
+                        p.cancel_auto_reconnect();
+                    }
                 }
                 if let Some(idx) = toggle_notify_idx {
                     if let Some(p) = tab.panes.get_mut(idx) {
@@ -961,6 +1029,14 @@ impl eframe::App for SshApp {
         };
         if self.config_dirty_since.is_some() {
             repaint_ms = repaint_ms.min(250);
+        }
+        let has_pending_reconnect = self.pending_wake_probe_at.is_some()
+            || self
+                .tabs
+                .iter()
+                .any(|t| t.panes.iter().any(|p| p.next_reconnect_at.is_some()));
+        if has_pending_reconnect {
+            repaint_ms = repaint_ms.min(500);
         }
         ctx.request_repaint_after(Duration::from_millis(repaint_ms));
     }

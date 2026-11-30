@@ -204,6 +204,40 @@ impl SshApp {
                                 }
                                 ui.end_row();
 
+// === START: [2026-11-30] Настройки SSH Keepalive и авто-реконнекта при обрыве (сон / VPN) ===
+                                ui.label("Авто-реконнект SSH:");
+                                if ui
+                                    .checkbox(
+                                        &mut self.profile_store.ssh_auto_reconnect,
+                                        "Автоматически переподключать SSH при обрыве (сон / VPN)",
+                                    )
+                                    .changed()
+                                {
+                                    save_now = true;
+                                }
+                                ui.end_row();
+
+                                ui.label("SSH Keepalive (0 = выкл):");
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(
+                                            &mut self.profile_store.ssh_keepalive_secs,
+                                        )
+                                        .range(0..=120)
+                                        .speed(1.0)
+                                        .suffix(" сек"),
+                                    )
+                                    .on_hover_text("Интервал проверки живого SSH-соединения (защищает от зависания через WireGuard/VPN после сна)")
+                                    .changed()
+                                {
+                                    crate::session::set_global_ssh_keepalive_secs(
+                                        self.profile_store.ssh_keepalive_secs,
+                                    );
+                                    save_dirty = true;
+                                }
+                                ui.end_row();
+// === END: [2026-11-30] Настройки SSH Keepalive и авто-реконнекта при обрыве (сон / VPN) ===
+
                                 ui.label("Строк истории (scrollback):");
                                 if ui
                                     .add(
