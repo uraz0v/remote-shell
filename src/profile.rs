@@ -890,14 +890,19 @@ fn set_private_permissions(path: &std::path::Path) {
     }
 }
 
+// === START: [2026-11-30] Адаптация генерации соли под aes-gcm 0.11 ===
 fn generate_and_save_salt(salt_path: &std::path::Path) -> Vec<u8> {
-    use aes_gcm::{aead::OsRng, Aes256Gcm, KeyInit};
-    let new_salt = Aes256Gcm::generate_key(&mut OsRng).to_vec();
+    use aes_gcm::{
+        aead::{Generate, Key},
+        Aes256Gcm,
+    };
+    let new_salt = Key::<Aes256Gcm>::generate().to_vec();
     if fs::write(salt_path, &new_salt).is_ok() {
         set_private_permissions(salt_path);
     }
     new_salt
 }
+// === END: [2026-11-30] Адаптация генерации соли под aes-gcm 0.11 ===
 
 fn derive_vault_key(dir: &std::path::Path) -> [u8; 32] {
     use sha2::{Digest, Sha256};
@@ -924,6 +929,7 @@ fn derive_vault_key(dir: &std::path::Path) -> [u8; 32] {
     key
 }
 
+// === START: [2026-11-30] Адаптация AES-256-GCM vault.dat под aes-gcm 0.11 (с сохранением формата) ===
 fn load_vault_map() -> std::collections::HashMap<String, String> {
     use aes_gcm::{aead::Aead, Aes256Gcm, KeyInit, Nonce};
     let dir = vault_dir();
@@ -938,8 +944,11 @@ fn load_vault_map() -> std::collections::HashMap<String, String> {
     let Ok(cipher) = Aes256Gcm::new_from_slice(&key) else {
         return std::collections::HashMap::new();
     };
-    let nonce = Nonce::from_slice(&data[..12]);
-    let Ok(plain) = cipher.decrypt(nonce, &data[12..]) else {
+    let Ok(nonce_arr): Result<[u8; 12], _> = data[..12].try_into() else {
+        return std::collections::HashMap::new();
+    };
+    let nonce = Nonce::from(nonce_arr);
+    let Ok(plain) = cipher.decrypt(&nonce, &data[12..]) else {
         return std::collections::HashMap::new();
     };
     serde_json::from_slice(&plain).unwrap_or_default()
@@ -947,8 +956,8 @@ fn load_vault_map() -> std::collections::HashMap<String, String> {
 
 fn save_vault_map(map: &std::collections::HashMap<String, String>) {
     use aes_gcm::{
-        aead::{Aead, AeadCore, OsRng},
-        Aes256Gcm, KeyInit,
+        aead::{Aead, Generate},
+        Aes256Gcm, KeyInit, Nonce,
     };
     let dir = vault_dir();
     let _ = fs::create_dir_all(&dir);
@@ -961,7 +970,7 @@ fn save_vault_map(map: &std::collections::HashMap<String, String>) {
     let Ok(cipher) = Aes256Gcm::new_from_slice(&key) else {
         return;
     };
-    let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+    let nonce = Nonce::generate();
     if let Ok(ct) = cipher.encrypt(&nonce, plain.as_ref()) {
         let mut out = Vec::with_capacity(nonce.len() + ct.len());
         out.extend_from_slice(&nonce);
@@ -974,6 +983,7 @@ fn save_vault_map(map: &std::collections::HashMap<String, String>) {
         }
     }
 }
+// === END: [2026-11-30] Адаптация AES-256-GCM vault.dat под aes-gcm 0.11 (с сохранением формата) ===
 // === END: [2026-11-30] Криптостойкая соль/nonce (OsRng), права 0600 и атомарная запись vault.dat ===
 
 pub fn load_vault_password(key: &str) -> Option<String> {
@@ -995,5 +1005,38 @@ pub fn delete_vault_password(key: &str) {
         save_vault_map(&map);
     }
 }
+
+// === START: [2026-11-30] Unit-тест совместимости формата vault.dat (sha2 0.11 + aes-gcm 0.11) ===
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn vault_aes_gcm_roundtrip_and_format_compat() {
+        use aes_gcm::{aead::Aead, Aes256Gcm, KeyInit, Nonce};
+        use sha2::{Digest, Sha256};
+
+        let mut hasher = Sha256::new();
+        hasher.update(b"urazov-ssh-vault-v1:test-user:/tmp/vault:0123456789abcdef");
+        let digest = hasher.finalize();
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&digest);
+
+        let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
+        let nonce_bytes = [7u8; 12];
+        let nonce = Nonce::from(nonce_bytes);
+        let plain = br#"{"host|22|user":"s3cr3t!"}"#;
+        let ct = cipher.encrypt(&nonce, plain.as_ref()).unwrap();
+
+        let mut stored = Vec::with_capacity(12 + ct.len());
+        stored.extend_from_slice(&nonce_bytes);
+        stored.extend_from_slice(&ct);
+
+        let parsed_nonce: [u8; 12] = stored[..12].try_into().unwrap();
+        let decrypted = cipher
+            .decrypt(&Nonce::from(parsed_nonce), &stored[12..])
+            .unwrap();
+        assert_eq!(decrypted, plain);
+    }
+}
+// === END: [2026-11-30] Unit-тест совместимости формата vault.dat (sha2 0.11 + aes-gcm 0.11) ===
 // === END: [2026-11-27] Зашифрованное локальное хранилище паролей (vault.dat, AES-256-GCM) ===
 // === END: [2026-11-27] Модуль профилей: сохранение состояния окна, дефолтный логин и CRUD профилей ===

@@ -11,13 +11,14 @@ description = "Легковесный кроссплатформенный SSH-�
 egui = "0.29"
 # === END: [2026-11-30] Платформенный выбор графического бэкенда eframe перенесён ниже ===
 
+# === START: [2026-11-30] Обновление vt100, portable-pty, rfd, dirs, aes-gcm и sha2 до актуальных версий ===
 # Полноценный эмулятор терминала (5000+ строк scrollback, 256/TrueColor, alt-screen, DEC псевдографика)
-vt100 = "0.15"
-portable-pty = "0.8"
+vt100 = "0.18"
+portable-pty = "0.9"
 
 # Буфер обмена и нативный диалог выбора файлов (Finder / Explorer)
 arboard = "3.4"
-rfd = "0.15"
+rfd = "0.18"
 
 # SSH и передача файлов SFTP
 ssh2 = { version = "0.9", features = ["openssl-on-win32"] }
@@ -29,9 +30,10 @@ chrono = "0.4"
 # Конфигурация и профили
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-dirs = "5.0"
-aes-gcm = "0.10"
-sha2 = "0.10"
+dirs = "7"
+aes-gcm = "0.11"
+sha2 = "0.11"
+# === END: [2026-11-30] Обновление vt100, portable-pty, rfd, dirs, aes-gcm и sha2 до актуальных версий ===
 
 # === START: [2026-11-27] Актуальные прямые подкрейты IronRDP (единая ветка + USB-проброс RDPEUSB) ===
 ironrdp-core = "0.3"

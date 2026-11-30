@@ -1137,7 +1137,7 @@ impl Session {
     pub fn send_input(&mut self, data: &[u8]) {
         if let Ok(mut p) = self.terminal.parser.lock() {
             if p.screen().scrollback() > 0 {
-                p.set_scrollback(0);
+                p.screen_mut().set_scrollback(0);
             }
         }
 // === END: [2026-11-27] Сброс scrollback в 0 при вводе с клавиатуры ===
@@ -1350,7 +1350,7 @@ fn has_error_keyword(text: &str, keywords_csv: &str) -> bool {
     pub fn send_paste_safe(&self, text: &str) {
         if let Ok(mut p) = self.terminal.parser.lock() {
             if p.screen().scrollback() > 0 {
-                p.set_scrollback(0);
+                p.screen_mut().set_scrollback(0);
             }
         }
         let tx = self.tx_cmd.clone();

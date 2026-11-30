@@ -533,7 +533,7 @@ fn render_single_pane(
                     } else {
                         cur_sb.saturating_sub(lines_delta)
                     };
-                    parser.set_scrollback(new_sb);
+                    parser.screen_mut().set_scrollback(new_sb);
                 }
             }
         }
@@ -546,9 +546,9 @@ fn render_single_pane(
         let is_alt_screen = parser.screen().alternate_screen();
         let scrollback_offset = parser.screen().scrollback();
         if !is_alt_screen {
-            parser.set_scrollback(usize::MAX);
+            parser.screen_mut().set_scrollback(usize::MAX);
             let max_sb = parser.screen().scrollback();
-            parser.set_scrollback(scrollback_offset);
+            parser.screen_mut().set_scrollback(scrollback_offset);
             if max_sb > 0 {
                 sb_info = Some((scrollback_offset, max_sb));
             }
@@ -693,13 +693,13 @@ fn render_single_pane(
                         fg = palette.bg;
                     }
 
-                    // === START: [2026-11-30] Zero-alloc на пустых ячейках (has_contents) ===
+                    // === START: [2026-11-30] Zero-alloc на пустых ячейках (has_contents + &str в vt100 0.18) ===
                     let text = if cell.has_contents() {
                         cell.contents()
                     } else {
-                        String::new()
+                        ""
                     };
-                    // === END: [2026-11-30] Zero-alloc на пустых ячейках (has_contents) ===
+                    // === END: [2026-11-30] Zero-alloc на пустых ячейках (has_contents + &str в vt100 0.18) ===
                     if !text.is_empty() && text != " " {
                         last_non_space_col = Some(c);
                     }
@@ -902,7 +902,7 @@ fn render_single_pane(
                 let new_frac = ((pos.y - track_rect.min.y - thumb_h * 0.5) / travel).clamp(0.0, 1.0);
                 let new_sb = ((1.0 - new_frac) * (max_sb as f32)).round() as usize;
                 if let Ok(mut parser) = session.terminal.parser.lock() {
-                    parser.set_scrollback(new_sb);
+                    parser.screen_mut().set_scrollback(new_sb);
                 }
             }
         }

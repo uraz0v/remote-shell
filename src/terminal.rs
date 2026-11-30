@@ -9,6 +9,9 @@ use egui::Color32;
 use std::borrow::Cow;
 // === END: [2026-11-30] Импорт Cow для zero-alloc нормализации ANSI-последовательностей ===
 use std::collections::{BTreeMap, VecDeque};
+// === START: [2026-11-30] Импорт NonZeroU16 и helper nz_u16 для vt100 0.18 ===
+use std::num::NonZeroU16;
+// === END: [2026-11-30] Импорт NonZeroU16 и helper nz_u16 для vt100 0.18 ===
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -22,6 +25,12 @@ static GLOBAL_SCROLLBACK_LINES: AtomicUsize = AtomicUsize::new(2000);
 pub fn set_global_scrollback(lines: usize) {
     GLOBAL_SCROLLBACK_LINES.store(lines.clamp(200, 10000), Ordering::Relaxed);
 }
+
+// === START: [2026-11-30] Helper nz_u16 для vt100 0.18 ===
+fn nz_u16(v: u16) -> NonZeroU16 {
+    NonZeroU16::new(v.max(1)).unwrap()
+}
+// === END: [2026-11-30] Helper nz_u16 для vt100 0.18 ===
 // === END: [2026-11-27] Настраиваемый лимит scrollback и оптимизация памяти (192 КБ raw_history) ===
 // === END: [2026-11-27] Поддержка Reflow (raw_history до 512КБ) и извлечения истории экрана в SharedTerminal ===
 
@@ -691,9 +700,11 @@ fn process_chunk_tracking_scroll(
 
         let saved_sb = parser.screen().scrollback();
         let prev_row = parser.screen().cursor_position().0;
-        parser.set_scrollback(usize::MAX);
+        parser.screen_mut().set_scrollback(usize::MAX);
         let prev_max_sb = parser.screen().scrollback();
-        parser.set_scrollback(if prev_max_sb > 0 { 1 } else { 0 });
+        parser
+            .screen_mut()
+            .set_scrollback(if prev_max_sb > 0 { 1 } else { 0 });
 
         parser.process(sub);
 
@@ -704,18 +715,18 @@ fn process_chunk_tracking_scroll(
         let scrolled = if prev_max_sb > 0 {
             parser.screen().scrollback().saturating_sub(1)
         } else {
-            parser.set_scrollback(usize::MAX);
+            parser.screen_mut().set_scrollback(usize::MAX);
             parser.screen().scrollback()
         };
 
-        parser.set_scrollback(usize::MAX);
+        parser.screen_mut().set_scrollback(usize::MAX);
         let new_max_sb = parser.screen().scrollback();
         let restore_sb = if saved_sb == 0 {
             0
         } else {
             (saved_sb + scrolled).min(new_max_sb)
         };
-        parser.set_scrollback(restore_sb);
+        parser.screen_mut().set_scrollback(restore_sb);
 
         let prev_base = ts.total_scrolled;
         ts.total_scrolled += scrolled as u64;
@@ -769,7 +780,8 @@ fn mark_command_on_parser(parser: &Parser, ts: &mut LineTimestamps, now_sec: i64
         return false;
     }
     let (cur_row, _) = screen.cursor_position();
-    let (_, cols) = screen.size();
+    let (_, cols_nz) = screen.size();
+    let cols = cols_nz.get();
     let mut cmd_row = cur_row;
     while cmd_row > 0 && screen.row_wrapped(cmd_row - 1) {
         cmd_row -= 1;
@@ -882,7 +894,7 @@ impl SharedTerminal {
     pub fn new(cols: u16, rows: u16) -> Self {
         let sb = GLOBAL_SCROLLBACK_LINES.load(Ordering::Relaxed);
         Self {
-            parser: Arc::new(Mutex::new(Parser::new(rows, cols, sb))),
+            parser: Arc::new(Mutex::new(Parser::new(nz_u16(rows), nz_u16(cols), sb))),
             raw_history: Arc::new(Mutex::new(VecDeque::with_capacity(16 * 1024))),
 // === START: [2026-11-30] Инициализация ansi_norm и timestamps в SharedTerminal::new ===
             ansi_norm: Arc::new(Mutex::new(AnsiNormalizer::default())),
@@ -899,7 +911,7 @@ impl SharedTerminal {
 // === START: [2026-11-30] Лёгкая заглушка SharedTerminal для RDP-вкладок (без лишнего scrollback буфера) ===
     pub fn empty_stub() -> Self {
         Self {
-            parser: Arc::new(Mutex::new(Parser::new(1, 1, 0))),
+            parser: Arc::new(Mutex::new(Parser::new(nz_u16(1), nz_u16(1), 0))),
             raw_history: Arc::new(Mutex::new(VecDeque::new())),
 // === START: [2026-11-30] Инициализация ansi_norm и timestamps в SharedTerminal::empty_stub ===
             ansi_norm: Arc::new(Mutex::new(AnsiNormalizer::default())),
@@ -1151,7 +1163,8 @@ impl SharedTerminal {
             return;
         }
         if let Ok(mut parser) = self.parser.lock() {
-            let (cur_rows, cur_cols) = parser.screen().size();
+            let (cur_rows_nz, cur_cols_nz) = parser.screen().size();
+            let (cur_rows, cur_cols) = (cur_rows_nz.get(), cur_cols_nz.get());
             if cur_rows == rows && cur_cols == cols {
                 return;
             }
@@ -1167,7 +1180,7 @@ impl SharedTerminal {
                 if !history_snapshot.is_empty() {
                     let sb = GLOBAL_SCROLLBACK_LINES.load(Ordering::Relaxed);
 // === START: [2026-11-30] Переигрывание маркеров времени при resize/reflow из raw_history ===
-                    let mut new_parser = Parser::new(rows, cols, sb);
+                    let mut new_parser = Parser::new(nz_u16(rows), nz_u16(cols), sb);
                     let mut new_ts = LineTimestamps::default();
                     let fallback_sec = Local::now().timestamp();
                     replay_history_with_timestamps(
@@ -1185,7 +1198,7 @@ impl SharedTerminal {
 // === END: [2026-11-30] Переигрывание маркеров времени при resize/reflow из raw_history ===
                 }
             }
-            parser.set_size(rows, cols);
+            parser.set_size(nz_u16(rows), nz_u16(cols));
         }
     }
 
@@ -1221,7 +1234,8 @@ impl SharedTerminal {
 
     pub fn size(&self) -> (u16, u16) {
         if let Ok(parser) = self.parser.lock() {
-            parser.screen().size()
+            let (r, c) = parser.screen().size();
+            (r.get(), c.get())
         } else {
             (30, 100)
         }
@@ -1234,7 +1248,8 @@ impl SharedTerminal {
             return Vec::new();
         };
         let screen = parser.screen();
-        let (rows, cols) = screen.size();
+        let (rows_nz, cols_nz) = screen.size();
+        let (rows, cols) = (rows_nz.get(), cols_nz.get());
         let mut lines = Vec::new();
         let mut current = String::new();
         for r in 0..rows {
@@ -1243,7 +1258,7 @@ impl SharedTerminal {
                 if let Some(cell) = screen.cell(r, c) {
 // === START: [2026-11-30] Zero-alloc на пустых ячейках в get_recent_lines и get_selected_text ===
                     if cell.has_contents() {
-                        row_str.push_str(&cell.contents());
+                        row_str.push_str(cell.contents());
                     } else {
                         row_str.push(' ');
                     }
@@ -1275,7 +1290,8 @@ impl SharedTerminal {
             return String::new();
         };
         let screen = parser.screen();
-        let (rows, cols) = screen.size();
+        let (rows_nz, cols_nz) = screen.size();
+        let (rows, cols) = (rows_nz.get(), cols_nz.get());
 
         let (s_pos, e_pos) = if start <= end { (start, end) } else { (end, start) };
         let mut out = String::new();
@@ -1293,7 +1309,7 @@ impl SharedTerminal {
                 if let Some(cell) = screen.cell(r as u16, c as u16) {
 // === START: [2026-11-30] Zero-alloc на пустых ячейках в get_selected_text ===
                     if cell.has_contents() {
-                        line_str.push_str(&cell.contents());
+                        line_str.push_str(cell.contents());
                     } else {
                         line_str.push(' ');
                     }
@@ -1982,7 +1998,7 @@ mod tests {
 
         let (sb_max, cmd_idx) = {
             let mut p = term.parser.lock().unwrap();
-            p.set_scrollback(usize::MAX);
+            p.screen_mut().set_scrollback(usize::MAX);
             let max_sb = p.screen().scrollback();
             let mut found = None;
             for r in 0..16 {
@@ -1990,7 +2006,7 @@ mod tests {
                 for c in 0..80 {
                     if let Some(cell) = p.screen().cell(r, c) {
                         if cell.has_contents() {
-                            line.push_str(&cell.contents());
+                            line.push_str(cell.contents());
                         } else {
                             line.push(' ');
                         }
@@ -2013,7 +2029,7 @@ mod tests {
         term.resize(16, 60);
         let (sb_after_resize, cmd_idx_after) = {
             let mut p = term.parser.lock().unwrap();
-            p.set_scrollback(usize::MAX);
+            p.screen_mut().set_scrollback(usize::MAX);
             let max_sb = p.screen().scrollback();
             let mut found = None;
             for r in 0..16 {
@@ -2021,7 +2037,7 @@ mod tests {
                 for c in 0..60 {
                     if let Some(cell) = p.screen().cell(r, c) {
                         if cell.has_contents() {
-                            line.push_str(&cell.contents());
+                            line.push_str(cell.contents());
                         } else {
                             line.push(' ');
                         }
