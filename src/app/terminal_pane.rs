@@ -484,8 +484,19 @@ fn render_single_pane(
                                     });
                                 }
                             }
-                            Key::Home => rcx.pending_input.extend_from_slice(b"\x1b[H"),
-                            Key::End => rcx.pending_input.extend_from_slice(b"\x1b[F"),
+// === START: [2026-11-30] Поддержка application_cursor для Home/End и клавиша Insert ===
+                            Key::Home => rcx.pending_input.extend_from_slice(if app_cursor {
+                                b"\x1bOH"
+                            } else {
+                                b"\x1b[H"
+                            }),
+                            Key::End => rcx.pending_input.extend_from_slice(if app_cursor {
+                                b"\x1bOF"
+                            } else {
+                                b"\x1b[F"
+                            }),
+                            Key::Insert => rcx.pending_input.extend_from_slice(b"\x1b[2~"),
+// === END: [2026-11-30] Поддержка application_cursor для Home/End и клавиша Insert ===
                             Key::PageUp => rcx.pending_input.extend_from_slice(b"\x1b[5~"),
                             Key::PageDown => rcx.pending_input.extend_from_slice(b"\x1b[6~"),
                             Key::Delete => rcx.pending_input.extend_from_slice(b"\x1b[3~"),

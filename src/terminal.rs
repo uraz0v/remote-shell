@@ -199,103 +199,371 @@ fn trim_raw_history(hist: &mut VecDeque<u8>, max_bytes: usize) {
 // === END: [2026-11-30] Безопасная обрезка raw_history по границам строк и UTF-8 ===
 // === END: [2026-11-27] Кеш семантической подсветки и прямое пробуждение UI из SharedTerminal ===
 
-// === START: [2026-11-30] Потоковый нормализатор CSI-последовательностей (CPL/CNL/HPA/HVP/SCOSC/SCORC) для vt100 0.15 ===
+// === START: [2026-11-30] Потоковый нормализатор ANSI/VT100 (IRM CSI 4h/4l, DEC Graphics, REP, IND/NEL, DECSTR, CPL/CNL/HPA/HVP/SCOSC/SCORC) ===
 const MAX_CSI_PENDING: usize = 24;
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum NormState {
+    #[default]
+    Normal,
+    Esc,
+    EscLParen,
+    Csi,
+    CsiPassthrough,
+    Osc,
+    OscEsc,
+}
+
+fn utf8_char_len(first: u8) -> u8 {
+    match first {
+        0xC0..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF7 => 4,
+        _ => 1,
+    }
+}
+
+fn parse_csi_u16(params: &[u8], default: u16) -> u16 {
+    if params.is_empty() {
+        return default;
+    }
+    std::str::from_utf8(params)
+        .ok()
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(default)
+}
+
+fn csi_params_contain(params: &[u8], needle: &[u8]) -> bool {
+    params.split(|&c| c == b';').any(|p| p == needle)
+}
+
+fn dec_special_graphics(b: u8) -> Option<&'static str> {
+    Some(match b {
+        b'_' => " ",
+        b'`' => "◆",
+        b'a' => "▒",
+        b'f' => "°",
+        b'g' => "±",
+        b'j' => "┘",
+        b'k' => "┐",
+        b'l' => "┌",
+        b'm' => "└",
+        b'n' => "┼",
+        b'o' => "⎺",
+        b'p' => "⎻",
+        b'q' => "─",
+        b'r' => "⎼",
+        b's' => "⎽",
+        b't' => "├",
+        b'u' => "┤",
+        b'v' => "┴",
+        b'w' => "┬",
+        b'x' => "│",
+        b'y' => "≤",
+        b'z' => "≥",
+        b'{' => "π",
+        b'|' => "≠",
+        b'}' => "£",
+        b'~' => "·",
+        _ => return None,
+    })
+}
 
 #[derive(Default)]
 struct AnsiNormalizer {
+    state: NormState,
     pending: Vec<u8>,
+    insert_mode: bool,
+    dec_graphics: bool,
+    last_graphic: [u8; 4],
+    last_graphic_len: u8,
+    utf8_buf: [u8; 4],
+    utf8_buf_len: u8,
+    utf8_expected: u8,
 }
 
 impl AnsiNormalizer {
-    /// Транслирует стандартные CSI-команды, отсутствующие в парсере vt100 0.15
-    /// (например CSI F / CSI E из многострочного прогресса Homebrew), сохраняя буфер между чанками.
+    fn update_last_graphic_from_slice(&mut self, input: &[u8]) {
+        if input.is_empty() {
+            return;
+        }
+        let last = input[input.len() - 1];
+        if last < 0x20 || last == 0x7f {
+            return;
+        }
+        if (0x20..=0x7e).contains(&last) {
+            self.last_graphic[0] = last;
+            self.last_graphic_len = 1;
+            return;
+        }
+        let tail = &input[input.len().saturating_sub(4)..];
+        if let Some(start) = tail.iter().rposition(|&b| (b & 0xC0) != 0x80) {
+            if let Ok(s) = std::str::from_utf8(&tail[start..]) {
+                if let Some(ch) = s.chars().next() {
+                    let mut tmp = [0u8; 4];
+                    let len = ch.encode_utf8(&mut tmp).len();
+                    self.last_graphic[..len].copy_from_slice(&tmp[..len]);
+                    self.last_graphic_len = len as u8;
+                }
+            }
+        }
+    }
+
+    fn emit_normal_byte(&mut self, b: u8, out: &mut Vec<u8>) {
+        if b < 0x20 || b == 0x7f {
+            self.utf8_buf_len = 0;
+            out.push(b);
+        } else if (0x20..=0x7e).contains(&b) {
+            self.utf8_buf_len = 0;
+            if self.dec_graphics {
+                if let Some(s) = dec_special_graphics(b) {
+                    if self.insert_mode {
+                        out.extend_from_slice(b"\x1b[@");
+                    }
+                    let sb = s.as_bytes();
+                    out.extend_from_slice(sb);
+                    let len = sb.len().min(4);
+                    self.last_graphic[..len].copy_from_slice(&sb[..len]);
+                    self.last_graphic_len = len as u8;
+                    return;
+                }
+            }
+            if self.insert_mode {
+                out.extend_from_slice(b"\x1b[@");
+            }
+            out.push(b);
+            self.last_graphic[0] = b;
+            self.last_graphic_len = 1;
+        } else if b >= 0xC0 {
+            if self.insert_mode {
+                out.extend_from_slice(b"\x1b[@");
+            }
+            out.push(b);
+            self.utf8_buf[0] = b;
+            self.utf8_buf_len = 1;
+            self.utf8_expected = utf8_char_len(b);
+        } else {
+            out.push(b);
+            let idx = self.utf8_buf_len as usize;
+            if idx > 0 && idx < 4 {
+                self.utf8_buf[idx] = b;
+                self.utf8_buf_len += 1;
+                if self.utf8_buf_len == self.utf8_expected {
+                    let len = self.utf8_buf_len as usize;
+                    self.last_graphic[..len].copy_from_slice(&self.utf8_buf[..len]);
+                    self.last_graphic_len = self.utf8_buf_len;
+                    self.utf8_buf_len = 0;
+                }
+            }
+        }
+    }
+
+    /// Транслирует стандартные ANSI/DEC последовательности, отсутствующие в парсере vt100 0.15
+    /// (IRM CSI 4h/4l, DEC Special Graphics, REP, IND/NEL, DECSTR, CPL/CNL и др.), сохраняя состояние между чанками.
     fn normalize<'a>(&mut self, input: &'a [u8]) -> Cow<'a, [u8]> {
-        if self.pending.is_empty() && !input.contains(&0x1b) {
+        if self.state == NormState::Normal
+            && !self.insert_mode
+            && !self.dec_graphics
+            && self.utf8_buf_len == 0
+            && !input.contains(&0x1b)
+        {
+            self.update_last_graphic_from_slice(input);
             return Cow::Borrowed(input);
         }
 
-        let mut out = Vec::with_capacity(self.pending.len() + input.len() + 8);
+        let extra = if self.insert_mode { input.len() * 3 } else { 0 };
+        let mut out = Vec::with_capacity(self.pending.len() + input.len() + extra + 8);
         for &b in input {
-            if self.pending.is_empty() {
-                if b == 0x1b {
-                    self.pending.push(0x1b);
-                } else {
-                    out.push(b);
+            match self.state {
+                NormState::Normal => {
+                    if b == 0x1b {
+                        self.state = NormState::Esc;
+                    } else {
+                        self.emit_normal_byte(b, &mut out);
+                    }
                 }
-            } else if self.pending.len() == 1 {
-                if b == b'[' {
-                    self.pending.push(b'[');
-                } else if b == 0x1b {
-                    out.push(0x1b);
-                } else {
-                    out.push(0x1b);
-                    out.push(b);
-                    self.pending.clear();
-                }
-            } else if b.is_ascii_digit() || b == b';' {
-                self.pending.push(b);
-                if self.pending.len() >= MAX_CSI_PENDING {
-                    out.extend_from_slice(&self.pending);
-                    self.pending.clear();
-                }
-            } else {
-                let params = &self.pending[2..];
-                let digits_only = params.iter().all(|c| c.is_ascii_digit());
-                match b {
-                    b'F' if digits_only => {
-                        out.extend_from_slice(b"\x1b[");
-                        out.extend_from_slice(params);
-                        out.extend_from_slice(b"A\r");
+                NormState::Esc => match b {
+                    b'[' => {
                         self.pending.clear();
+                        self.pending.extend_from_slice(b"\x1b[");
+                        self.state = NormState::Csi;
                     }
-                    b'E' if digits_only => {
-                        out.extend_from_slice(b"\x1b[");
-                        out.extend_from_slice(params);
-                        out.extend_from_slice(b"B\r");
-                        self.pending.clear();
+                    b']' => {
+                        out.extend_from_slice(b"\x1b]");
+                        self.state = NormState::Osc;
                     }
-                    b'`' if digits_only => {
-                        out.extend_from_slice(b"\x1b[");
-                        out.extend_from_slice(params);
-                        out.push(b'G');
-                        self.pending.clear();
+                    b'(' => {
+                        self.state = NormState::EscLParen;
                     }
-                    b'a' if digits_only => {
-                        out.extend_from_slice(b"\x1b[");
-                        out.extend_from_slice(params);
-                        out.push(b'C');
-                        self.pending.clear();
+                    b'c' => {
+                        self.insert_mode = false;
+                        self.dec_graphics = false;
+                        self.last_graphic_len = 0;
+                        self.utf8_buf_len = 0;
+                        out.extend_from_slice(b"\x1bc");
+                        self.state = NormState::Normal;
                     }
-                    b'e' if digits_only => {
-                        out.extend_from_slice(b"\x1b[");
-                        out.extend_from_slice(params);
-                        out.push(b'B');
-                        self.pending.clear();
+                    b'D' => {
+                        out.push(b'\n');
+                        self.state = NormState::Normal;
                     }
-                    b'f' => {
-                        out.extend_from_slice(b"\x1b[");
-                        out.extend_from_slice(params);
-                        out.push(b'H');
-                        self.pending.clear();
-                    }
-                    b's' if params.is_empty() => {
-                        out.extend_from_slice(b"\x1b7");
-                        self.pending.clear();
-                    }
-                    b'u' if params.is_empty() => {
-                        out.extend_from_slice(b"\x1b8");
-                        self.pending.clear();
+                    b'E' => {
+                        out.extend_from_slice(b"\r\n");
+                        self.state = NormState::Normal;
                     }
                     0x1b => {
-                        out.extend_from_slice(&self.pending);
-                        self.pending.clear();
-                        self.pending.push(0x1b);
+                        out.push(0x1b);
                     }
                     _ => {
+                        out.push(0x1b);
+                        out.push(b);
+                        self.state = NormState::Normal;
+                    }
+                },
+                NormState::EscLParen => match b {
+                    b'0' => {
+                        self.dec_graphics = true;
+                        self.state = NormState::Normal;
+                    }
+                    b'B' | b'U' | b'A' => {
+                        self.dec_graphics = false;
+                        self.state = NormState::Normal;
+                    }
+                    0x1b => {
+                        out.extend_from_slice(b"\x1b(");
+                        self.state = NormState::Esc;
+                    }
+                    _ => {
+                        out.extend_from_slice(b"\x1b(");
+                        out.push(b);
+                        self.state = NormState::Normal;
+                    }
+                },
+                NormState::Csi => {
+                    if b.is_ascii_digit() || b == b';' || (b == b'!' && self.pending.len() == 2) {
+                        self.pending.push(b);
+                        if self.pending.len() >= MAX_CSI_PENDING {
+                            out.extend_from_slice(&self.pending);
+                            self.pending.clear();
+                            self.state = NormState::CsiPassthrough;
+                        }
+                    } else if b == 0x1b {
+                        out.extend_from_slice(&self.pending);
+                        self.pending.clear();
+                        self.state = NormState::Esc;
+                    } else if !(0x40..=0x7e).contains(&b) {
                         out.extend_from_slice(&self.pending);
                         out.push(b);
                         self.pending.clear();
+                        self.state = NormState::CsiPassthrough;
+                    } else {
+                        let params = &self.pending[2..];
+                        let digits_only = params.iter().all(|c| c.is_ascii_digit());
+                        let has_bang = params.contains(&b'!');
+                        match b {
+                            b'h' if !has_bang && csi_params_contain(params, b"4") => {
+                                self.insert_mode = true;
+                                if params != b"4" {
+                                    out.extend_from_slice(&self.pending);
+                                    out.push(b);
+                                }
+                            }
+                            b'l' if !has_bang && csi_params_contain(params, b"4") => {
+                                self.insert_mode = false;
+                                if params != b"4" {
+                                    out.extend_from_slice(&self.pending);
+                                    out.push(b);
+                                }
+                            }
+                            b'p' if params == b"!" => {
+                                self.insert_mode = false;
+                                self.dec_graphics = false;
+                                self.last_graphic_len = 0;
+                                self.utf8_buf_len = 0;
+                                out.extend_from_slice(b"\x1b[0m\x1b[?25h");
+                            }
+                            b'b' if digits_only => {
+                                if self.last_graphic_len > 0 {
+                                    let rep = parse_csi_u16(params, 1).min(512);
+                                    let glen = self.last_graphic_len as usize;
+                                    for _ in 0..rep {
+                                        if self.insert_mode {
+                                            out.extend_from_slice(b"\x1b[@");
+                                        }
+                                        out.extend_from_slice(&self.last_graphic[..glen]);
+                                    }
+                                }
+                            }
+                            b'F' if digits_only => {
+                                out.extend_from_slice(b"\x1b[");
+                                out.extend_from_slice(params);
+                                out.extend_from_slice(b"A\r");
+                            }
+                            b'E' if digits_only => {
+                                out.extend_from_slice(b"\x1b[");
+                                out.extend_from_slice(params);
+                                out.extend_from_slice(b"B\r");
+                            }
+                            b'`' if digits_only => {
+                                out.extend_from_slice(b"\x1b[");
+                                out.extend_from_slice(params);
+                                out.push(b'G');
+                            }
+                            b'a' if digits_only => {
+                                out.extend_from_slice(b"\x1b[");
+                                out.extend_from_slice(params);
+                                out.push(b'C');
+                            }
+                            b'e' if digits_only => {
+                                out.extend_from_slice(b"\x1b[");
+                                out.extend_from_slice(params);
+                                out.push(b'B');
+                            }
+                            b'f' if !has_bang => {
+                                out.extend_from_slice(b"\x1b[");
+                                out.extend_from_slice(params);
+                                out.push(b'H');
+                            }
+                            b's' if params.is_empty() => {
+                                out.extend_from_slice(b"\x1b7");
+                            }
+                            b'u' if params.is_empty() => {
+                                out.extend_from_slice(b"\x1b8");
+                            }
+                            _ => {
+                                out.extend_from_slice(&self.pending);
+                                out.push(b);
+                            }
+                        }
+                        self.pending.clear();
+                        self.state = NormState::Normal;
+                    }
+                }
+                NormState::CsiPassthrough => {
+                    if b == 0x1b {
+                        self.state = NormState::Esc;
+                    } else {
+                        out.push(b);
+                        if (0x40..=0x7e).contains(&b) || b < 0x20 {
+                            self.state = NormState::Normal;
+                        }
+                    }
+                }
+                NormState::Osc => {
+                    out.push(b);
+                    if b == 0x07 {
+                        self.state = NormState::Normal;
+                    } else if b == 0x1b {
+                        self.state = NormState::OscEsc;
+                    }
+                }
+                NormState::OscEsc => {
+                    out.push(b);
+                    if b == b'\\' {
+                        self.state = NormState::Normal;
+                    } else if b != 0x1b {
+                        self.state = NormState::Osc;
                     }
                 }
             }
@@ -303,7 +571,7 @@ impl AnsiNormalizer {
         Cow::Owned(out)
     }
 }
-// === END: [2026-11-30] Потоковый нормализатор CSI-последовательностей (CPL/CNL/HPA/HVP/SCOSC/SCORC) для vt100 0.15 ===
+// === END: [2026-11-30] Потоковый нормализатор ANSI/VT100 (IRM CSI 4h/4l, DEC Graphics, REP, IND/NEL, DECSTR, CPL/CNL/HPA/HVP/SCOSC/SCORC) ===
 
 // === START: [2026-11-30] Метки даты/времени строк терминала (по Enter и выводу с поддержкой scrollback и reflow) ===
 const TS_OSC_PREFIX: &[u8] = b"\x1b]7770;";
@@ -1770,6 +2038,53 @@ mod tests {
         assert!(stamps_after_resize[cmd_idx_after].is_some_and(|s| s.is_command));
     }
 // === END: [2026-11-30] Unit-тесты меток времени строк (команды, scrollback, reflow и форматирование) ===
+
+// === START: [2026-11-30] Unit-тесты IRM (FreeBSD insert mode), DEC Special Graphics, REP и IND/NEL ===
+    #[test]
+    fn ansi_normalizer_irm_freebsd_insert_mode_and_utf8() {
+        let term = SharedTerminal::new(80, 10);
+        term.write_bytes(b"$ ls /var/log\x1b[8D");
+        // Режим вставки (CSI 4h) + ASCII + кириллица с разрывом чанка + выход (CSI 4l)
+        term.write_bytes(b"\x1b[4h-la ");
+        term.write_bytes("те".as_bytes());
+        term.write_bytes("ст \x1b[4l".as_bytes());
+
+        assert_eq!(term.get_recent_lines(5), vec!["$ ls -la тест /var/log"]);
+
+        // Reflow при ресайзе сохраняет вставленный текст
+        term.resize(10, 60);
+        assert_eq!(term.get_recent_lines(5), vec!["$ ls -la тест /var/log"]);
+
+        // При активном insert_mode управляющие CSI/OSC не получают ESC[@, а DECSTR/RIS сбрасывают режим
+        let mut norm = AnsiNormalizer::default();
+        assert_eq!(
+            norm.normalize(b"\x1b[4h\x1b[32m\x1b[?25h\x1b]0;title\x07ab\x1b[!pcd")
+                .as_ref(),
+            b"\x1b[32m\x1b[?25h\x1b]0;title\x07\x1b[@a\x1b[@b\x1b[0m\x1b[?25hcd"
+        );
+        assert_eq!(
+            norm.normalize(b"\x1b[4hx\x1bcy").as_ref(),
+            b"\x1b[@x\x1bcy"
+        );
+    }
+
+    #[test]
+    fn ansi_normalizer_dec_graphics_rep_and_ind_nel() {
+        let mut norm = AnsiNormalizer::default();
+        assert_eq!(
+            norm.normalize(b"\x1b(0lqqk\x1b(B").as_ref(),
+            "┌──┐".as_bytes()
+        );
+        assert_eq!(norm.normalize(b"=\x1b[4b").as_ref(), b"=====");
+
+        // Zero-alloc быстрый путь без ESC всё равно запоминает last_graphic для последующего REP
+        let borrowed = norm.normalize(b"A");
+        assert!(matches!(borrowed, Cow::Borrowed(b"A")));
+        assert_eq!(norm.normalize(b"\x1b[3b").as_ref(), b"AAA");
+
+        assert_eq!(norm.normalize(b"x\x1bDy\x1bEz").as_ref(), b"x\ny\r\nz");
+    }
+// === END: [2026-11-30] Unit-тесты IRM (FreeBSD insert mode), DEC Special Graphics, REP и IND/NEL ===
 }
 // === END: [2026-11-30] Unit-тесты подсветки, прогресса и безопасной обрезки raw_history ===
 // === END: [2026-11-27] Семантическая подсветка вывода терминала (IPv4, IPv6, MAC, URL, ошибки и статусы) ===
