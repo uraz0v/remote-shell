@@ -7,9 +7,9 @@ authors = ["Antigravity"]
 description = "Легковесный кроссплатформенный SSH-клиент со сплитами, быстрым SFTP в сессии, человеческими хоткеями и поддержкой Cisco ASA"
 
 [dependencies]
-# === START: [2026-11-30] Миграция egui/eframe на 0.37 ===
-egui = "0.37"
-# === END: [2026-11-30] Миграция egui/eframe на 0.37 ===
+# === START: [2026-11-30] Миграция egui/eframe на 0.37 + monochrome_emoji_fonts для значков UI/SFTP ===
+egui = { version = "0.37", features = ["monochrome_emoji_fonts"] }
+# === END: [2026-11-30] Миграция egui/eframe на 0.37 + monochrome_emoji_fonts для значков UI/SFTP ===
 
 # === START: [2026-11-30] Обновление vt100, portable-pty, rfd, dirs, aes-gcm и sha2 до актуальных версий ===
 # Полноценный эмулятор терминала (5000+ строк scrollback, 256/TrueColor, alt-screen, DEC псевдографика)
