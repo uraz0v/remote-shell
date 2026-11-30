@@ -83,7 +83,7 @@ pub(super) fn render_rdp_pane(
         if show_toolbar && !is_fs {
             ui.painter()
                 .rect_filled(toolbar_rect, 0.0, Color32::from_rgb(16, 20, 28));
-            ui.allocate_new_ui(
+            ui.scope_builder(
                 egui::UiBuilder::new().max_rect(toolbar_rect.shrink2(Vec2::new(6.0, 2.0))),
                 |ui| {
                     ui.horizontal(|ui| {
@@ -292,7 +292,7 @@ pub(super) fn render_rdp_pane(
             if needs_auth_form {
                 let mut submit_auth = false;
                 let form_rect = Rect::from_center_size(canvas_rect.center(), Vec2::new(340.0, 190.0));
-                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(form_rect), |ui| {
+                ui.scope_builder(egui::UiBuilder::new().max_rect(form_rect), |ui| {
                     egui::Frame::window(ui.style())
                         .fill(Color32::from_rgb(20, 25, 34))
                         .stroke(Stroke::new(1.0_f32, Color32::from_rgb(56, 189, 248)))
@@ -385,7 +385,7 @@ pub(super) fn render_rdp_pane(
             let interact_id = if is_active {
                 rcx.term_id
             } else {
-                Id::new(("rdp_canvas", pane_idx))
+                Id::unique(("rdp_canvas", pane_idx))
             };
             let response = ui.interact(canvas_rect, interact_id, Sense::click_and_drag());
 
@@ -486,13 +486,13 @@ pub(super) fn render_rdp_pane(
 
         // Плавающий тулбар в полноэкранном режиме (появляется поверх экрана при наведении на верхние 40px)
         if is_fs && show_toolbar {
-            egui::Area::new(Id::new("rdp_fs_toolbar"))
+            egui::Area::new(Id::unique("rdp_fs_toolbar"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(Pos2::new(pane_rect.min.x, pane_rect.min.y))
                 .show(rcx.ctx, |ui| {
-                    egui::Frame::none()
+                    egui::Frame::NONE
                         .fill(Color32::from_rgba_unmultiplied(16, 20, 28, 235))
-                        .inner_margin(egui::Margin::symmetric(8.0, 4.0))
+                        .inner_margin(egui::Margin::symmetric(8, 4))
                         .show(ui, |ui| {
                             ui.set_min_width(pane_rect.width());
                             ui.horizontal(|ui| {

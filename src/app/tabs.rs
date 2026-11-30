@@ -271,15 +271,16 @@ impl Tab {
 // === END: [2026-11-27] Поддержка Split Panes (SplitNode, Tab) и рассылки команд (BroadcastMode) ===
 
 impl SshApp {
-    pub(super) fn render_top_bar(&mut self, ctx: &egui::Context, palette: &crate::terminal::ThemePalette) {
-        egui::TopBottomPanel::top("top_unified_bar")
+    pub(super) fn render_top_bar(&mut self, ui: &mut egui::Ui, palette: &crate::terminal::ThemePalette) {
+        let ctx = &ui.ctx().clone();
+        egui::Panel::top("top_unified_bar")
             .frame(
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(palette.ui_bar_bg)
-                    .inner_margin(egui::Margin::symmetric(8.0, 5.0))
+                    .inner_margin(egui::Margin::symmetric(8, 5))
                     .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(32, 36, 46))),
             )
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
 // === START: [2026-11-27] Плавное перетаскивание вкладок мышью по центрам прямоугольников ===
                     let mut tab_to_close: Option<usize> = None;
@@ -345,7 +346,7 @@ impl SshApp {
                             };
 
                             let tab_resp = ui
-                                .add(egui::SelectableLabel::new(is_active, rich))
+                                .add(egui::Button::selectable(is_active, rich))
                                 .interact(Sense::click_and_drag());
                             let t_rect = tab_resp.rect;
                             tab_rects.push((i, t_rect));
@@ -383,11 +384,11 @@ impl SshApp {
                             tab_resp.context_menu(|ui| {
                                 if ui.button("✏ Переименовать").clicked() {
                                     start_rename = Some(i);
-                                    ui.close_menu();
+                                    ui.close();
                                 }
                                 if ui.button("🔄 Переподключить вкладку").clicked() {
                                     tab_to_reconnect = Some(i);
-                                    ui.close_menu();
+                                    ui.close();
                                 }
                                 let mut notify_val = self.tabs[i].any_notify();
                                 if ui
@@ -399,16 +400,16 @@ impl SshApp {
                                 ui.separator();
                                 if i > 0 && ui.button("◀ Сдвинуть влево (Cmd+Shift+←)").clicked() {
                                     swap_tabs = Some((i, i - 1));
-                                    ui.close_menu();
+                                    ui.close();
                                 }
                                 if i + 1 < num_tabs && ui.button("▶ Сдвинуть вправо (Cmd+Shift+→)").clicked() {
                                     swap_tabs = Some((i, i + 1));
-                                    ui.close_menu();
+                                    ui.close();
                                 }
                                 ui.separator();
                                 if ui.button("❌ Закрыть вкладку").clicked() {
                                     tab_to_close = Some(i);
-                                    ui.close_menu();
+                                    ui.close();
                                 }
                             });
 // === END: [2026-11-27] Полоса прогресса сверху, подчёркивание активности снизу и настройка 🔔 в контекстном меню вкладки ===
@@ -542,7 +543,7 @@ impl SshApp {
                                         .clicked()
                                     {
                                         tab.broadcast_mode = BroadcastMode::Off;
-                                        ui.close_menu();
+                                        ui.close();
                                     }
                                     if ui
                                         .selectable_label(tab.broadcast_mode == BroadcastMode::All, "📡 Во все панели вкладки")
@@ -550,7 +551,7 @@ impl SshApp {
                                     {
                                         tab.broadcast_mode = BroadcastMode::All;
                                         tab.broadcast_targets = (0..tab.panes.len()).collect();
-                                        ui.close_menu();
+                                        ui.close();
                                     }
                                     if ui
                                         .selectable_label(tab.broadcast_mode == BroadcastMode::Selected, "📡 В выбранные панели:")

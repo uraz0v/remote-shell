@@ -90,7 +90,7 @@ pub(super) fn render_split_node(
                 (r1, sr, r2)
             };
 
-            let split_id = Id::new(format!("{}_split", id_prefix));
+            let split_id = Id::unique(format!("{}_split", id_prefix));
             let resp = ui.interact(splitter_rect, split_id, Sense::drag());
             if resp.hovered() || resp.dragged() {
                 rcx.ctx.set_cursor_icon(if *horizontal {
@@ -174,10 +174,14 @@ fn render_single_pane(
         } else {
             Color32::from_rgb(38, 44, 56)
         };
-        ui.painter()
-            .rect_stroke(pane_rect, 0.0, Stroke::new(1.2_f32, border_col));
+        ui.painter().rect_stroke(
+            pane_rect,
+            0.0,
+            Stroke::new(1.2_f32, border_col),
+            egui::StrokeKind::Inside,
+        );
 
-        ui.allocate_new_ui(
+        ui.scope_builder(
             egui::UiBuilder::new().max_rect(header_rect.shrink2(Vec2::new(6.0, 2.0))),
             |ui| {
                 ui.horizontal(|ui| {
@@ -249,7 +253,7 @@ fn render_single_pane(
     session.terminal.set_repaint_ctx(rcx.ctx);
 
     let font_id = FontId::monospace(rcx.font_size);
-    let (char_w, line_h) = ui.fonts(|f| {
+    let (char_w, line_h) = ui.fonts_mut(|f| {
         let glyph_w = f.glyph_width(&font_id, 'W');
         let row_h = f.row_height(&font_id);
         (glyph_w.max(6.0), (row_h * 1.15).max(12.0))
@@ -263,7 +267,7 @@ fn render_single_pane(
     let interact_id = if is_active {
         rcx.term_id
     } else {
-        Id::new(("pane_canvas", pane_idx))
+        Id::unique(("pane_canvas", pane_idx))
     };
     let response = ui.interact(term_rect, interact_id, Sense::click_and_drag());
 
@@ -316,15 +320,15 @@ fn render_single_pane(
             .clicked()
         {
             ctx_copy = true;
-            ui.close_menu();
+            ui.close();
         }
         if ui.button("📥 Вставить (Cmd+V)").clicked() {
             ctx_paste = true;
-            ui.close_menu();
+            ui.close();
         }
         if ui.button("🔄 Переподключить это окно").clicked() {
             ctx_reconnect = true;
-            ui.close_menu();
+            ui.close();
         }
         let mut notify_pane_val = session.notify_on_finish;
         if ui
@@ -336,29 +340,29 @@ fn render_single_pane(
         ui.separator();
         if ui.button("◫ Разделить вправо (SSH / Quick Connect)").clicked() {
             ctx_split_ssh_h = true;
-            ui.close_menu();
+            ui.close();
         }
         if ui.button("⬓ Разделить вниз (SSH / Quick Connect)").clicked() {
             ctx_split_ssh_v = true;
-            ui.close_menu();
+            ui.close();
         }
         if ui.button("◫ Локальный терминал вправо").clicked() {
             ctx_split_loc_h = true;
-            ui.close_menu();
+            ui.close();
         }
         if ui.button("⬓ Локальный терминал вниз").clicked() {
             ctx_split_loc_v = true;
-            ui.close_menu();
+            ui.close();
         }
         if has_prof && ui.button("📄 Дублировать SSH вправо").clicked() {
             ctx_dup_h = true;
-            ui.close_menu();
+            ui.close();
         }
         if rcx.total_panes > 1 {
             ui.separator();
             if ui.button("❌ Закрыть панель").clicked() {
                 ctx_close = true;
-                ui.close_menu();
+                ui.close();
             }
         }
     });
@@ -846,6 +850,7 @@ fn render_single_pane(
                                             0.8_f32,
                                             Color32::from_rgba_unmultiplied(100, 116, 139, 90),
                                         ),
+                                        egui::StrokeKind::Inside,
                                     );
                                 }
                                 let text_y = pill_top + (pill_h - galley.size().y) * 0.5;
@@ -895,7 +900,11 @@ fn render_single_pane(
             Pos2::new(track_rect.max.x - 1.0, thumb_y + thumb_h),
         );
 
-        let sb_resp = ui.interact(track_rect, Id::new(("pane_sb", pane_idx)), Sense::click_and_drag());
+        let sb_resp = ui.interact(
+            track_rect,
+            Id::unique(("pane_sb", pane_idx)),
+            Sense::click_and_drag(),
+        );
         if (sb_resp.clicked() || sb_resp.dragged()) && !rcx.modal_open {
             if let Some(pos) = sb_resp.interact_pointer_pos() {
                 let travel = (track_h - thumb_h).max(1.0);

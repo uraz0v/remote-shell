@@ -189,27 +189,37 @@ fn main() -> Result<(), eframe::Error> {
         .with_icon(Arc::new(icon))
         .with_title("Urazov SSH");
 
-// === START: [2026-11-30] Настройка нативного Metal (wgpu) на macOS с latency=1 и MemoryUsage ===
+// === START: [2026-11-30] Настройка нативного Metal (wgpu) на macOS с latency=1 и MemoryUsage (egui-wgpu 0.37) ===
     #[cfg(target_os = "macos")]
-    let native_options = eframe::NativeOptions {
-        viewport,
-        wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
-            supported_backends: eframe::wgpu::Backends::METAL,
-            present_mode: eframe::wgpu::PresentMode::AutoVsync,
-            desired_maximum_frame_latency: Some(1),
-            power_preference: eframe::wgpu::PowerPreference::LowPower,
-            device_descriptor: Arc::new(|_adapter| eframe::wgpu::DeviceDescriptor {
-                label: Some("urazov-ssh-metal"),
-                required_features: eframe::wgpu::Features::default(),
-                required_limits: eframe::wgpu::Limits {
-                    max_texture_dimension_2d: 8192,
-                    ..eframe::wgpu::Limits::default()
+    let native_options = {
+        let mut create_new =
+            eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+        create_new.instance_descriptor.backends = eframe::wgpu::Backends::METAL;
+        create_new.power_preference = eframe::wgpu::PowerPreference::LowPower;
+        create_new.device_descriptor = Arc::new(|_adapter| eframe::wgpu::DeviceDescriptor {
+            label: Some("urazov-ssh-metal"),
+            required_features: eframe::wgpu::Features::default(),
+            required_limits: eframe::wgpu::Limits {
+                max_texture_dimension_2d: 8192,
+                ..eframe::wgpu::Limits::default()
+            },
+            memory_hints: eframe::wgpu::MemoryHints::MemoryUsage,
+            experimental_features: eframe::wgpu::ExperimentalFeatures::default(),
+            trace: eframe::wgpu::Trace::default(),
+        });
+
+        eframe::NativeOptions {
+            viewport,
+            wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
+                surface: eframe::egui_wgpu::SurfaceConfig {
+                    present_mode: eframe::wgpu::PresentMode::AutoVsync,
+                    desired_maximum_frame_latency: Some(1),
                 },
-                memory_hints: eframe::wgpu::MemoryHints::MemoryUsage,
-            }),
+                wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(create_new),
+                ..Default::default()
+            },
             ..Default::default()
-        },
-        ..Default::default()
+        }
     };
 
     #[cfg(not(target_os = "macos"))]
@@ -217,7 +227,7 @@ fn main() -> Result<(), eframe::Error> {
         viewport,
         ..Default::default()
     };
-// === END: [2026-11-30] Настройка нативного Metal (wgpu) на macOS с latency=1 и MemoryUsage ===
+// === END: [2026-11-30] Настройка нативного Metal (wgpu) на macOS с latency=1 и MemoryUsage (egui-wgpu 0.37) ===
 
     eframe::run_native(
         "Urazov SSH",

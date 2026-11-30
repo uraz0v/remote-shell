@@ -325,9 +325,10 @@ impl SshApp {
 
         for path in candidates {
             if let Ok(bytes) = std::fs::read(path) {
-                fonts
-                    .font_data
-                    .insert("system_mono".to_owned(), FontData::from_owned(bytes));
+                fonts.font_data.insert(
+                    "system_mono".to_owned(),
+                    std::sync::Arc::new(FontData::from_owned(bytes)),
+                );
                 if let Some(family) = fonts.families.get_mut(&FontFamily::Monospace) {
                     family.insert(0, "system_mono".to_owned());
                 }
@@ -373,7 +374,7 @@ impl SshApp {
         ctx.set_visuals(visuals);
 
         let ui_sz = self.profile_store.ui_font_size;
-        let mut style = (*ctx.style()).clone();
+        let mut style = (*ctx.global_style()).clone();
         style.text_styles = [
             (TextStyle::Small, FontId::new((ui_sz - 2.0).max(10.0), FontFamily::Proportional)),
             (TextStyle::Body, FontId::new(ui_sz, FontFamily::Proportional)),
@@ -382,7 +383,7 @@ impl SshApp {
             (TextStyle::Monospace, FontId::new(ui_sz, FontFamily::Monospace)),
         ]
         .into();
-        ctx.set_style(style);
+        ctx.set_global_style(style);
     }
 
     fn sync_window_state(&mut self, ctx: &egui::Context) {
@@ -561,7 +562,7 @@ impl SshApp {
                 }
             } else {
                 let (init_w, init_h, init_scale) = if profile.rdp_auto_resize {
-                    let sr = self.egui_ctx.screen_rect();
+                    let sr = self.egui_ctx.content_rect();
                     let ppp = self.egui_ctx.pixels_per_point();
                     let g = compute_rdp_target_geometry(
                         (sr.width() - 6.0).max(320.0),
@@ -629,7 +630,9 @@ impl eframe::App for SshApp {
     }
 // === END: [2026-11-30] Адаптация App::on_exit под wgpu на macOS и glow на остальных ОС ===
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+// === START: [2026-11-30] Адаптация eframe::App::ui под egui/eframe 0.37 ===
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = &ui.ctx().clone();
         self.apply_ui_visuals(ctx);
 
         let app_focused = ctx.input(|i| i.focused);
@@ -660,14 +663,14 @@ impl eframe::App for SshApp {
         }
 
         let palette = get_theme_palette(self.profile_store.theme);
-        let term_id = Id::new("terminal_canvas");
+        let term_id = Id::unique("terminal_canvas");
         let modal_open = self.show_quick_connect
             || self.show_settings_modal
             || self.editing_profile.is_some()
             || self.renaming_tab_index.is_some()
             || self.show_sftp_mkdir;
 
-        let wants_kb_elsewhere = ctx.wants_keyboard_input()
+        let wants_kb_elsewhere = ctx.egui_wants_keyboard_input()
             && ctx.memory(|m| m.focused()) != Some(term_id);
 
         self.handle_global_shortcuts(ctx, modal_open, wants_kb_elsewhere);
@@ -711,7 +714,7 @@ impl eframe::App for SshApp {
         }
 
         if !self.rdp_fullscreen {
-            self.render_top_bar(ctx, &palette);
+            self.render_top_bar(ui, &palette);
         }
 
         if self.show_quick_connect {
@@ -738,7 +741,10 @@ impl eframe::App for SshApp {
                             .lock()
                             .map(|s| s.cwd.clone())
                             .unwrap_or_else(|_| "/".to_string());
-                        let paths: Vec<_> = dropped_files.into_iter().filter_map(|df| df.path).collect();
+                        let paths: Vec<_> = dropped_files
+                            .into_iter()
+                            .map(|df| df.path().to_path_buf())
+                            .collect();
                         if !paths.is_empty() {
                             session.request_sftp_upload_items(paths, cwd);
                         }
@@ -747,7 +753,7 @@ impl eframe::App for SshApp {
             }
         }
 
-        self.render_sftp_panel(ctx);
+        self.render_sftp_panel(ui);
 
         let font_size = self.profile_store.font_size;
         let mut sel_start = self.selection_start;
@@ -765,8 +771,8 @@ impl eframe::App for SshApp {
         let mut save_rdp_quality_after: Option<(String, RdpQuality)> = None;
 
         if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
-            let frame = egui::Frame::none().fill(palette.bg).inner_margin(4.0);
-            egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
+            let frame = egui::Frame::NONE.fill(palette.bg).inner_margin(4);
+            egui::CentralPanel::default().frame(frame).show(ui, |ui| {
                 let full_rect = ui.available_rect_before_wrap();
                 let mut focus_pane: Option<usize> = None;
                 let mut close_pane_idx: Option<usize> = None;
@@ -884,8 +890,8 @@ impl eframe::App for SshApp {
             self.is_selecting = is_selecting;
         } else {
             egui::CentralPanel::default()
-                .frame(egui::Frame::none().fill(palette.bg))
-                .show(ctx, |ui| {
+                .frame(egui::Frame::NONE.fill(palette.bg))
+                .show(ui, |ui| {
                     ui.vertical_centered(|ui| {
                         ui.add_space(120.0);
                         ui.heading(RichText::new("Нет активных сессий").color(Color32::WHITE));
@@ -927,7 +933,7 @@ impl eframe::App for SshApp {
 
         if let Some((msg, at)) = &self.rdp_notice {
             if at.elapsed() < Duration::from_secs(5) {
-                egui::Area::new(Id::new("rdp_notice_toast"))
+                egui::Area::new(Id::unique("rdp_notice_toast"))
                     .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -16.0))
                     .show(ctx, |ui| {
                         egui::Frame::popup(ui.style())

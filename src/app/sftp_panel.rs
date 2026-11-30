@@ -5,7 +5,8 @@ use chrono::{DateTime, Local};
 use eframe::egui::{self, Color32, FontId, Key, RichText, Sense};
 
 impl SshApp {
-    pub(super) fn render_sftp_panel(&mut self, ctx: &egui::Context) {
+    pub(super) fn render_sftp_panel(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx();
         let Some(tab) = self.tabs.get_mut(self.active_tab_index) else {
             return;
         };
@@ -44,7 +45,7 @@ impl SshApp {
         let width_sig = (cwd.clone(), files.len(), ui_font_bits);
         if width_sig != self.sftp_cached_width_sig || self.sftp_cached_width <= 0.0 {
             let ui_font = FontId::proportional(self.profile_store.ui_font_size);
-            let (max_name_px, fixed_cols_px) = ctx.fonts(|f| {
+            let (max_name_px, fixed_cols_px) = ctx.fonts_mut(|f| {
                 let name_w = files
                     .iter()
                     .filter(|e| e.name != "." && e.name != "..")
@@ -74,7 +75,7 @@ impl SshApp {
                     .x;
                 (name_w, 48.0 + size_w + date_w + perm_w + 32.0 + 34.0)
             });
-            let screen_w = ctx.screen_rect().width();
+            let screen_w = ctx.content_rect().width();
             let max_allowed = (screen_w * 0.65).clamp(460.0, 860.0);
             self.sftp_cached_width = (max_name_px + fixed_cols_px).clamp(420.0, max_allowed);
             self.sftp_cached_width_sig = width_sig;
@@ -82,11 +83,11 @@ impl SshApp {
         let ideal_width = self.sftp_cached_width;
 
         let panel_id = format!("session_sftp_drawer_{}", self.sftp_panel_gen);
-        egui::SidePanel::right(panel_id)
+        egui::Panel::right(panel_id)
             .resizable(true)
-            .default_width(ideal_width)
-            .min_width(380.0)
-            .show(ctx, |ui| {
+            .default_size(ideal_width)
+            .min_size(380.0)
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("SFTP").color(Color32::from_rgb(59, 130, 246)).strong());
                     ui.label(RichText::new(&cwd).monospace().color(Color32::WHITE));

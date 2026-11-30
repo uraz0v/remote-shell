@@ -42,7 +42,7 @@ impl SshApp {
         let mut save_now = false;
         let mut save_dirty = false;
 
-        let max_scroll_h = (ctx.screen_rect().height() - 180.0).max(240.0);
+        let max_scroll_h = (ctx.content_rect().height() - 180.0).max(240.0);
         egui::Window::new("⚙ Настройки и профили")
             .open(&mut open_flag)
             .resizable(true)
