@@ -1285,6 +1285,98 @@ impl SharedTerminal {
 // === END: [2026-11-27] Склейка перенесённых строк (row_wrapped) в get_recent_lines ===
 // === END: [2026-11-27] Реализация Reflow при изменении ширины и сохранения истории экрана ===
 
+// === START: [2026-11-30] Выделение слова по двойному клику, логической строки по тройному и склейка row_wrapped при копировании ===
+    pub fn word_range_at(&self, row: usize, col: usize) -> Option<((usize, usize), (usize, usize))> {
+        let Ok(parser) = self.parser.lock() else {
+            return None;
+        };
+        let screen = parser.screen();
+        let (rows_nz, cols_nz) = screen.size();
+        let (rows, cols) = (rows_nz.get() as usize, cols_nz.get() as usize);
+        if row >= rows || col >= cols {
+            return None;
+        }
+
+        let mut c = col;
+        if let Some(cell) = screen.cell(row as u16, c as u16) {
+            if cell.is_wide_continuation() && c > 0 {
+                c -= 1;
+            }
+        }
+
+        let target = cell_sel_class(screen, row, c);
+        let mut start = (row, c);
+        while let Some((nr, nc)) = step_prev_in_logical_line(screen, cols, start.0, start.1) {
+            if cell_sel_class(screen, nr, nc) == target {
+                start = (nr, nc);
+            } else {
+                break;
+            }
+        }
+
+        let mut end = (row, c);
+        while let Some((nr, nc)) = step_next_in_logical_line(screen, rows, cols, end.0, end.1) {
+            if cell_sel_class(screen, nr, nc) == target {
+                end = (nr, nc);
+            } else {
+                break;
+            }
+        }
+
+        // Клик по пустому пространству справа от текста не должен выделять пустой хвост строки
+        if target == SelCellClass::Space
+            && end.1 == cols - 1
+            && !screen.row_wrapped(end.0 as u16)
+        {
+            return None;
+        }
+
+        if let Some(cell) = screen.cell(end.0 as u16, end.1 as u16) {
+            if cell.is_wide() && end.1 + 1 < cols {
+                end.1 += 1;
+            }
+        }
+        Some((start, end))
+    }
+
+    pub fn logical_line_range_at(&self, row: usize) -> Option<((usize, usize), (usize, usize))> {
+        let Ok(parser) = self.parser.lock() else {
+            return None;
+        };
+        let screen = parser.screen();
+        let (rows_nz, cols_nz) = screen.size();
+        let (rows, cols) = (rows_nz.get() as usize, cols_nz.get() as usize);
+        if row >= rows || cols == 0 {
+            return None;
+        }
+
+        let mut start_r = row;
+        while start_r > 0 && screen.row_wrapped((start_r - 1) as u16) {
+            start_r -= 1;
+        }
+
+        let mut end_r = row;
+        while end_r + 1 < rows && screen.row_wrapped(end_r as u16) {
+            end_r += 1;
+        }
+
+        for r in (start_r..=end_r).rev() {
+            for c in (0..cols).rev() {
+                if let Some(cell) = screen.cell(r as u16, c as u16) {
+                    if cell.has_contents() && cell.contents().chars().any(|ch| !ch.is_whitespace()) {
+                        let end_c = if cell.is_wide() {
+                            (c + 1).min(cols - 1)
+                        } else {
+                            c
+                        };
+                        return Some(((start_r, 0), (r, end_c)));
+                    }
+                }
+            }
+        }
+        None
+    }
+
     pub fn get_selected_text(&self, start: (usize, usize), end: (usize, usize)) -> String {
         let Ok(parser) = self.parser.lock() else {
             return String::new();
@@ -1307,6 +1399,9 @@ impl SharedTerminal {
             let mut line_str = String::new();
             for c in col_start..=col_end {
                 if let Some(cell) = screen.cell(r as u16, c as u16) {
+                    if cell.is_wide_continuation() {
+                        continue;
+                    }
 // === START: [2026-11-30] Zero-alloc на пустых ячейках в get_selected_text ===
                     if cell.has_contents() {
                         line_str.push_str(cell.contents());
@@ -1316,14 +1411,85 @@ impl SharedTerminal {
 // === END: [2026-11-30] Zero-alloc на пустых ячейках в get_selected_text ===
                 }
             }
-            out.push_str(line_str.trim_end());
-            if r < e_pos.0 {
-                out.push('\n');
+            let is_wrapped =
+                screen.row_wrapped(r as u16) && r < e_pos.0 && col_end == cols as usize - 1;
+            if is_wrapped {
+                out.push_str(&line_str);
+            } else {
+                out.push_str(line_str.trim_end());
+                if r < e_pos.0 {
+                    out.push('\n');
+                }
             }
         }
         out
     }
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelCellClass {
+    Word,
+    Space,
+    Punct,
+}
+
+#[inline]
+fn is_terminal_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | ':' | '~' | '@' | '+' | '%')
+}
+
+fn cell_sel_class(screen: &vt100::Screen, r: usize, c: usize) -> SelCellClass {
+    let Some(mut cell) = screen.cell(r as u16, c as u16) else {
+        return SelCellClass::Space;
+    };
+    if cell.is_wide_continuation() && c > 0 {
+        let Some(prev) = screen.cell(r as u16, (c - 1) as u16) else {
+            return SelCellClass::Space;
+        };
+        cell = prev;
+    }
+    if !cell.has_contents() {
+        return SelCellClass::Space;
+    }
+    match cell.contents().chars().next() {
+        None => SelCellClass::Space,
+        Some(ch) if ch.is_whitespace() => SelCellClass::Space,
+        Some(ch) if is_terminal_word_char(ch) => SelCellClass::Word,
+        Some(_) => SelCellClass::Punct,
+    }
+}
+
+fn step_prev_in_logical_line(
+    screen: &vt100::Screen,
+    cols: usize,
+    r: usize,
+    c: usize,
+) -> Option<(usize, usize)> {
+    if c > 0 {
+        Some((r, c - 1))
+    } else if r > 0 && screen.row_wrapped((r - 1) as u16) {
+        Some((r - 1, cols - 1))
+    } else {
+        None
+    }
+}
+
+fn step_next_in_logical_line(
+    screen: &vt100::Screen,
+    rows: usize,
+    cols: usize,
+    r: usize,
+    c: usize,
+) -> Option<(usize, usize)> {
+    if c + 1 < cols {
+        Some((r, c + 1))
+    } else if r + 1 < rows && screen.row_wrapped(r as u16) {
+        Some((r + 1, 0))
+    } else {
+        None
+    }
+}
+// === END: [2026-11-30] Выделение слова по двойному клику, логической строки по тройному и склейка row_wrapped при копировании ===
 // === START: [2026-11-27] Парсер OSC 9;4 и процентов (dnf/apt/curl/rsync) для прогресса на вкладке ===
 fn parse_terminal_progress(bytes: &[u8]) -> Option<Option<f32>> {
     let s = std::str::from_utf8(bytes).ok()?;
@@ -2101,6 +2267,64 @@ mod tests {
         assert_eq!(norm.normalize(b"x\x1bDy\x1bEz").as_ref(), b"x\ny\r\nz");
     }
 // === END: [2026-11-30] Unit-тесты IRM (FreeBSD insert mode), DEC Special Graphics, REP и IND/NEL ===
+
+// === START: [2026-11-30] Unit-тесты выделения слова по двойному клику, строки по тройному и склейки row_wrapped ===
+    #[test]
+    fn word_range_at_handles_terminal_tokens_cyrillic_punct_and_wrap() {
+        let term = SharedTerminal::new(30, 8);
+        // Строка 0: IP, путь, user@host, кириллица, кавычки, key=value
+        term.write_bytes("ssh root@192.168.1.10 /etc/nginx/nginx.conf \"hello\" key=привет".as_bytes());
+        // Находим координаты на экране:
+        // "ssh root@192.168.1.10 /etc/ngi" (30 симв -> перенос)
+        // "nx/nginx.conf \"hello\" key=прив" (30 симв -> перенос)
+        // "ет" (2 симв)
+        let (s_ip, e_ip) = term.word_range_at(0, 10).expect("IP/user@host must select");
+        assert_eq!(term.get_selected_text(s_ip, e_ip), "root@192.168.1.10");
+
+        // Путь разорван мягким переносом между строкой 0 и строкой 1
+        let (s_path, e_path) = term.word_range_at(0, 24).expect("wrapped path must select");
+        assert_eq!(term.get_selected_text(s_path, e_path), "/etc/nginx/nginx.conf");
+
+        // Слово в кавычках (кавычки не входят в слово)
+        let (s_q, e_q) = term.word_range_at(1, 16).expect("quoted word must select");
+        assert_eq!(term.get_selected_text(s_q, e_q), "hello");
+
+        // key=привет: '=' отделяет key от привет
+        let (s_cyr, e_cyr) = term.word_range_at(2, 0).expect("cyrillic wrapped tail must select");
+        assert_eq!(term.get_selected_text(s_cyr, e_cyr), "привет");
+
+        // Пробел между словами выделяется как диапазон пробелов, а пустой хвост справа — None
+        let (s_sp, e_sp) = term.word_range_at(0, 3).expect("space between words");
+        assert_eq!((s_sp, e_sp), ((0, 3), (0, 3)));
+        assert!(term.word_range_at(2, 10).is_none());
+    }
+
+    #[test]
+    fn logical_line_range_at_and_get_selected_text_join_wrapped_lines() {
+        let term = SharedTerminal::new(20, 6);
+        term.write_bytes(b"first short line\r\n");
+        term.write_bytes(b"0123456789abcdefghijKLMNO\r\n");
+        term.write_bytes(b"\r\n");
+
+        // Строка 0: обычная короткая строка
+        let (s0, e0) = term.logical_line_range_at(0).expect("line 0 must select");
+        assert_eq!(term.get_selected_text(s0, e0), "first short line");
+
+        // Строка 1 + 2: мягкий перенос (клик по второй половине логической строки)
+        let (s1, e1) = term.logical_line_range_at(2).expect("wrapped line must select");
+        assert_eq!(s1, (1, 0));
+        assert_eq!(term.get_selected_text(s1, e1), "0123456789abcdefghijKLMNO");
+
+        // Выделение с 0 по 2 строку склеивает 1+2 без лишнего \n, но сохраняет \n после 0
+        assert_eq!(
+            term.get_selected_text((0, 0), (2, 4)),
+            "first short line\n0123456789abcdefghijKLMNO"
+        );
+
+        // Пустая строка 3 -> None
+        assert!(term.logical_line_range_at(3).is_none());
+    }
+// === END: [2026-11-30] Unit-тесты выделения слова по двойному клику, строки по тройному и склейки row_wrapped ===
 }
 // === END: [2026-11-30] Unit-тесты подсветки, прогресса и безопасной обрезки raw_history ===
 // === END: [2026-11-27] Семантическая подсветка вывода терминала (IPv4, IPv6, MAC, URL, ошибки и статусы) ===

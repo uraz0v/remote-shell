@@ -276,6 +276,7 @@ fn render_single_pane(
         rcx.ctx.memory_mut(|m| m.request_focus(rcx.term_id));
     }
 
+// === START: [2026-11-30] Выделение слова по двойному клику и логической строки по тройному клику ===
     if is_active {
         if let Some(pointer_pos) = response.interact_pointer_pos() {
             let rel_x = (pointer_pos.x - term_rect.min.x).max(0.0);
@@ -283,11 +284,29 @@ fn render_single_pane(
             let c = ((rel_x / char_w).floor() as usize).min(cols as usize - 1);
             let r = ((rel_y / line_h).floor() as usize).min(rows as usize - 1);
 
-            if response.drag_started() {
+            if response.triple_clicked() {
+                if let Some((s, e)) = session.terminal.logical_line_range_at(r) {
+                    *rcx.sel_start = Some(s);
+                    *rcx.sel_end = Some(e);
+                } else {
+                    *rcx.sel_start = None;
+                    *rcx.sel_end = None;
+                }
+                *rcx.is_selecting = false;
+            } else if response.double_clicked() {
+                if let Some((s, e)) = session.terminal.word_range_at(r, c) {
+                    *rcx.sel_start = Some(s);
+                    *rcx.sel_end = Some(e);
+                } else {
+                    *rcx.sel_start = None;
+                    *rcx.sel_end = None;
+                }
+                *rcx.is_selecting = false;
+            } else if response.drag_started_by(egui::PointerButton::Primary) {
                 *rcx.sel_start = Some((r, c));
                 *rcx.sel_end = Some((r, c));
                 *rcx.is_selecting = true;
-            } else if response.dragged() && *rcx.is_selecting {
+            } else if response.dragged_by(egui::PointerButton::Primary) && *rcx.is_selecting {
                 *rcx.sel_end = Some((r, c));
             } else if response.clicked() {
                 *rcx.sel_start = None;
@@ -299,6 +318,7 @@ fn render_single_pane(
             *rcx.is_selecting = false;
         }
     }
+// === END: [2026-11-30] Выделение слова по двойному клику и логической строки по тройному клику ===
 
     let mut ctx_copy = false;
     let mut ctx_paste = false;
