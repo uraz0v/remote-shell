@@ -1331,6 +1331,30 @@ impl SharedTerminal {
             return None;
         }
 
+// === START: [2026-11-30] Обрезка хвостовых '.' и ':' на конце слова при двойном клике ===
+        if target == SelCellClass::Word {
+            while end > start {
+                let Some(end_ch) = cell_first_char(screen, end.0, end.1) else {
+                    break;
+                };
+                let Some((pr, pc)) = step_prev_in_logical_line(screen, cols, end.0, end.1) else {
+                    break;
+                };
+                let prev_ch = cell_first_char(screen, pr, pc);
+                let trim = match end_ch {
+                    '.' => !matches!(prev_ch, Some('.' | '/')),
+                    ':' => !matches!(prev_ch, Some(':')),
+                    _ => false,
+                };
+                if trim {
+                    end = (pr, pc);
+                } else {
+                    break;
+                }
+            }
+        }
+// === END: [2026-11-30] Обрезка хвостовых '.' и ':' на конце слова при двойном клике ===
+
         if let Some(cell) = screen.cell(end.0 as u16, end.1 as u16) {
             if cell.is_wide() && end.1 + 1 < cols {
                 end.1 += 1;
@@ -1438,20 +1462,21 @@ fn is_terminal_word_char(ch: char) -> bool {
     ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | ':' | '~' | '@' | '+' | '%')
 }
 
-fn cell_sel_class(screen: &vt100::Screen, r: usize, c: usize) -> SelCellClass {
-    let Some(mut cell) = screen.cell(r as u16, c as u16) else {
-        return SelCellClass::Space;
-    };
+// === START: [2026-11-30] Обрезка хвостовых '.' и ':' на конце слова при двойном клике ===
+fn cell_first_char(screen: &vt100::Screen, r: usize, c: usize) -> Option<char> {
+    let mut cell = screen.cell(r as u16, c as u16)?;
     if cell.is_wide_continuation() && c > 0 {
-        let Some(prev) = screen.cell(r as u16, (c - 1) as u16) else {
-            return SelCellClass::Space;
-        };
-        cell = prev;
+        cell = screen.cell(r as u16, (c - 1) as u16)?;
     }
     if !cell.has_contents() {
-        return SelCellClass::Space;
+        return None;
     }
-    match cell.contents().chars().next() {
+    cell.contents().chars().next()
+}
+// === END: [2026-11-30] Обрезка хвостовых '.' и ':' на конце слова при двойном клике ===
+
+fn cell_sel_class(screen: &vt100::Screen, r: usize, c: usize) -> SelCellClass {
+    match cell_first_char(screen, r, c) {
         None => SelCellClass::Space,
         Some(ch) if ch.is_whitespace() => SelCellClass::Space,
         Some(ch) if is_terminal_word_char(ch) => SelCellClass::Word,
@@ -2324,6 +2349,33 @@ mod tests {
         // Пустая строка 3 -> None
         assert!(term.logical_line_range_at(3).is_none());
     }
+
+// === START: [2026-11-30] Unit-тест обрезки хвостовых '.' и ':' при сохранении IP, IPv6, '..' и '.env' ===
+    #[test]
+    fn word_range_at_trims_trailing_dot_colon_and_keeps_special_tokens() {
+        let term = SharedTerminal::new(100, 4);
+        let line = "is now zsh. Error: 192.168.1.10. 2001:db8:: .. .env Выполнено! Complete!";
+        term.write_bytes(line.as_bytes());
+
+        let select_at_substr = |needle: &str| {
+            let char_col = line
+                .find(needle)
+                .map(|byte_idx| line[..byte_idx].chars().count())
+                .unwrap();
+            let (s, e) = term.word_range_at(0, char_col).expect("must select word");
+            term.get_selected_text(s, e)
+        };
+
+        assert_eq!(select_at_substr("zsh."), "zsh");
+        assert_eq!(select_at_substr("Error:"), "Error");
+        assert_eq!(select_at_substr("192.168.1.10."), "192.168.1.10");
+        assert_eq!(select_at_substr("2001:db8::"), "2001:db8::");
+        assert_eq!(select_at_substr(".."), "..");
+        assert_eq!(select_at_substr(".env"), ".env");
+        assert_eq!(select_at_substr("Выполнено!"), "Выполнено");
+        assert_eq!(select_at_substr("Complete!"), "Complete");
+    }
+// === END: [2026-11-30] Unit-тест обрезки хвостовых '.' и ':' при сохранении IP, IPv6, '..' и '.env' ===
 // === END: [2026-11-30] Unit-тесты выделения слова по двойному клику, строки по тройному и склейки row_wrapped ===
 }
 // === END: [2026-11-30] Unit-тесты подсветки, прогресса и безопасной обрезки raw_history ===
