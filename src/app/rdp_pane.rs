@@ -1,4 +1,5 @@
 // === START: [2026-11-30] Модуль RDP-панели с пропорциональной адаптацией 34"/HiDPI и переключением качества ===
+use super::hotkeys::is_rdp_reserved_app_hotkey;
 use super::terminal_pane::PaneRenderCtx;
 use crate::profile::{
     save_vault_password, vault_key_for_credential, vault_key_for_profile, Profile, ProfileStore,
@@ -475,6 +476,25 @@ pub(super) fn render_rdp_pane(
                 });
                 for ev in events {
                     match ev {
+// === START: [2026-11-30] Обработка Cmd+C/X/V (Copy/Cut/Paste) и трансляция Cmd+<клавиша> -> Ctrl+<клавиша> в RDP ===
+                        egui::Event::Copy => {
+                            rdp.send_ctrl_scancode_tap(
+                                ironrdp_input::Scancode::from_u16(0x2E),
+                                cur_mods.shift,
+                            );
+                        }
+                        egui::Event::Cut => {
+                            rdp.send_ctrl_scancode_tap(
+                                ironrdp_input::Scancode::from_u16(0x2D),
+                                false,
+                            );
+                        }
+                        egui::Event::Paste(txt) => {
+                            rdp.sync_clipboard_and_paste(Some(txt), cur_mods.shift);
+                        }
+                        egui::Event::PasteImage(_) => {
+                            rdp.sync_clipboard_and_paste(None, cur_mods.shift);
+                        }
                         egui::Event::Key {
                             key,
                             physical_key,
@@ -483,6 +503,29 @@ pub(super) fn render_rdp_pane(
                             ..
                         } => {
                             if modifiers.mac_cmd || cur_mods.mac_cmd {
+                                if !pressed {
+                                    continue;
+                                }
+                                let mut eff_mods = modifiers;
+                                eff_mods.mac_cmd = true;
+                                eff_mods.command = true;
+                                eff_mods.shift |= cur_mods.shift;
+                                eff_mods.alt |= cur_mods.alt;
+                                if is_rdp_reserved_app_hotkey(
+                                    rcx.hotkeys,
+                                    key,
+                                    physical_key,
+                                    eff_mods,
+                                    rcx.total_tabs,
+                                ) {
+                                    continue;
+                                }
+                                let eff_key = physical_key.unwrap_or(key);
+                                if eff_key == Key::V {
+                                    rdp.sync_clipboard_and_paste(None, eff_mods.shift);
+                                } else if let Some(sc) = egui_key_to_scancode(eff_key) {
+                                    rdp.send_ctrl_scancode_tap(sc, eff_mods.shift);
+                                }
                                 continue;
                             }
                             if pressed {
@@ -514,6 +557,7 @@ pub(super) fn render_rdp_pane(
                                 }
                             }
                         }
+// === END: [2026-11-30] Обработка Cmd+C/X/V (Copy/Cut/Paste) и трансляция Cmd+<клавиша> -> Ctrl+<клавиша> в RDP ===
                         egui::Event::Text(txt) => {
                             if cur_mods.mac_cmd || cur_mods.ctrl || cur_mods.alt {
                                 continue;

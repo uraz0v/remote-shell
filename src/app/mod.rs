@@ -830,6 +830,7 @@ impl eframe::App for SshApp {
         let mut save_rdp_stretch_after: Option<(String, bool)> = None;
         let mut save_rdp_quality_after: Option<(String, RdpQuality)> = None;
 
+        let total_tabs = self.tabs.len();
         if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
             let frame = egui::Frame::NONE.fill(palette.bg).inner_margin(4);
             egui::CentralPanel::default().frame(frame).show(ui, |ui| {
@@ -861,6 +862,8 @@ impl eframe::App for SshApp {
                     broadcast_mode: tab.broadcast_mode,
                     broadcast_targets: &tab.broadcast_targets,
                     rdp_fs_hotkey_label: &rdp_fs_hotkey_label,
+                    hotkeys: &self.profile_store.hotkeys,
+                    total_tabs,
                     sel_start: &mut sel_start,
                     sel_end: &mut sel_end,
                     is_selecting: &mut is_selecting,

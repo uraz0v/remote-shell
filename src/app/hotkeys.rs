@@ -36,6 +36,14 @@ impl SshApp {
         let hk = &self.profile_store.hotkeys;
         let num_tabs = self.tabs.len();
         let rdp_fs_active = self.rdp_fullscreen;
+// === START: [2026-11-30] Не перехватывать Cmd+C/Event::Copy в активной RDP-сессии ===
+        let active_is_rdp = self
+            .tabs
+            .get(self.active_tab_index)
+            .and_then(|t| t.active_session())
+            .map(|s| s.is_rdp())
+            .unwrap_or(false);
+// === END: [2026-11-30] Не перехватывать Cmd+C/Event::Copy в активной RDP-сессии ===
 
         let actions: Vec<ShortcutAction> = ctx.input(|input| {
             let mut list = Vec::new();
@@ -85,8 +93,9 @@ impl SshApp {
             if hotkey_matches(input, &hk.close_pane_or_tab) && num_tabs > 0 {
                 list.push(ShortcutAction::ClosePaneOrTab);
             }
-            if hotkey_matches(input, &hk.copy_selection)
-                || input.events.iter().any(|e| matches!(e, egui::Event::Copy))
+            if !active_is_rdp
+                && (hotkey_matches(input, &hk.copy_selection)
+                    || input.events.iter().any(|e| matches!(e, egui::Event::Copy)))
             {
                 list.push(ShortcutAction::CopySelection);
             }
@@ -415,4 +424,105 @@ fn hotkey_matches(input: &egui::InputState, hb: &HotkeyBinding) -> bool {
         && input.modifiers.alt == hb.alt
         && input.key_pressed(k)
 }
+
+// === START: [2026-11-30] Динамическая проверка настроенных хоткеев Urazov SSH (исключая copy_selection) для RDP ===
+pub(super) fn is_rdp_reserved_app_hotkey(
+    hk: &crate::profile::HotkeySettings,
+    key: Key,
+    physical_key: Option<Key>,
+    modifiers: egui::Modifiers,
+    num_tabs: usize,
+) -> bool {
+    let cmd_held = if cfg!(target_os = "macos") {
+        modifiers.mac_cmd || modifiers.command
+    } else {
+        modifiers.ctrl
+    };
+
+    if cmd_held && !modifiers.shift && !modifiers.alt {
+        const DIGIT_KEYS: [Key; 9] = [
+            Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5,
+            Key::Num6, Key::Num7, Key::Num8, Key::Num9,
+        ];
+        for (idx, &dk) in DIGIT_KEYS.iter().enumerate() {
+            if idx < num_tabs && (key == dk || physical_key == Some(dk)) {
+                return true;
+            }
+        }
+    }
+
+    let matches_binding = |hb: &HotkeyBinding| -> bool {
+        let Some(k) = str_to_key(&hb.key) else {
+            return false;
+        };
+        cmd_held == hb.cmd
+            && modifiers.shift == hb.shift
+            && modifiers.alt == hb.alt
+            && (key == k || physical_key == Some(k))
+    };
+
+    let font_inc_plus = hk.font_increase.key == "="
+        && matches_binding(&HotkeyBinding::new(
+            hk.font_increase.cmd,
+            hk.font_increase.shift,
+            hk.font_increase.alt,
+            "+",
+        ));
+
+    matches_binding(&hk.new_local_tab)
+        || matches_binding(&hk.quick_connect)
+        || matches_binding(&hk.split_right)
+        || matches_binding(&hk.split_down)
+        || matches_binding(&hk.next_pane)
+        || matches_binding(&hk.prev_pane)
+        || matches_binding(&hk.close_pane_or_tab)
+        || matches_binding(&hk.move_tab_left)
+        || matches_binding(&hk.move_tab_right)
+        || matches_binding(&hk.font_increase)
+        || font_inc_plus
+        || matches_binding(&hk.font_decrease)
+        || matches_binding(&hk.reconnect_pane)
+        || matches_binding(&hk.rdp_fullscreen)
+        || matches_binding(&hk.toggle_broadcast)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_rdp_reserved_app_hotkey;
+    use crate::profile::{HotkeyBinding, HotkeySettings};
+    use eframe::egui::{Key, Modifiers};
+
+    #[test]
+    fn rdp_reserved_hotkey_respects_custom_settings() {
+        let mut hk = HotkeySettings::default();
+        let cmd_mods = Modifiers {
+            mac_cmd: true,
+            command: true,
+            ..Modifiers::NONE
+        };
+        let cmd_shift_mods = Modifiers {
+            mac_cmd: true,
+            command: true,
+            shift: true,
+            ..Modifiers::NONE
+        };
+
+        // По умолчанию Cmd+T, Cmd+1 (при 2 вкладках) зарезервированы за Urazov SSH
+        assert!(is_rdp_reserved_app_hotkey(&hk, Key::T, Some(Key::T), cmd_mods, 2));
+        assert!(is_rdp_reserved_app_hotkey(&hk, Key::Num1, Some(Key::Num1), cmd_mods, 2));
+
+        // Cmd+A, Cmd+V, Cmd+C, Cmd+Z и Cmd+9 (при 2 вкладках) уходят в RDP
+        assert!(!is_rdp_reserved_app_hotkey(&hk, Key::A, Some(Key::A), cmd_mods, 2));
+        assert!(!is_rdp_reserved_app_hotkey(&hk, Key::V, Some(Key::V), cmd_mods, 2));
+        assert!(!is_rdp_reserved_app_hotkey(&hk, Key::C, Some(Key::C), cmd_mods, 2));
+        assert!(!is_rdp_reserved_app_hotkey(&hk, Key::Z, Some(Key::Z), cmd_mods, 2));
+        assert!(!is_rdp_reserved_app_hotkey(&hk, Key::Num9, Some(Key::Num9), cmd_mods, 2));
+
+        // При переназначении new_local_tab на Cmd+Shift+T: Cmd+T освобождается для RDP, а Cmd+Shift+T становится зарезервированным
+        hk.new_local_tab = HotkeyBinding::new(true, true, false, "T");
+        assert!(!is_rdp_reserved_app_hotkey(&hk, Key::T, Some(Key::T), cmd_mods, 2));
+        assert!(is_rdp_reserved_app_hotkey(&hk, Key::T, Some(Key::T), cmd_shift_mods, 2));
+    }
+}
+// === END: [2026-11-30] Динамическая проверка настроенных хоткеев Urazov SSH (исключая copy_selection) для RDP ===
 // === END: [2026-11-30] Модуль горячих клавиш (без клонирования InputState и с изоляцией модалок) ===

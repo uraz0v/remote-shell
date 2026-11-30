@@ -2,11 +2,11 @@
 use super::hotkeys::key_to_ctrl_byte;
 use super::rdp_pane::render_rdp_pane;
 use super::tabs::{BroadcastMode, SplitNode};
-// === START: [2026-11-30] Импорт TimestampMode и format_line_timestamp ===
-use crate::profile::{HighlightSettings, Profile, RdpQuality, TimestampMode};
+// === START: [2026-11-30] Импорт TimestampMode, HotkeySettings и format_line_timestamp ===
+use crate::profile::{HighlightSettings, HotkeySettings, Profile, RdpQuality, TimestampMode};
 use crate::session::{Session, SessionConnState};
 use crate::terminal::{format_line_timestamp, vt_color_to_egui, ThemePalette};
-// === END: [2026-11-30] Импорт TimestampMode и format_line_timestamp ===
+// === END: [2026-11-30] Импорт TimestampMode, HotkeySettings и format_line_timestamp ===
 use eframe::egui::{self, Color32, FontId, Id, Key, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use std::collections::HashSet;
 
@@ -27,6 +27,10 @@ pub(super) struct PaneRenderCtx<'a> {
     pub broadcast_mode: BroadcastMode,
     pub broadcast_targets: &'a HashSet<usize>,
     pub rdp_fs_hotkey_label: &'a str,
+// === START: [2026-11-30] Передача настроенных хоткеев и числа вкладок в RDP-панель ===
+    pub hotkeys: &'a HotkeySettings,
+    pub total_tabs: usize,
+// === END: [2026-11-30] Передача настроенных хоткеев и числа вкладок в RDP-панель ===
     pub sel_start: &'a mut Option<(usize, usize)>,
     pub sel_end: &'a mut Option<(usize, usize)>,
     pub is_selecting: &'a mut bool,

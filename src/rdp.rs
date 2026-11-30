@@ -113,6 +113,12 @@ pub enum RdpCmd {
 // === END: [2026-11-30] Команды Resize с scale_pct и RequestFullFrame для возврата на вкладку ===
     LocalClipboardText(String),
     LocalClipboardImage(Vec<u8>),
+// === START: [2026-11-30] Отложенный Ctrl+V после синхронизации буфера обмена CLIPRDR ===
+    DelayedCtrlV {
+        with_shift: bool,
+        delay_ms: u64,
+    },
+// === END: [2026-11-30] Отложенный Ctrl+V после синхронизации буфера обмена CLIPRDR ===
     CtrlAltDel,
     CtrlShiftEsc,
     Close,
@@ -382,6 +388,98 @@ impl RdpSession {
             InputOp::UnicodeKeyReleased(ch),
         ]);
     }
+
+// === START: [2026-11-30] Атомарная отправка Ctrl+[Shift]+<scancode>, Unicode-вставка и синхронизированная вставка CLIPRDR ===
+    pub fn send_ctrl_scancode_tap(&self, scancode: Scancode, with_shift: bool) {
+        let mut ops = Vec::with_capacity(6);
+        ops.push(InputOp::KeyPressed(Scancode::from_u16(0x1D)));
+        if with_shift {
+            ops.push(InputOp::KeyPressed(Scancode::from_u16(0x2A)));
+        }
+        ops.push(InputOp::KeyPressed(scancode));
+        ops.push(InputOp::KeyReleased(scancode));
+        if with_shift {
+            ops.push(InputOp::KeyReleased(Scancode::from_u16(0x2A)));
+        }
+        ops.push(InputOp::KeyReleased(Scancode::from_u16(0x1D)));
+        self.send_ops(ops);
+    }
+
+    pub fn send_text_unicode(&self, text: &str) {
+        let mut ops = Vec::with_capacity(text.len() * 2);
+        for ch in text.chars() {
+            if ch == '\r' {
+                continue;
+            }
+            if ch == '\n' {
+                let enter = Scancode::from_u16(0x1C);
+                ops.push(InputOp::KeyPressed(enter));
+                ops.push(InputOp::KeyReleased(enter));
+            } else if !ch.is_control() {
+                ops.push(InputOp::UnicodeKeyPressed(ch));
+                ops.push(InputOp::UnicodeKeyReleased(ch));
+            }
+        }
+        if !ops.is_empty() {
+            self.send_ops(ops);
+        }
+    }
+
+    pub fn sync_clipboard_and_paste(&mut self, text: Option<String>, with_shift: bool) {
+        let sc_v = Scancode::from_u16(0x2F);
+        if !self.profile.rdp_clipboard {
+            if let Some(txt) = text {
+                self.send_text_unicode(&txt);
+            } else {
+                self.send_ctrl_scancode_tap(sc_v, with_shift);
+            }
+            return;
+        }
+
+        if let Some(txt) = text {
+            let need_sync = if let Ok(mut st) = self.last_clipboard_state.lock() {
+                if st.0 != txt {
+                    st.0 = txt.clone();
+                    true
+                } else {
+                    false
+                }
+            } else {
+                true
+            };
+            if need_sync {
+                #[cfg(target_os = "macos")]
+                {
+                    self.last_pasteboard_change_count = Self::current_pasteboard_count();
+                }
+                let _ = self.tx.send(RdpCmd::LocalClipboardText(txt));
+                let _ = self.tx.send(RdpCmd::DelayedCtrlV {
+                    with_shift,
+                    delay_ms: 80,
+                });
+            } else {
+                self.send_ctrl_scancode_tap(sc_v, with_shift);
+            }
+            return;
+        }
+
+        #[cfg(target_os = "macos")]
+        let changed = Self::current_pasteboard_count() != self.last_pasteboard_change_count;
+        #[cfg(not(target_os = "macos"))]
+        let changed = false;
+
+        if changed {
+            self.last_clipboard_check = Instant::now() - Duration::from_secs(1);
+            self.tick(true);
+            let _ = self.tx.send(RdpCmd::DelayedCtrlV {
+                with_shift,
+                delay_ms: 120,
+            });
+        } else {
+            self.send_ctrl_scancode_tap(sc_v, with_shift);
+        }
+    }
+// === END: [2026-11-30] Атомарная отправка Ctrl+[Shift]+<scancode>, Unicode-вставка и синхронизированная вставка CLIPRDR ===
 
     pub fn send_ctrl_alt_del(&self) {
         let _ = self.tx.send(RdpCmd::CtrlAltDel);
@@ -1693,9 +1791,33 @@ async fn run_rdp_loop(args: RdpLoopArgs) {
     let mut post_frame_deadline: Option<tokio::time::Instant> = None;
     let mut post_frame_resize_scheduled = false;
     let mut sent_first_frame = false;
+// === START: [2026-11-30] Таймер отложенного Ctrl+V после синхронизации буфера обмена ===
+    let mut pending_paste_deadline: Option<(tokio::time::Instant, bool)> = None;
+// === END: [2026-11-30] Таймер отложенного Ctrl+V после синхронизации буфера обмена ===
 
     loop {
         tokio::select! {
+            _ = async {
+                match pending_paste_deadline {
+                    Some((dl, _)) => tokio::time::sleep_until(dl).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                if let Some((_, with_shift)) = pending_paste_deadline.take() {
+                    let mut ops = Vec::with_capacity(6);
+                    ops.push(InputOp::KeyPressed(Scancode::from_u16(0x1D)));
+                    if with_shift {
+                        ops.push(InputOp::KeyPressed(Scancode::from_u16(0x2A)));
+                    }
+                    ops.push(InputOp::KeyPressed(Scancode::from_u16(0x2F)));
+                    ops.push(InputOp::KeyReleased(Scancode::from_u16(0x2F)));
+                    if with_shift {
+                        ops.push(InputOp::KeyReleased(Scancode::from_u16(0x2A)));
+                    }
+                    ops.push(InputOp::KeyReleased(Scancode::from_u16(0x1D)));
+                    send_fastpath_ops(&mut input_db, &mut active_stage, &mut image, &mut framed_write, ops).await;
+                }
+            }
             _ = async {
                 match post_frame_deadline {
                     Some(dl) => tokio::time::sleep_until(dl).await,
@@ -1971,6 +2093,12 @@ async fn run_rdp_loop(args: RdpLoopArgs) {
                                 let _ = framed_write.write_all(&frame_bytes).await;
                             }
                         }
+                    }
+                    RdpCmd::DelayedCtrlV { with_shift, delay_ms } => {
+                        pending_paste_deadline = Some((
+                            tokio::time::Instant::now() + Duration::from_millis(delay_ms),
+                            with_shift,
+                        ));
                     }
                     RdpCmd::Close => {
                         *status.lock().unwrap() = RdpStatus::Closed;
