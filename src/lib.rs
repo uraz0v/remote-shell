@@ -256,19 +256,22 @@ static ANDROID_ESCAPE_QUEUED: std::sync::atomic::AtomicBool =
 static ANDROID_ESCAPE_FRAME: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-// === START: [2026-12-01] Очередь SFTP-загрузок и флаги правых Alt/Ctrl для Android ===
+// === START: [2026-12-01] Очередь SFTP-загрузок и событий IME экранной клавиатуры Android ===
 #[cfg(target_os = "android")]
 static ANDROID_PENDING_SFTP_UPLOADS: std::sync::Mutex<Vec<std::path::PathBuf>> =
     std::sync::Mutex::new(Vec::new());
 
 #[cfg(target_os = "android")]
-static ANDROID_RIGHT_ALT: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+#[derive(Debug, Clone)]
+pub enum AndroidImeEvent {
+    CommitText(String),
+    Backspace(usize),
+}
 
 #[cfg(target_os = "android")]
-static ANDROID_RIGHT_CTRL: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-// === END: [2026-12-01] Очередь SFTP-загрузок и флаги правых Alt/Ctrl для Android ===
+static ANDROID_IME_EVENTS: std::sync::Mutex<Vec<AndroidImeEvent>> =
+    std::sync::Mutex::new(Vec::new());
+// === END: [2026-12-01] Очередь SFTP-загрузок и событий IME экранной клавиатуры Android ===
 
 #[cfg(target_os = "android")]
 fn wake_android_ui() {
@@ -307,17 +310,48 @@ pub extern "system" fn Java_com_urazov_sshclient_MainActivity_nativeOnEscapeKey<
     wake_android_ui();
 }
 
-// === START: [2026-12-01] JNI-колбэки и методы для SFTP-загрузки, уведомлений, клавиатуры и Alt_R/Ctrl_R ===
+// === START: [2026-12-01] JNI-колбэки и методы для IME экранной клавиатуры, SFTP-загрузки, уведомлений ===
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_urazov_sshclient_MainActivity_nativeOnRightModsChanged<'caller>(
+pub extern "system" fn Java_com_urazov_sshclient_MainActivity_nativeOnImeCommitText<'caller>(
+    mut unowned_env: jni::EnvUnowned<'caller>,
+    _class: jni::objects::JClass<'caller>,
+    text: jni::objects::JString<'caller>,
+) {
+    let outcome = unowned_env.with_env(|env| -> jni::errors::Result<()> {
+        let s = text.try_to_string(env)?;
+        if !s.is_empty() {
+            if let Ok(mut guard) = ANDROID_IME_EVENTS.lock() {
+                guard.push(AndroidImeEvent::CommitText(s));
+            }
+            wake_android_ui();
+        }
+        Ok(())
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_urazov_sshclient_MainActivity_nativeOnImeBackspace<'caller>(
     _unowned_env: jni::EnvUnowned<'caller>,
     _class: jni::objects::JClass<'caller>,
-    right_alt: jni::sys::jboolean,
-    right_ctrl: jni::sys::jboolean,
+    count: jni::sys::jint,
 ) {
-    ANDROID_RIGHT_ALT.store(right_alt, std::sync::atomic::Ordering::SeqCst);
-    ANDROID_RIGHT_CTRL.store(right_ctrl, std::sync::atomic::Ordering::SeqCst);
+    if count > 0 {
+        if let Ok(mut guard) = ANDROID_IME_EVENTS.lock() {
+            guard.push(AndroidImeEvent::Backspace(count as usize));
+        }
+        wake_android_ui();
+    }
+}
+
+#[cfg(target_os = "android")]
+pub fn take_android_ime_events() -> Vec<AndroidImeEvent> {
+    ANDROID_IME_EVENTS
+        .lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default()
 }
 
 #[cfg(target_os = "android")]
@@ -346,16 +380,6 @@ pub extern "system" fn Java_com_urazov_sshclient_MainActivity_nativeOnSftpUpload
         Ok(())
     });
     outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>();
-}
-
-#[cfg(target_os = "android")]
-pub fn android_right_alt_down() -> bool {
-    ANDROID_RIGHT_ALT.load(std::sync::atomic::Ordering::SeqCst)
-}
-
-#[cfg(target_os = "android")]
-pub fn android_right_ctrl_down() -> bool {
-    ANDROID_RIGHT_CTRL.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 #[cfg(target_os = "android")]

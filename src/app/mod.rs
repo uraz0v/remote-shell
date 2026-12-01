@@ -157,6 +157,21 @@ pub struct SshApp {
     pub pending_wake_probe_at: Option<Instant>,
     pub rdp_pressed_keys: HashSet<egui::Key>,
 // === END: [2026-11-30] Отслеживание пробуждения macOS и нажатых клавиш RDP ===
+
+// === START: [2026-12-01] Состояние раскладки EN/RU и зажатых модификаторов для Android raw_input_hook ===
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_ru_layout: bool,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_super_down: bool,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_ctrl_left_down: bool,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_ctrl_right_down: bool,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_alt_down: bool,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_shift_down: bool,
+// === END: [2026-12-01] Состояние раскладки EN/RU и зажатых модификаторов для Android raw_input_hook ===
 }
 
 impl SshApp {
@@ -253,6 +268,12 @@ impl SshApp {
             last_mono_time: Instant::now(),
             pending_wake_probe_at: None,
             rdp_pressed_keys: HashSet::new(),
+            android_ru_layout: false,
+            android_super_down: false,
+            android_ctrl_left_down: false,
+            android_ctrl_right_down: false,
+            android_alt_down: false,
+            android_shift_down: false,
         };
 
         if app.profile_store.restore_tabs_on_startup && !app.profile_store.saved_tabs.is_empty() {
@@ -705,6 +726,241 @@ impl SshApp {
 }
 
 impl eframe::App for SshApp {
+// === START: [2026-12-01] Перехват и нормализация ввода Android (IME, Cmd+Space EN/RU, Esc в полях, F1-F12) ===
+    #[cfg(target_os = "android")]
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        use crate::profile::{AndroidFKeyModifier, PrimaryHotkeyModifier};
+        use eframe::egui::{Event, Key, Modifiers};
+
+        if !raw_input.focused {
+            self.android_super_down = false;
+            self.android_ctrl_left_down = false;
+            self.android_ctrl_right_down = false;
+            self.android_alt_down = false;
+            self.android_shift_down = false;
+        }
+
+        let is_text_modal = self.show_quick_connect
+            || self.show_settings_modal
+            || self.editing_profile.is_some()
+            || self.renaming_tab_index.is_some()
+            || self.show_sftp_mkdir
+            || self.key_paste_target.is_some()
+            || ctx.egui_wants_keyboard_input();
+        let primary_mod = self.profile_store.hotkeys.primary_modifier;
+        let fkey_mod = self.profile_store.hotkeys.android_fkey_modifier;
+
+        let orig = std::mem::take(&mut raw_input.events);
+        let mut out = Vec::with_capacity(orig.len() + 8);
+        let mut suppress_next_text = false;
+        let mut replace_next_text: Option<String> = None;
+
+        for ev in orig {
+            if !matches!(ev, Event::Text(_)) {
+                if let Some(rep) = replace_next_text.take() {
+                    out.push(Event::Text(rep));
+                }
+            }
+            match ev {
+                Event::Key {
+                    mut key,
+                    mut physical_key,
+                    pressed,
+                    repeat,
+                    mut modifiers,
+                } => {
+                    suppress_next_text = false;
+                    replace_next_text = None;
+
+                    let phys = physical_key.unwrap_or(key);
+                    match phys {
+                        Key::SuperLeft | Key::SuperRight => self.android_super_down = pressed,
+                        Key::ControlLeft => self.android_ctrl_left_down = pressed,
+                        Key::ControlRight => self.android_ctrl_right_down = pressed,
+                        Key::AltLeft | Key::AltRight => self.android_alt_down = pressed,
+                        Key::ShiftLeft | Key::ShiftRight => self.android_shift_down = pressed,
+                        _ => {}
+                    }
+
+                    let super_now = self.android_super_down || modifiers.mac_cmd;
+                    let ctrl_now =
+                        self.android_ctrl_left_down || self.android_ctrl_right_down || modifiers.ctrl;
+                    let ctrl_right_now = self.android_ctrl_right_down;
+                    let alt_now = self.android_alt_down || modifiers.alt;
+                    let shift_now = self.android_shift_down || modifiers.shift;
+
+                    // 1. Command (Super) + Пробел -> переключение раскладки EN <-> RU
+                    if phys == Key::Space && super_now && !ctrl_now && !alt_now {
+                        if pressed && !repeat {
+                            self.android_ru_layout = !self.android_ru_layout;
+                        }
+                        suppress_next_text = pressed;
+                        continue;
+                    }
+
+                    // 2. Клавиша esc/Backquote без Shift/Ctrl/Alt/Super в текстовых полях/модалках -> Esc без символа ` / ё
+                    if (phys == Key::Backtick || key == Key::Backtick)
+                        && is_text_modal
+                        && !shift_now
+                        && !ctrl_now
+                        && !alt_now
+                        && !super_now
+                    {
+                        key = Key::Escape;
+                        physical_key = Some(Key::Escape);
+                        suppress_next_text = pressed;
+                        out.push(Event::Key {
+                            key,
+                            physical_key,
+                            pressed,
+                            repeat,
+                            modifiers: Modifiers::NONE,
+                        });
+                        continue;
+                    }
+
+                    // 3. F1-F12 по выбранному модификатору (по умолчанию Command + 1..0/-/=)
+                    let fkey_trigger = match fkey_mod {
+                        AndroidFKeyModifier::Command => {
+                            primary_mod != PrimaryHotkeyModifier::Command
+                                && super_now
+                                && !ctrl_now
+                                && !alt_now
+                        }
+                        AndroidFKeyModifier::Alt => {
+                            primary_mod != PrimaryHotkeyModifier::Alt
+                                && alt_now
+                                && !ctrl_now
+                                && !super_now
+                        }
+                        AndroidFKeyModifier::CtrlAlt => alt_now && ctrl_now && !super_now,
+                        AndroidFKeyModifier::RightCtrl => {
+                            ctrl_right_now && !alt_now && !super_now
+                        }
+                    };
+                    if fkey_trigger {
+                        if let Some(fk) = hotkeys::alt_key_to_fkey(phys) {
+                            key = fk;
+                            physical_key = Some(fk);
+                            modifiers = Modifiers {
+                                shift: shift_now,
+                                ..Modifiers::NONE
+                            };
+                            suppress_next_text = pressed;
+                            out.push(Event::Key {
+                                key,
+                                physical_key,
+                                pressed,
+                                repeat,
+                                modifiers,
+                            });
+                            continue;
+                        }
+                    }
+
+                    // 4. Подавляем паразитный Text от Ctrl/Alt/Command-сочетаний, иначе перекодируем EN/RU по physical_key
+                    if super_now || ctrl_now || alt_now {
+                        suppress_next_text = pressed;
+                    } else if pressed {
+                        if let Some(ch) = hotkeys::map_physical_key_char(phys, shift_now, self.android_ru_layout) {
+                            replace_next_text = Some(ch.to_string());
+                        }
+                    }
+
+                    // Подставляем физическую клавишу вместо устаревшего key от кэша KeyCharacterMap
+                    if matches!(
+                        phys,
+                        Key::A | Key::B | Key::C | Key::D | Key::E | Key::F | Key::G | Key::H
+                            | Key::I | Key::J | Key::K | Key::L | Key::M | Key::N | Key::O | Key::P
+                            | Key::Q | Key::R | Key::S | Key::T | Key::U | Key::V | Key::W | Key::X
+                            | Key::Y | Key::Z | Key::Num0 | Key::Num1 | Key::Num2 | Key::Num3
+                            | Key::Num4 | Key::Num5 | Key::Num6 | Key::Num7 | Key::Num8 | Key::Num9
+                            | Key::Minus | Key::Equals | Key::OpenBracket | Key::CloseBracket
+                            | Key::Semicolon | Key::Quote | Key::Comma | Key::Period | Key::Slash
+                            | Key::Backslash | Key::Backtick
+                    ) {
+                        key = phys;
+                    }
+
+                    out.push(Event::Key {
+                        key,
+                        physical_key,
+                        pressed,
+                        repeat,
+                        modifiers,
+                    });
+                }
+                Event::Text(text) => {
+                    if suppress_next_text {
+                        suppress_next_text = false;
+                        replace_next_text = None;
+                        continue;
+                    }
+                    if let Some(rep) = replace_next_text.take() {
+                        out.push(Event::Text(rep));
+                    } else {
+                        out.push(Event::Text(text));
+                    }
+                }
+                other => {
+                    suppress_next_text = false;
+                    replace_next_text = None;
+                    out.push(other);
+                }
+            }
+        }
+        if let Some(rep) = replace_next_text.take() {
+            out.push(Event::Text(rep));
+        }
+
+        // 5. Мгновенные события от экранной клавиатуры Android (ImeBridgeView)
+        for ime_ev in crate::take_android_ime_events() {
+            match ime_ev {
+                crate::AndroidImeEvent::CommitText(txt) => {
+                    if txt == "\n" {
+                        out.push(Event::Key {
+                            key: Key::Enter,
+                            physical_key: Some(Key::Enter),
+                            pressed: true,
+                            repeat: false,
+                            modifiers: Modifiers::NONE,
+                        });
+                        out.push(Event::Key {
+                            key: Key::Enter,
+                            physical_key: Some(Key::Enter),
+                            pressed: false,
+                            repeat: false,
+                            modifiers: Modifiers::NONE,
+                        });
+                    } else {
+                        out.push(Event::Text(txt));
+                    }
+                }
+                crate::AndroidImeEvent::Backspace(count) => {
+                    for _ in 0..count.min(32) {
+                        out.push(Event::Key {
+                            key: Key::Backspace,
+                            physical_key: Some(Key::Backspace),
+                            pressed: true,
+                            repeat: false,
+                            modifiers: Modifiers::NONE,
+                        });
+                        out.push(Event::Key {
+                            key: Key::Backspace,
+                            physical_key: Some(Key::Backspace),
+                            pressed: false,
+                            repeat: false,
+                            modifiers: Modifiers::NONE,
+                        });
+                    }
+                }
+            }
+        }
+
+        raw_input.events = out;
+    }
+// === END: [2026-12-01] Перехват и нормализация ввода Android (IME, Cmd+Space EN/RU, Esc в полях, F1-F12) ===
+
 // === START: [2026-11-30] Адаптация App::on_exit под wgpu на macOS/Android и glow на остальных ОС ===
     #[cfg(any(target_os = "macos", target_os = "android"))]
     fn on_exit(&mut self) {

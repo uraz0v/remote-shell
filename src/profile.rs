@@ -581,27 +581,32 @@ impl PrimaryHotkeyModifier {
     }
 }
 
+// === START: [2026-12-01] Модификатор клавиш F1-F12 на Android (⌘ Command / Alt / Ctrl+Alt / Правый Ctrl) ===
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub enum AndroidFKeyModifier {
     #[default]
-    RightAlt,
+    Command,
+    #[serde(alias = "RightAlt", alias = "AnyAlt")]
+    Alt,
+    CtrlAlt,
     RightCtrl,
-    AnyAlt,
 }
 
 impl AndroidFKeyModifier {
     pub fn all() -> &'static [Self] {
-        &[Self::RightAlt, Self::RightCtrl, Self::AnyAlt]
+        &[Self::Command, Self::Alt, Self::CtrlAlt, Self::RightCtrl]
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::RightAlt => "Правый Alt",
+            Self::Command => "⌘ Command",
+            Self::Alt => "Alt",
+            Self::CtrlAlt => "Ctrl + Alt",
             Self::RightCtrl => "Правый Ctrl",
-            Self::AnyAlt => "Любой Alt",
         }
     }
 }
+// === END: [2026-12-01] Модификатор клавиш F1-F12 на Android (⌘ Command / Alt / Ctrl+Alt / Правый Ctrl) ===
 // === END: [2026-12-01] Выбор основного модификатора горячих клавиш (Command / Ctrl / Alt) ===
 
 impl HotkeyBinding {
@@ -1347,6 +1352,7 @@ mod tests {
 
         let legacy: HotkeySettings = serde_json::from_str("{}").unwrap();
         assert_eq!(legacy.primary_modifier, PrimaryHotkeyModifier::default());
+        assert_eq!(legacy.android_fkey_modifier, super::AndroidFKeyModifier::Command);
     }
 // === END: [2026-12-01] Unit-тесты PrimaryHotkeyModifier и display_label_for ===
 // === END: [2026-12-01] Unit-тесты для expand_tilde_path, import_ssh_key_content и AuthType::Default ===

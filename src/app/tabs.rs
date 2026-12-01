@@ -624,12 +624,22 @@ impl SshApp {
                             self.show_settings_modal = true;
                         }
                         #[cfg(target_os = "android")]
-                        if ui
-                            .button("⌨")
-                            .on_hover_text("Показать/скрыть экранную клавиатуру")
-                            .clicked()
                         {
-                            crate::android_toggle_soft_keyboard();
+                            if ui
+                                .button("⌨")
+                                .on_hover_text("Показать/скрыть экранную клавиатуру")
+                                .clicked()
+                            {
+                                crate::android_toggle_soft_keyboard();
+                            }
+                            let lang_lbl = if self.android_ru_layout { "RU" } else { "EN" };
+                            if ui
+                                .button(lang_lbl)
+                                .on_hover_text("Язык ввода (переключение: ⌘ Command + Пробел)")
+                                .clicked()
+                            {
+                                self.android_ru_layout = !self.android_ru_layout;
+                            }
                         }
 
                         if ui.button("A+").on_hover_text("Увеличить шрифт").clicked() {

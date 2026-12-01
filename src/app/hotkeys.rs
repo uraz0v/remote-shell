@@ -629,11 +629,132 @@ pub(crate) fn alt_key_to_fkey(key: Key) -> Option<Key> {
 }
 // === END: [2026-12-01] Маппинг Alt+цифры/-/+ -> F1..F12 для планшетных клавиатур (Xiaomi Pad 5) ===
 
+// === START: [2026-12-01] Перекодировка аппаратной клавиатуры EN/RU по physical_key (обход кэша KeyCharacterMap Android) ===
+#[allow(dead_code)]
+pub(crate) fn map_physical_key_char(key: Key, shift: bool, ru: bool) -> Option<char> {
+    if !ru {
+        return Some(match key {
+            Key::A => if shift { 'A' } else { 'a' },
+            Key::B => if shift { 'B' } else { 'b' },
+            Key::C => if shift { 'C' } else { 'c' },
+            Key::D => if shift { 'D' } else { 'd' },
+            Key::E => if shift { 'E' } else { 'e' },
+            Key::F => if shift { 'F' } else { 'f' },
+            Key::G => if shift { 'G' } else { 'g' },
+            Key::H => if shift { 'H' } else { 'h' },
+            Key::I => if shift { 'I' } else { 'i' },
+            Key::J => if shift { 'J' } else { 'j' },
+            Key::K => if shift { 'K' } else { 'k' },
+            Key::L => if shift { 'L' } else { 'l' },
+            Key::M => if shift { 'M' } else { 'm' },
+            Key::N => if shift { 'N' } else { 'n' },
+            Key::O => if shift { 'O' } else { 'o' },
+            Key::P => if shift { 'P' } else { 'p' },
+            Key::Q => if shift { 'Q' } else { 'q' },
+            Key::R => if shift { 'R' } else { 'r' },
+            Key::S => if shift { 'S' } else { 's' },
+            Key::T => if shift { 'T' } else { 't' },
+            Key::U => if shift { 'U' } else { 'u' },
+            Key::V => if shift { 'V' } else { 'v' },
+            Key::W => if shift { 'W' } else { 'w' },
+            Key::X => if shift { 'X' } else { 'x' },
+            Key::Y => if shift { 'Y' } else { 'y' },
+            Key::Z => if shift { 'Z' } else { 'z' },
+            Key::Num1 => if shift { '!' } else { '1' },
+            Key::Num2 => if shift { '@' } else { '2' },
+            Key::Num3 => if shift { '#' } else { '3' },
+            Key::Num4 => if shift { '$' } else { '4' },
+            Key::Num5 => if shift { '%' } else { '5' },
+            Key::Num6 => if shift { '^' } else { '6' },
+            Key::Num7 => if shift { '&' } else { '7' },
+            Key::Num8 => if shift { '*' } else { '8' },
+            Key::Num9 => if shift { '(' } else { '9' },
+            Key::Num0 => if shift { ')' } else { '0' },
+            Key::Minus => if shift { '_' } else { '-' },
+            Key::Equals => if shift { '+' } else { '=' },
+            Key::OpenBracket => if shift { '{' } else { '[' },
+            Key::CloseBracket => if shift { '}' } else { ']' },
+            Key::Backslash => if shift { '|' } else { '\\' },
+            Key::Semicolon => if shift { ':' } else { ';' },
+            Key::Quote => if shift { '"' } else { '\'' },
+            Key::Comma => if shift { '<' } else { ',' },
+            Key::Period => if shift { '>' } else { '.' },
+            Key::Slash => if shift { '?' } else { '/' },
+            Key::Backtick => if shift { '~' } else { '`' },
+            _ => return None,
+        });
+    }
+
+    Some(match key {
+        Key::Q => if shift { 'Й' } else { 'й' },
+        Key::W => if shift { 'Ц' } else { 'ц' },
+        Key::E => if shift { 'У' } else { 'у' },
+        Key::R => if shift { 'К' } else { 'к' },
+        Key::T => if shift { 'Е' } else { 'е' },
+        Key::Y => if shift { 'Н' } else { 'н' },
+        Key::U => if shift { 'Г' } else { 'г' },
+        Key::I => if shift { 'Ш' } else { 'ш' },
+        Key::O => if shift { 'Щ' } else { 'щ' },
+        Key::P => if shift { 'З' } else { 'з' },
+        Key::OpenBracket => if shift { 'Х' } else { 'х' },
+        Key::CloseBracket => if shift { 'Ъ' } else { 'ъ' },
+        Key::A => if shift { 'Ф' } else { 'ф' },
+        Key::S => if shift { 'Ы' } else { 'ы' },
+        Key::D => if shift { 'В' } else { 'в' },
+        Key::F => if shift { 'А' } else { 'а' },
+        Key::G => if shift { 'П' } else { 'п' },
+        Key::H => if shift { 'Р' } else { 'р' },
+        Key::J => if shift { 'О' } else { 'о' },
+        Key::K => if shift { 'Л' } else { 'л' },
+        Key::L => if shift { 'Д' } else { 'д' },
+        Key::Semicolon => if shift { 'Ж' } else { 'ж' },
+        Key::Quote => if shift { 'Э' } else { 'э' },
+        Key::Z => if shift { 'Я' } else { 'я' },
+        Key::X => if shift { 'Ч' } else { 'ч' },
+        Key::C => if shift { 'С' } else { 'с' },
+        Key::V => if shift { 'М' } else { 'м' },
+        Key::B => if shift { 'И' } else { 'и' },
+        Key::N => if shift { 'Т' } else { 'т' },
+        Key::M => if shift { 'Ь' } else { 'ь' },
+        Key::Comma => if shift { 'Б' } else { 'б' },
+        Key::Period => if shift { 'Ю' } else { 'ю' },
+        Key::Slash => if shift { ',' } else { '.' },
+        Key::Backtick => if shift { 'Ё' } else { 'ё' },
+        Key::Num1 => if shift { '!' } else { '1' },
+        Key::Num2 => if shift { '"' } else { '2' },
+        Key::Num3 => if shift { '№' } else { '3' },
+        Key::Num4 => if shift { ';' } else { '4' },
+        Key::Num5 => if shift { '%' } else { '5' },
+        Key::Num6 => if shift { ':' } else { '6' },
+        Key::Num7 => if shift { '?' } else { '7' },
+        Key::Num8 => if shift { '*' } else { '8' },
+        Key::Num9 => if shift { '(' } else { '9' },
+        Key::Num0 => if shift { ')' } else { '0' },
+        Key::Minus => if shift { '_' } else { '-' },
+        Key::Equals => if shift { '+' } else { '=' },
+        Key::Backslash => if shift { '/' } else { '\\' },
+        _ => return None,
+    })
+}
+// === END: [2026-12-01] Перекодировка аппаратной клавиатуры EN/RU по physical_key (обход кэша KeyCharacterMap Android) ===
+
 #[cfg(test)]
 mod tests {
-    use super::{alt_key_to_fkey, is_rdp_reserved_app_hotkey};
+    use super::{alt_key_to_fkey, is_rdp_reserved_app_hotkey, map_physical_key_char};
     use crate::profile::{HotkeyBinding, HotkeySettings};
     use eframe::egui::{Key, Modifiers};
+
+    #[test]
+    fn map_physical_key_char_en_and_ru() {
+        assert_eq!(map_physical_key_char(Key::A, false, false), Some('a'));
+        assert_eq!(map_physical_key_char(Key::A, true, false), Some('A'));
+        assert_eq!(map_physical_key_char(Key::Backtick, true, false), Some('~'));
+        assert_eq!(map_physical_key_char(Key::A, false, true), Some('ф'));
+        assert_eq!(map_physical_key_char(Key::A, true, true), Some('Ф'));
+        assert_eq!(map_physical_key_char(Key::Slash, false, true), Some('.'));
+        assert_eq!(map_physical_key_char(Key::Slash, true, true), Some(','));
+        assert_eq!(map_physical_key_char(Key::Space, false, true), None);
+    }
 
     #[test]
     fn alt_key_to_fkey_maps_all_twelve_fkeys() {

@@ -1,8 +1,9 @@
-// === START: [2026-12-01] MainActivity для Android (SAF пикер/загрузка SFTP, уведомления, IME, Esc, Alt_R/Ctrl_R) ===
+// === START: [2026-12-01] MainActivity для Android (Heads-Up уведомления, ImeBridgeView, SAF пикер/SFTP, живой статус-бар, Esc) ===
 package com.urazov.sshclient;
 
 import android.Manifest;
 import android.app.NativeActivity;
+import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.content.ClipData;
@@ -18,13 +19,18 @@ import android.os.Environment;
 import android.os.Looper;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
+import android.text.InputType;
 import android.util.Log;
 import android.view.KeyEvent;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
+import android.view.inputmethod.BaseInputConnection;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
@@ -41,7 +47,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 public class MainActivity extends NativeActivity {
     private static final String TAG = "UrazovSSH";
-    private static final String NOTIF_CHANNEL_ID = "urazov_ssh_commands";
+    private static final String NOTIF_CHANNEL_ID = "urazov_ssh_commands_v2";
     private static final int REQUEST_PICK_KEY_FILE = 4101;
     private static final int REQUEST_PICK_SFTP_FILES = 4102;
     private static final int REQUEST_PICK_SFTP_FOLDER = 4103;
@@ -49,9 +55,9 @@ public class MainActivity extends NativeActivity {
     private static final int MAX_KEY_FILE_BYTES = 512 * 1024;
 
     private volatile boolean hideStatusBar = true;
-    private volatile boolean rightAltDown = false;
-    private volatile boolean rightCtrlDown = false;
+    private volatile boolean softKeyboardShown = false;
     private final AtomicInteger notifIdCounter = new AtomicInteger(100);
+    private ImeBridgeView imeBridgeView;
 
     static {
         System.loadLibrary("ssh_client");
@@ -60,11 +66,145 @@ public class MainActivity extends NativeActivity {
     private static native void nativeOnKeyFilePicked(String path);
     private static native void nativeOnSftpUploadPicked(String[] paths);
     private static native void nativeOnEscapeKey();
-    private static native void nativeOnRightModsChanged(boolean rightAlt, boolean rightCtrl);
+    private static native void nativeOnImeCommitText(String text);
+    private static native void nativeOnImeBackspace(int count);
+
+    private class TerminalInputConnection extends BaseInputConnection {
+        private String lastComposing = "";
+
+        TerminalInputConnection(View targetView) {
+            super(targetView, false);
+        }
+
+        private void emitDiff(String nextText, boolean clearComposingAfter) {
+            if (nextText == null) {
+                nextText = "";
+            }
+            int common = 0;
+            int minLen = Math.min(lastComposing.length(), nextText.length());
+            while (common < minLen && lastComposing.charAt(common) == nextText.charAt(common)) {
+                common++;
+            }
+            int toDelete = lastComposing.length() - common;
+            if (toDelete > 0) {
+                int cpDelete = lastComposing.codePointCount(common, lastComposing.length());
+                if (cpDelete > 0) {
+                    try {
+                        nativeOnImeBackspace(cpDelete);
+                    } catch (UnsatisfiedLinkError ignored) {
+                    }
+                }
+            }
+            if (common < nextText.length()) {
+                String added = nextText.substring(common);
+                try {
+                    nativeOnImeCommitText(added);
+                } catch (UnsatisfiedLinkError ignored) {
+                }
+            }
+            lastComposing = clearComposingAfter ? "" : nextText;
+        }
+
+        @Override
+        public boolean setComposingText(CharSequence text, int newCursorPosition) {
+            emitDiff(text != null ? text.toString() : "", false);
+            return true;
+        }
+
+        @Override
+        public boolean finishComposingText() {
+            lastComposing = "";
+            return true;
+        }
+
+        @Override
+        public boolean commitText(CharSequence text, int newCursorPosition) {
+            String next = text != null ? text.toString() : "";
+            if (!lastComposing.isEmpty()) {
+                emitDiff(next, true);
+            } else if (!next.isEmpty()) {
+                try {
+                    nativeOnImeCommitText(next);
+                } catch (UnsatisfiedLinkError ignored) {
+                }
+            }
+            return true;
+        }
+
+        @Override
+        public boolean deleteSurroundingText(int beforeLength, int afterLength) {
+            if (beforeLength > 0) {
+                if (!lastComposing.isEmpty()) {
+                    lastComposing = "";
+                }
+                try {
+                    nativeOnImeBackspace(beforeLength);
+                } catch (UnsatisfiedLinkError ignored) {
+                }
+                return true;
+            }
+            return super.deleteSurroundingText(beforeLength, afterLength);
+        }
+
+        @Override
+        public boolean sendKeyEvent(KeyEvent event) {
+            if (event != null && event.getAction() == KeyEvent.ACTION_DOWN) {
+                int code = event.getKeyCode();
+                if (code == KeyEvent.KEYCODE_DEL) {
+                    lastComposing = "";
+                    try {
+                        nativeOnImeBackspace(1);
+                    } catch (UnsatisfiedLinkError ignored) {
+                    }
+                    return true;
+                }
+                if (code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_NUMPAD_ENTER) {
+                    lastComposing = "";
+                    try {
+                        nativeOnImeCommitText("\n");
+                    } catch (UnsatisfiedLinkError ignored) {
+                    }
+                    return true;
+                }
+            } else if (event != null && event.getAction() == KeyEvent.ACTION_UP) {
+                int code = event.getKeyCode();
+                if (code == KeyEvent.KEYCODE_DEL || code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_NUMPAD_ENTER) {
+                    return true;
+                }
+            }
+            return super.sendKeyEvent(event);
+        }
+    }
+
+    private class ImeBridgeView extends View {
+        ImeBridgeView(Context context) {
+            super(context);
+            setFocusable(true);
+            setFocusableInTouchMode(true);
+        }
+
+        @Override
+        public boolean onCheckIsTextEditor() {
+            return true;
+        }
+
+        @Override
+        public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
+            outAttrs.inputType = InputType.TYPE_CLASS_TEXT
+                    | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                    | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+            outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI
+                    | EditorInfo.IME_FLAG_NO_FULLSCREEN
+                    | EditorInfo.IME_ACTION_NONE;
+            return new TerminalInputConnection(this);
+        }
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        imeBridgeView = new ImeBridgeView(this);
+        addContentView(imeBridgeView, new ViewGroup.LayoutParams(1, 1));
         ensureNotificationChannel();
         if (Build.VERSION.SDK_INT >= 33) {
             if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
@@ -99,31 +239,7 @@ public class MainActivity extends NativeActivity {
         int code = event.getKeyCode();
         int scan = event.getScanCode();
         boolean isDown = event.getAction() == KeyEvent.ACTION_DOWN;
-        boolean isUp = event.getAction() == KeyEvent.ACTION_UP;
 
-        // Отслеживание правых Alt и Ctrl для F1..F12
-        if (code == KeyEvent.KEYCODE_ALT_RIGHT && (isDown || isUp)) {
-            rightAltDown = isDown;
-            try {
-                nativeOnRightModsChanged(rightAltDown, rightCtrlDown);
-            } catch (UnsatisfiedLinkError ignored) {
-            }
-        } else if (code == KeyEvent.KEYCODE_CTRL_RIGHT && (isDown || isUp)) {
-            rightCtrlDown = isDown;
-            try {
-                nativeOnRightModsChanged(rightAltDown, rightCtrlDown);
-            } catch (UnsatisfiedLinkError ignored) {
-            }
-        }
-
-        // Command (Meta) + Space -> системный переключатель языка / раскладки
-        if (code == KeyEvent.KEYCODE_SPACE && isDown && event.getRepeatCount() == 0
-                && (event.isMetaPressed() || (event.getMetaState() & KeyEvent.META_META_ON) != 0)) {
-            showInputMethodPicker();
-            return true;
-        }
-
-        // Физическая клавиша Esc (scanCode=1 на Xiaomi Pad 5) даже при активном текстовом поле
         if (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_ESCAPE
                 || (scan == 1 && code == KeyEvent.KEYCODE_GRAVE)) {
             if (isDown && event.getRepeatCount() == 0) {
@@ -158,10 +274,17 @@ public class MainActivity extends NativeActivity {
             public void run() {
                 try {
                     InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
-                    View decor = getWindow() != null ? getWindow().getDecorView() : null;
-                    if (imm != null && decor != null) {
-                        decor.requestFocus();
-                        imm.toggleSoftInput(InputMethodManager.SHOW_FORCED, 0);
+                    if (imm == null || imeBridgeView == null) {
+                        return;
+                    }
+                    if (!softKeyboardShown) {
+                        imeBridgeView.requestFocus();
+                        imm.restartInput(imeBridgeView);
+                        imm.showSoftInput(imeBridgeView, InputMethodManager.SHOW_FORCED);
+                        softKeyboardShown = true;
+                    } else {
+                        imm.hideSoftInputFromWindow(imeBridgeView.getWindowToken(), 0);
+                        softKeyboardShown = false;
                     }
                 } catch (Exception e) {
                     Log.e(TAG, "toggleSoftKeyboard failed", e);
@@ -176,10 +299,12 @@ public class MainActivity extends NativeActivity {
             if (nm != null && nm.getNotificationChannel(NOTIF_CHANNEL_ID) == null) {
                 NotificationChannel ch = new NotificationChannel(
                         NOTIF_CHANNEL_ID,
-                        "Urazov SSH",
-                        NotificationManager.IMPORTANCE_DEFAULT
+                        "Urazov SSH (уведомления)",
+                        NotificationManager.IMPORTANCE_HIGH
                 );
-                ch.setDescription("Уведомления о завершении команд");
+                ch.setDescription("Всплывающие уведомления о завершении команд");
+                ch.enableVibration(true);
+                ch.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
                 nm.createNotificationChannel(ch);
             }
         }
@@ -195,15 +320,20 @@ public class MainActivity extends NativeActivity {
                     if (nm == null) {
                         return;
                     }
-                    android.app.Notification.Builder builder = Build.VERSION.SDK_INT >= 26
-                            ? new android.app.Notification.Builder(MainActivity.this, NOTIF_CHANNEL_ID)
-                            : new android.app.Notification.Builder(MainActivity.this);
+                    Notification.Builder builder = Build.VERSION.SDK_INT >= 26
+                            ? new Notification.Builder(MainActivity.this, NOTIF_CHANNEL_ID)
+                            : new Notification.Builder(MainActivity.this);
                     builder.setSmallIcon(android.R.drawable.stat_notify_more)
                             .setContentTitle(title != null ? title : "Urazov SSH")
                             .setContentText(body != null ? body : "")
+                            .setDefaults(Notification.DEFAULT_ALL)
                             .setAutoCancel(true);
+                    if (Build.VERSION.SDK_INT < 26) {
+                        //noinspection deprecation
+                        builder.setPriority(Notification.PRIORITY_HIGH);
+                    }
                     if (Build.VERSION.SDK_INT >= 16) {
-                        builder.setStyle(new android.app.Notification.BigTextStyle().bigText(body != null ? body : ""));
+                        builder.setStyle(new Notification.BigTextStyle().bigText(body != null ? body : ""));
                     }
                     nm.notify(notifIdCounter.incrementAndGet(), builder.build());
                 } catch (Exception e) {
@@ -611,4 +741,4 @@ public class MainActivity extends NativeActivity {
         });
     }
 }
-// === END: [2026-12-01] MainActivity для Android (SAF пикер/загрузка SFTP, уведомления, IME, Esc, Alt_R/Ctrl_R) ===
+// === END: [2026-12-01] MainActivity для Android (Heads-Up уведомления, ImeBridgeView, SAF пикер/SFTP, живой статус-бар, Esc) ===

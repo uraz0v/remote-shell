@@ -73,7 +73,7 @@ impl SshApp {
                     if ui
                         .selectable_label(
                             self.settings_tab == SettingsTab::Highlight,
-                            "✦ Подсветка",
+                            "💡 Подсветка",
                         )
                         .clicked()
                     {
@@ -576,7 +576,7 @@ impl SshApp {
                         ui.add_space(4.0);
 // === END: [2026-12-01] Выбор основного модификатора сочетаний (Command / Ctrl / Alt) в настройках ===
 
-// === START: [2026-12-01] Выбор модификатора для F1-F12 на планшете (Правый Alt / Правый Ctrl / Любой Alt) ===
+// === START: [2026-12-01] Выбор модификатора для F1-F12 на планшете (⌘ Command / Alt / Ctrl+Alt / Правый Ctrl) ===
                         ui.horizontal(|ui| {
                             ui.label("Клавиши F1–F12 (Android):");
                             for &fm in AndroidFKeyModifier::all() {
@@ -593,12 +593,12 @@ impl SshApp {
                             }
                         });
                         ui.label(
-                            RichText::new("Используется с цифрами 1..0, -, = для отправки F1–F12 (например, Правый Alt + 1 = F1).")
+                            RichText::new("Используется с цифрами 1..0, -, = для отправки F1–F12 (например, ⌘ Command + 1 = F1). Вариант с выбранным основным модификатором пропускает вкладки.")
                                 .small()
                                 .weak(),
                         );
                         ui.add_space(4.0);
-// === END: [2026-12-01] Выбор модификатора для F1-F12 на планшете (Правый Alt / Правый Ctrl / Любой Alt) ===
+// === END: [2026-12-01] Выбор модификатора для F1-F12 на планшете (⌘ Command / Alt / Ctrl+Alt / Правый Ctrl) ===
 
                         let primary_mod = self.profile_store.hotkeys.primary_modifier;
                         ui.horizontal(|ui| {

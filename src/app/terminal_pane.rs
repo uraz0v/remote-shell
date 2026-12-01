@@ -609,32 +609,6 @@ fn render_single_pane(
         rcx.ctx.input(|i| {
 // === START: [2026-12-01] Учёт восстановленных модификаторов (Ctrl/Alt/Shift/⌘) при вводе в терминал на Android ===
             let eff_mods = super::hotkeys::effective_modifiers(i);
-            #[cfg(target_os = "android")]
-            let android_alt_fn_active = i.events.iter().any(|ev| {
-                matches!(
-                    ev,
-                    egui::Event::Key {
-                        key,
-                        pressed: true,
-                        modifiers,
-                        ..
-                    } if {
-                        let em = super::hotkeys::merge_modifiers(*modifiers, eff_mods);
-                        let fn_mods_ok = match rcx.hotkeys.android_fkey_modifier {
-                            crate::profile::AndroidFKeyModifier::RightAlt => crate::android_right_alt_down(),
-                            crate::profile::AndroidFKeyModifier::RightCtrl => crate::android_right_ctrl_down(),
-                            crate::profile::AndroidFKeyModifier::AnyAlt => {
-                                if alt_is_primary {
-                                    em.alt && em.ctrl && !em.mac_cmd && !em.command
-                                } else {
-                                    em.alt && !em.ctrl && !em.mac_cmd && !em.command
-                                }
-                            }
-                        };
-                        fn_mods_ok && super::hotkeys::alt_key_to_fkey(*key).is_some()
-                    }
-                )
-            });
 
             for event in &i.events {
                 match event {
@@ -642,10 +616,6 @@ fn render_single_pane(
                         *rcx.pending_paste = Some(text.clone());
                     }
                     egui::Event::Text(text) => {
-                        #[cfg(target_os = "android")]
-                        if android_alt_fn_active && eff_mods.alt {
-                            continue;
-                        }
                         let skip_alt_text = alt_is_primary && eff_mods.alt;
                         if !is_ssh_disconnected
                             && !eff_mods.command
@@ -658,11 +628,13 @@ fn render_single_pane(
                     }
                     egui::Event::Key {
                         key,
+                        physical_key,
                         pressed: true,
                         modifiers,
                         ..
                     } => {
                         let ev_mods = super::hotkeys::merge_modifiers(*modifiers, eff_mods);
+                        let logic_or_phys = physical_key.unwrap_or(*key);
                         if is_ssh_disconnected {
                             if *key == Key::Enter
                                 && !ev_mods.ctrl
@@ -676,7 +648,7 @@ fn render_single_pane(
                         }
 
                         // Вставка из системного буфера обмена по Alt+V (в режиме Alt) или Ctrl+Shift+V (в режиме Ctrl)
-                        let kb_paste = *key == Key::V
+                        let kb_paste = logic_or_phys == Key::V
                             && ((alt_is_primary && ev_mods.alt && !ev_mods.ctrl && !ev_mods.mac_cmd)
                                 || (cfg!(target_os = "android")
                                     && primary_mod == crate::profile::PrimaryHotkeyModifier::Ctrl
@@ -703,7 +675,7 @@ fn render_single_pane(
                             && !(cfg!(target_os = "android") && ev_mods.shift)
                             && !(alt_is_primary && ev_mods.alt)
                         {
-                            if let Some(ctrl_byte) = key_to_ctrl_byte(*key) {
+                            if let Some(ctrl_byte) = key_to_ctrl_byte(logic_or_phys) {
                                 rcx.pending_input.push(ctrl_byte);
                                 continue;
                             }
@@ -713,38 +685,7 @@ fn render_single_pane(
                         }
 
                         #[cfg(target_os = "android")]
-                        let fn_mods_ok = match rcx.hotkeys.android_fkey_modifier {
-                            crate::profile::AndroidFKeyModifier::RightAlt => crate::android_right_alt_down(),
-                            crate::profile::AndroidFKeyModifier::RightCtrl => crate::android_right_ctrl_down(),
-                            crate::profile::AndroidFKeyModifier::AnyAlt => {
-                                if alt_is_primary {
-                                    ev_mods.alt && ev_mods.ctrl
-                                } else {
-                                    ev_mods.alt && !ev_mods.ctrl
-                                }
-                            }
-                        };
-                        #[cfg(target_os = "android")]
-                        if fn_mods_ok {
-                            if let Some(fk) = super::hotkeys::alt_key_to_fkey(*key) {
-                                let seq: &[u8] = match fk {
-                                    Key::F1 => b"\x1bOP",
-                                    Key::F2 => b"\x1bOQ",
-                                    Key::F3 => b"\x1bOR",
-                                    Key::F4 => b"\x1bOS",
-                                    Key::F5 => b"\x1b[15~",
-                                    Key::F6 => b"\x1b[17~",
-                                    Key::F7 => b"\x1b[18~",
-                                    Key::F8 => b"\x1b[19~",
-                                    Key::F9 => b"\x1b[20~",
-                                    Key::F10 => b"\x1b[21~",
-                                    Key::F11 => b"\x1b[23~",
-                                    Key::F12 => b"\x1b[24~",
-                                    _ => b"",
-                                };
-                                rcx.pending_input.extend_from_slice(seq);
-                                continue;
-                            }
+                        if !alt_is_primary && ev_mods.alt && !ev_mods.ctrl {
                             if *key == Key::Backspace {
                                 rcx.pending_input.extend_from_slice(b"\x1b[3~");
                                 continue;
