@@ -686,6 +686,8 @@ fn render_single_pane(
                             Key::Backspace => rcx.pending_input.push(0x7f),
                             Key::Tab => rcx.pending_input.push(b'\t'),
                             Key::Escape => rcx.pending_input.push(0x1b),
+                            #[cfg(target_os = "android")]
+                            Key::BrowserBack => rcx.pending_input.push(0x1b),
                             Key::ArrowUp => rcx.pending_input.extend_from_slice(if app_cursor {
                                 b"\x1bOA"
                             } else {

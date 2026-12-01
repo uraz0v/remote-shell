@@ -1,10 +1,11 @@
 // === START: [2026-11-30] Модуль окна настроек и редактора профилей (выделен из app.rs) ===
-use super::hotkeys::key_to_str;
-use super::{ProfileFilter, SettingsTab, SshApp};
+use super::hotkeys::{escape_pressed, is_escape_key, key_to_str};
+use super::{KeyPickerTarget, ProfileFilter, SettingsTab, SshApp};
 use crate::profile::{
-    delete_vault_password, load_vault_password, save_vault_password, uuid_simple,
-    vault_key_for_credential, vault_key_for_profile, AuthType, HighlightSettings, HotkeyBinding,
-    HotkeySettings, Profile, ProtocolKind, RdpQuality, SavedCredential,
+    delete_vault_password, discover_ssh_key_files, import_ssh_key_content, load_vault_password,
+    save_vault_password, uuid_simple, vault_key_for_credential, vault_key_for_profile, AuthType,
+    DefaultSshKeyMode, HighlightSettings, HotkeyBinding, HotkeySettings, Profile, ProtocolKind,
+    RdpQuality, SavedCredential,
 // === START: [2026-11-30] Импорт TimestampMode для настройки меток времени ===
     TerminalTheme, TimestampMode,
 // === END: [2026-11-30] Импорт TimestampMode для настройки меток времени ===
@@ -12,7 +13,7 @@ use crate::profile::{
 #[cfg(not(target_os = "android"))]
 use crate::profile::RdpSharedFolder;
 use crate::terminal::set_global_scrollback;
-use eframe::egui::{self, Color32, Key, RichText, Vec2};
+use eframe::egui::{self, Color32, RichText, Vec2};
 
 impl SshApp {
     pub(super) fn open_profile_editor(&mut self, profile: Profile) {
@@ -30,8 +31,13 @@ impl SshApp {
     }
 
     pub(super) fn render_settings_modal(&mut self, ctx: &egui::Context) {
-        let esc_pressed = ctx.input(|i| i.key_pressed(Key::Escape));
-        if esc_pressed && self.editing_profile.is_none() && self.capturing_hotkey.is_none() {
+        let esc_pressed = ctx.input(escape_pressed);
+        if esc_pressed
+            && self.editing_profile.is_none()
+            && self.capturing_hotkey.is_none()
+            && self.key_picker_target.is_none()
+            && self.key_paste_target.is_none()
+        {
             self.show_settings_modal = false;
             self.suppress_terminal_input_frames = 2;
             return;
@@ -480,7 +486,7 @@ impl SshApp {
                                         ..
                                     } = ev
                                     {
-                                        if *key == Key::Escape {
+                                        if is_escape_key(*key) {
                                             return Some(None);
                                         }
                                         if let Some(kname) = key_to_str(*key) {
@@ -693,6 +699,67 @@ impl SshApp {
                                 save_dirty = true;
                             }
                         });
+// === START: [2026-12-01] Настройка глобального приватного SSH-ключа по умолчанию ===
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label("SSH-ключ по умолчанию:");
+                            if ui
+                                .selectable_label(
+                                    self.profile_store.default_ssh_key_mode == DefaultSshKeyMode::System,
+                                    DefaultSshKeyMode::System.label(),
+                                )
+                                .clicked()
+                            {
+                                self.profile_store.default_ssh_key_mode = DefaultSshKeyMode::System;
+                                crate::session::set_global_default_ssh_key(
+                                    self.profile_store.default_ssh_key_mode,
+                                    self.profile_store.default_ssh_key_path.clone(),
+                                );
+                                save_now = true;
+                            }
+                            if ui
+                                .selectable_label(
+                                    self.profile_store.default_ssh_key_mode == DefaultSshKeyMode::KeyFile,
+                                    DefaultSshKeyMode::KeyFile.label(),
+                                )
+                                .clicked()
+                            {
+                                self.profile_store.default_ssh_key_mode = DefaultSshKeyMode::KeyFile;
+                                crate::session::set_global_default_ssh_key(
+                                    self.profile_store.default_ssh_key_mode,
+                                    self.profile_store.default_ssh_key_path.clone(),
+                                );
+                                save_now = true;
+                            }
+                        });
+                        if self.profile_store.default_ssh_key_mode == DefaultSshKeyMode::KeyFile {
+                            ui.horizontal(|ui| {
+                                ui.label("Файл ключа:");
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(
+                                            &mut self.profile_store.default_ssh_key_path,
+                                        )
+                                        .desired_width(240.0)
+                                        .hint_text("путь к приватному ключу (id_ed25519 / id_rsa)"),
+                                    )
+                                    .changed()
+                                {
+                                    crate::session::set_global_default_ssh_key(
+                                        self.profile_store.default_ssh_key_mode,
+                                        self.profile_store.default_ssh_key_path.clone(),
+                                    );
+                                    save_dirty = true;
+                                }
+                                if ui.button("📂 Выбрать...").clicked() {
+                                    self.trigger_key_file_picker(KeyPickerTarget::DefaultKey);
+                                }
+                                if ui.button("📋 Вставить ключ").clicked() {
+                                    self.open_key_paste_modal(KeyPickerTarget::DefaultKey);
+                                }
+                            });
+                        }
+// === END: [2026-12-01] Настройка глобального приватного SSH-ключа по умолчанию ===
                         ui.separator();
                         ui.label(
                             RichText::new("Сохранённые учётные записи (пароли хранятся в зашифрованном vault.dat):")
@@ -819,7 +886,9 @@ impl SshApp {
             return;
         };
 
-        let esc_pressed = ctx.input(|i| i.key_pressed(Key::Escape));
+        let esc_pressed = ctx.input(escape_pressed)
+            && self.key_picker_target.is_none()
+            && self.key_paste_target.is_none();
         let mut keep_open = !esc_pressed;
         let mut save_clicked = false;
 
@@ -894,16 +963,36 @@ impl SshApp {
                         ui.end_row();
 
                         if prof.protocol == ProtocolKind::Ssh {
+// === START: [2026-12-01] Режим авторизации профиля (По умолчанию / Системный / Файл ключа / Пароль) и выбор файла ===
                             ui.label("Авторизация:");
                             ui.horizontal(|ui| {
                                 if ui
                                     .selectable_label(
+                                        matches!(prof.auth_type, AuthType::Default),
+                                        "По умолчанию",
+                                    )
+                                    .on_hover_text("Использовать ключ по умолчанию из Настроек → Учётные записи")
+                                    .clicked()
+                                {
+                                    prof.auth_type = AuthType::Default;
+                                }
+                                if ui
+                                    .selectable_label(
                                         matches!(prof.auth_type, AuthType::Agent),
-                                        "SSH Agent",
+                                        "Системный",
                                     )
                                     .clicked()
                                 {
                                     prof.auth_type = AuthType::Agent;
+                                }
+                                if ui
+                                    .selectable_label(
+                                        matches!(prof.auth_type, AuthType::KeyFile(_)),
+                                        "Файл ключа",
+                                    )
+                                    .clicked()
+                                {
+                                    prof.auth_type = AuthType::KeyFile(self.editing_key_path.clone());
                                 }
                                 if ui
                                     .selectable_label(
@@ -914,23 +1003,35 @@ impl SshApp {
                                 {
                                     prof.auth_type = AuthType::Password;
                                 }
-                                if ui
-                                    .selectable_label(
-                                        matches!(prof.auth_type, AuthType::KeyFile(_)),
-                                        "Ключ",
-                                    )
-                                    .clicked()
-                                {
-                                    prof.auth_type = AuthType::KeyFile(self.editing_key_path.clone());
-                                }
                             });
                             ui.end_row();
 
                             if matches!(prof.auth_type, AuthType::KeyFile(_)) {
-                                ui.label("Путь к ключу:");
-                                ui.text_edit_singleline(&mut self.editing_key_path);
+                                ui.label("Файл ключа:");
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.editing_key_path)
+                                            .desired_width(185.0)
+                                            .hint_text("путь к приватному ключу"),
+                                    );
+                                    if ui.button("📂 Выбрать...").clicked() {
+                                        #[cfg(not(target_os = "android"))]
+                                        if let Some(path) = Self::pick_native_key_file() {
+                                            self.editing_key_path = path.clone();
+                                            prof.auth_type = AuthType::KeyFile(path);
+                                        }
+                                        #[cfg(target_os = "android")]
+                                        {
+                                            self.key_picker_target = Some(KeyPickerTarget::EditingProfile);
+                                        }
+                                    }
+                                    if ui.button("📋 Вставить").clicked() {
+                                        self.open_key_paste_modal(KeyPickerTarget::EditingProfile);
+                                    }
+                                });
                                 ui.end_row();
                             }
+// === END: [2026-12-01] Режим авторизации профиля (По умолчанию / Системный / Файл ключа / Пароль) и выбор файла ===
 
                             ui.label("Тип терминала:");
                             ui.text_edit_singleline(&mut prof.term_type);
@@ -1083,7 +1184,7 @@ impl SshApp {
                 save_vault_password(&vkey, &self.editing_password_str);
             }
             if matches!(prof.auth_type, AuthType::KeyFile(_)) {
-                prof.auth_type = AuthType::KeyFile(self.editing_key_path.clone());
+                prof.auth_type = AuthType::KeyFile(self.editing_key_path.trim().to_string());
             }
             if prof.cisco_mode && prof.paste_line_delay_ms == 0 {
                 prof.paste_line_delay_ms = 15;
@@ -1098,5 +1199,196 @@ impl SshApp {
             self.suppress_terminal_input_frames = 2;
         }
     }
+
+// === START: [2026-12-01] Выбор и импорт файлов приватных SSH-ключей (Desktop rfd + Android picker/paste) ===
+    #[cfg(not(target_os = "android"))]
+    pub(super) fn pick_native_key_file() -> Option<String> {
+        let mut dlg = rfd::FileDialog::new().set_title("Выберите приватный SSH-ключ");
+        if let Some(home) = dirs::home_dir() {
+            let ssh_dir = home.join(".ssh");
+            if ssh_dir.is_dir() {
+                dlg = dlg.set_directory(ssh_dir);
+            }
+        }
+        dlg.pick_file()
+            .map(|p| p.to_string_lossy().to_string())
+    }
+
+    pub(super) fn trigger_key_file_picker(&mut self, target: KeyPickerTarget) {
+        #[cfg(not(target_os = "android"))]
+        if let Some(path) = Self::pick_native_key_file() {
+            self.apply_picked_key_path(target, path);
+        }
+        #[cfg(target_os = "android")]
+        {
+            self.key_picker_target = Some(target);
+        }
+    }
+
+    pub(super) fn open_key_paste_modal(&mut self, target: KeyPickerTarget) {
+        self.key_paste_target = Some(target);
+        self.key_paste_name = "id_ed25519".to_string();
+        self.key_paste_content.clear();
+        self.key_paste_error = None;
+    }
+
+    fn apply_picked_key_path(&mut self, target: KeyPickerTarget, path: String) {
+        match target {
+            KeyPickerTarget::DefaultKey => {
+                self.profile_store.default_ssh_key_mode = DefaultSshKeyMode::KeyFile;
+                self.profile_store.default_ssh_key_path = path.clone();
+                crate::session::set_global_default_ssh_key(DefaultSshKeyMode::KeyFile, path);
+                self.save_config_now();
+            }
+            KeyPickerTarget::EditingProfile => {
+                self.editing_key_path = path.clone();
+                if let Some(prof) = self.editing_profile.as_mut() {
+                    prof.auth_type = AuthType::KeyFile(path);
+                }
+            }
+            KeyPickerTarget::QuickConnect => {
+                self.quick_connect_key_path = path;
+            }
+        }
+    }
+
+    pub(super) fn render_key_modals(&mut self, ctx: &egui::Context) {
+        let esc = ctx.input(escape_pressed);
+
+        if let Some(target) = self.key_picker_target {
+            if esc {
+                self.key_picker_target = None;
+            } else {
+                let mut open = true;
+                let mut picked: Option<String> = None;
+                let mut switch_to_paste = false;
+                let candidates = discover_ssh_key_files();
+
+                egui::Window::new("📂 Выбор файла SSH-ключа")
+                    .collapsible(false)
+                    .resizable(true)
+                    .default_width(520.0)
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    .open(&mut open)
+                    .show(ctx, |ui| {
+                        ui.label(
+                            RichText::new("Скопируйте ключ в /sdcard/Android/data/com.urazov.sshclient/files/ или /sdcard/Download/, либо вставьте текст ключа:")
+                                .small()
+                                .weak(),
+                        );
+                        ui.add_space(6.0);
+                        if candidates.is_empty() {
+                            ui.label(
+                                RichText::new("Файлы ключей не найдены. Нажмите «Вставить текст ключа (PEM)».")
+                                    .color(Color32::from_rgb(251, 191, 36)),
+                            );
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .max_height(260.0)
+                                .show(ui, |ui| {
+                                    for p in &candidates {
+                                        let label = p.to_string_lossy().to_string();
+                                        if ui.button(&label).clicked() {
+                                            picked = Some(label);
+                                        }
+                                    }
+                                });
+                        }
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            if ui.button("📋 Вставить текст ключа (PEM)").clicked() {
+                                switch_to_paste = true;
+                            }
+                            if ui.button("Отмена (Esc)").clicked() {
+                                self.key_picker_target = None;
+                            }
+                        });
+                    });
+
+                if !open {
+                    self.key_picker_target = None;
+                }
+                if let Some(p) = picked {
+                    self.key_picker_target = None;
+                    self.apply_picked_key_path(target, p);
+                } else if switch_to_paste {
+                    self.key_picker_target = None;
+                    self.open_key_paste_modal(target);
+                }
+            }
+        }
+
+        if let Some(target) = self.key_paste_target {
+            if esc {
+                self.key_paste_target = None;
+            } else {
+                let mut open = true;
+                let mut save_req = false;
+                let mut close_req = false;
+
+                egui::Window::new("📋 Импорт приватного SSH-ключа")
+                    .collapsible(false)
+                    .resizable(true)
+                    .default_width(540.0)
+                    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                    .open(&mut open)
+                    .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Имя файла:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.key_paste_name)
+                                    .desired_width(180.0),
+                            );
+                        });
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Вставьте содержимое приватного ключа (-----BEGIN OPENSSH PRIVATE KEY----- ...):")
+                                .small()
+                                .weak(),
+                        );
+                        egui::ScrollArea::vertical()
+                            .max_height(220.0)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut self.key_paste_content)
+                                        .desired_width(f32::INFINITY)
+                                        .desired_rows(10)
+                                        .font(egui::TextStyle::Monospace),
+                                );
+                            });
+                        if let Some(err) = &self.key_paste_error {
+                            ui.label(RichText::new(err).color(Color32::from_rgb(248, 113, 113)));
+                        }
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            if ui.button(RichText::new("💾 Сохранить (chmod 600)").strong()).clicked() {
+                                save_req = true;
+                            }
+                            if ui.button("Отмена (Esc)").clicked() {
+                                close_req = true;
+                            }
+                        });
+                    });
+
+                if !open || close_req {
+                    self.key_paste_target = None;
+                } else if save_req {
+                    match import_ssh_key_content(&self.key_paste_name, &self.key_paste_content) {
+                        Ok(path) => {
+                            let path_str = path.to_string_lossy().to_string();
+                            self.key_paste_target = None;
+                            self.key_paste_content.clear();
+                            self.key_paste_error = None;
+                            self.apply_picked_key_path(target, path_str);
+                        }
+                        Err(err) => {
+                            self.key_paste_error = Some(err);
+                        }
+                    }
+                }
+            }
+        }
+    }
+// === END: [2026-12-01] Выбор и импорт файлов приватных SSH-ключей (Desktop rfd + Android picker/paste) ===
 }
 // === END: [2026-11-30] Модуль окна настроек и редактора профилей (выделен из app.rs) ===

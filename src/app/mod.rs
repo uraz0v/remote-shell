@@ -58,6 +58,15 @@ pub enum ProfileFilter {
     Rdp,
 }
 
+// === START: [2026-12-01] Целевой объект выбора/импорта файла приватного SSH-ключа ===
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum KeyPickerTarget {
+    DefaultKey,
+    EditingProfile,
+    QuickConnect,
+}
+// === END: [2026-12-01] Целевой объект выбора/импорта файла приватного SSH-ключа ===
+
 pub struct SshApp {
     pub profile_store: ProfileStore,
     pub tabs: Vec<Tab>,
@@ -82,6 +91,15 @@ pub struct SshApp {
     pub quick_connect_selected_idx: usize,
     pub quick_connect_protocol: ProtocolKind,
     pub quick_connect_rdp_external: bool,
+// === START: [2026-12-01] Поля для выбора и импорта приватных SSH-ключей ===
+    pub quick_connect_key_path: String,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub key_picker_target: Option<KeyPickerTarget>,
+    pub key_paste_target: Option<KeyPickerTarget>,
+    pub key_paste_name: String,
+    pub key_paste_content: String,
+    pub key_paste_error: Option<String>,
+// === END: [2026-12-01] Поля для выбора и импорта приватных SSH-ключей ===
 
     // Окно Настроек и Профилей
     pub show_settings_modal: bool,
@@ -148,6 +166,12 @@ impl SshApp {
 // === START: [2026-11-30] Инициализация глобального интервала SSH Keepalive из настроек ===
         crate::session::set_global_ssh_keepalive_secs(store.ssh_keepalive_secs);
 // === END: [2026-11-30] Инициализация глобального интервала SSH Keepalive из настроек ===
+// === START: [2026-12-01] Инициализация глобального SSH-ключа по умолчанию ===
+        crate::session::set_global_default_ssh_key(
+            store.default_ssh_key_mode,
+            store.default_ssh_key_path.clone(),
+        );
+// === END: [2026-12-01] Инициализация глобального SSH-ключа по умолчанию ===
         let default_user = store.default_username.clone();
         let store_default_cred = store.default_rdp_credential_id.clone();
         let font_family = store.font_family.clone();
@@ -181,6 +205,12 @@ impl SshApp {
             quick_connect_selected_idx: 0,
             quick_connect_protocol: ProtocolKind::Ssh,
             quick_connect_rdp_external: false,
+            quick_connect_key_path: String::new(),
+            key_picker_target: None,
+            key_paste_target: None,
+            key_paste_name: "id_ed25519".to_string(),
+            key_paste_content: String::new(),
+            key_paste_error: None,
             show_settings_modal: false,
             settings_tab: SettingsTab::Appearance,
             capturing_hotkey: None,
@@ -750,7 +780,9 @@ impl eframe::App for SshApp {
             || self.show_settings_modal
             || self.editing_profile.is_some()
             || self.renaming_tab_index.is_some()
-            || self.show_sftp_mkdir;
+            || self.show_sftp_mkdir
+            || self.key_picker_target.is_some()
+            || self.key_paste_target.is_some();
 
         let wants_kb_elsewhere = ctx.egui_wants_keyboard_input()
             && ctx.memory(|m| m.focused()) != Some(term_id);
@@ -808,6 +840,11 @@ impl eframe::App for SshApp {
         if self.editing_profile.is_some() {
             self.render_profile_editor_modal(ctx);
         }
+// === START: [2026-12-01] Модальные окна выбора и импорта приватного SSH-ключа ===
+        if self.key_picker_target.is_some() || self.key_paste_target.is_some() {
+            self.render_key_modals(ctx);
+        }
+// === END: [2026-12-01] Модальные окна выбора и импорта приватного SSH-ключа ===
 
         let dropped_files = ctx.input(|i| i.raw.dropped_files.clone());
         if !dropped_files.is_empty() {
@@ -988,7 +1025,11 @@ impl eframe::App for SshApp {
                     ui.vertical_centered(|ui| {
                         ui.add_space(120.0);
                         ui.heading(RichText::new("Нет активных сессий").color(Color32::WHITE));
-                        ui.label("Cmd+T — новая вкладка | Cmd+E — быстрое подключение к серверу");
+                        ui.label(format!(
+                            "{} — новая вкладка | {} — быстрое подключение к серверу",
+                            self.profile_store.hotkeys.new_local_tab.display_label(),
+                            self.profile_store.hotkeys.quick_connect.display_label()
+                        ));
                     });
                 });
         }

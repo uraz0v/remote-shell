@@ -1,6 +1,12 @@
 // === START: [2026-11-27] Высокоскоростной SFTP (буфер 1 МБ, pipelining, tcp_nodelay), прогресс, папки и мультивыбор ===
 // === START: [2026-11-27] Импорт SavedTab ===
-use crate::profile::{AuthType, Profile, SavedTab};
+// === START: [2026-12-01] Импорт DefaultSshKeyMode и хелперов путей ключей ===
+#[cfg(target_os = "android")]
+use crate::profile::app_data_dir;
+use crate::profile::{
+    expand_tilde_path, ssh_keys_dir, AuthType, DefaultSshKeyMode, Profile, SavedTab,
+};
+// === END: [2026-12-01] Импорт DefaultSshKeyMode и хелперов путей ключей ===
 // === END: [2026-11-27] Импорт SavedTab ===
 // === START: [2026-11-27] Импорт RdpSession ===
 use crate::rdp::{RdpSession, RdpStatus};
@@ -20,7 +26,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -28,6 +34,26 @@ const SFTP_CHUNK_SIZE: usize = 1024 * 1024; // 1 МБ буфер для макс
 
 // === START: [2026-11-30] Глобальный интервал SSH Keepalive и расписание пауз авто-реконнекта ===
 static SSH_KEEPALIVE_SECS: AtomicU32 = AtomicU32::new(15);
+
+// === START: [2026-12-01] Глобальный SSH-ключ по умолчанию (режим и путь к файлу) ===
+static GLOBAL_DEFAULT_SSH_KEY: OnceLock<Mutex<(DefaultSshKeyMode, String)>> = OnceLock::new();
+
+pub fn set_global_default_ssh_key(mode: DefaultSshKeyMode, path: String) {
+    let lock = GLOBAL_DEFAULT_SSH_KEY
+        .get_or_init(|| Mutex::new((DefaultSshKeyMode::System, String::new())));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = (mode, path);
+    }
+}
+
+fn global_default_ssh_key() -> (DefaultSshKeyMode, String) {
+    let lock = GLOBAL_DEFAULT_SSH_KEY
+        .get_or_init(|| Mutex::new((DefaultSshKeyMode::System, String::new())));
+    lock.lock()
+        .map(|g| g.clone())
+        .unwrap_or((DefaultSshKeyMode::System, String::new()))
+}
+// === END: [2026-12-01] Глобальный SSH-ключ по умолчанию (режим и путь к файлу) ===
 
 // === START: [2026-12-01] Лимит авто-попыток реконнекта и распознавание ошибок авторизации RDP ===
 pub const MAX_AUTO_RECONNECT_ATTEMPTS: u32 = 8;
@@ -290,6 +316,94 @@ fn set_conn_state(
 }
 // === END: [2026-11-30] Настройка TCP_KEEPALIVE и TCP_RXT_CONNDROPTIME/TCP_USER_TIMEOUT на сокете ===
 
+// === START: [2026-12-01] Авторизация по файлу ключа (раскрытие ~/, passphrase) и подробная диагностика ===
+fn try_pubkey_file(
+    sess: &Ssh2Session,
+    username: &str,
+    raw_path: &str,
+    passphrase: Option<&str>,
+) -> Result<(), String> {
+    let path = expand_tilde_path(raw_path);
+    if !path.exists() {
+        return Err(format!("Файл ключа не найден: {}", path.display()));
+    }
+    if let Err(err) = sess.userauth_pubkey_file(username, None, &path, None) {
+        if let Some(pw) = passphrase.filter(|s| !s.is_empty()) {
+            match sess.userauth_pubkey_file(username, None, &path, Some(pw)) {
+                Ok(()) if sess.authenticated() => return Ok(()),
+                Ok(()) => return Err(format!("Ключ {} отклонён сервером", path.display())),
+                Err(e2) => return Err(format!("Ключ {} не подошёл: {}", path.display(), e2)),
+            }
+        }
+        return Err(format!("Ключ {} не подошёл: {}", path.display(), err));
+    }
+    if sess.authenticated() {
+        Ok(())
+    } else {
+        Err(format!("Ключ {} отклонён сервером", path.display()))
+    }
+}
+
+fn try_system_keys(
+    sess: &Ssh2Session,
+    username: &str,
+    passphrase: Option<&str>,
+    auth_notes: &mut Vec<String>,
+) -> bool {
+    let _ = sess.userauth_agent(username);
+    if sess.authenticated() {
+        return true;
+    }
+
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        search_dirs.push(home.join(".ssh"));
+    }
+    search_dirs.push(ssh_keys_dir());
+    #[cfg(target_os = "android")]
+    search_dirs.push(app_data_dir().join("ssh"));
+
+    let mut tried_any = false;
+    for dir in search_dirs {
+        for key_name in ["id_ed25519", "id_rsa", "id_ecdsa"] {
+            let key_path = dir.join(key_name);
+            if key_path.exists() {
+                tried_any = true;
+                match try_pubkey_file(sess, username, &key_path.to_string_lossy(), passphrase) {
+                    Ok(()) => return true,
+                    Err(e) => auth_notes.push(e),
+                }
+            }
+        }
+    }
+    if !tried_any {
+        auth_notes.push("системные ключи (ssh-agent / ~/.ssh) не найдены".to_string());
+    }
+    false
+}
+
+fn try_password_auth(
+    sess: &Ssh2Session,
+    username: &str,
+    pwd: &str,
+    auth_notes: &mut Vec<String>,
+) -> bool {
+    if pwd.is_empty() {
+        return false;
+    }
+    if let Err(e) = sess.userauth_password(username, pwd) {
+        auth_notes.push(format!("пароль: {e}"));
+    }
+    if sess.authenticated() {
+        return true;
+    }
+    let mut prompter = PasswordPrompt(pwd.to_string());
+    if let Err(e) = sess.userauth_keyboard_interactive(username, &mut prompter) {
+        auth_notes.push(format!("keyboard-interactive: {e}"));
+    }
+    sess.authenticated()
+}
+
 /// Установление и аутентификация SSH-сессии по профилю
 fn establish_ssh_session(profile: &Profile) -> Result<Ssh2Session, String> {
     let tcp_addr = format!("{}:{}", profile.host, profile.port);
@@ -347,64 +461,77 @@ fn establish_ssh_session(profile: &Profile) -> Result<Ssh2Session, String> {
 // === END: [2026-11-27] Фильтрация supported_algs и fallback на системный ssh с legacy-флагами для Cisco ASA ===
 
     let mut authed = false;
+    let mut auth_notes: Vec<String> = Vec::new();
+    let pwd_opt = profile.session_password.as_deref();
 
-    if let Some(pwd) = &profile.session_password {
-        if !pwd.is_empty() {
-            if sess.userauth_password(&profile.username, pwd).is_ok() {
-                authed = sess.authenticated();
+    match &profile.auth_type {
+        AuthType::Password => {
+            if let Some(pwd) = pwd_opt {
+                authed = try_password_auth(&sess, &profile.username, pwd, &mut auth_notes);
+            } else {
+                auth_notes.push("пароль не указан".to_string());
+            }
+        }
+        AuthType::KeyFile(path) => {
+            if !path.trim().is_empty() {
+                match try_pubkey_file(&sess, &profile.username, path, pwd_opt) {
+                    Ok(()) => authed = true,
+                    Err(e) => auth_notes.push(e),
+                }
+            } else {
+                auth_notes.push("путь к файлу ключа пуст".to_string());
             }
             if !authed {
-                let mut prompter = PasswordPrompt(pwd.clone());
-                let _ = sess.userauth_keyboard_interactive(&profile.username, &mut prompter);
-                authed = sess.authenticated();
+                if let Some(pwd) = pwd_opt {
+                    authed = try_password_auth(&sess, &profile.username, pwd, &mut auth_notes);
+                }
             }
         }
-    }
-// === END: [2026-11-27] Настройка legacy-алгоритмов (Cisco ASA) и keyboard-interactive ===
-
-    if !authed {
-        if let AuthType::KeyFile(path) = &profile.auth_type {
-            let _ = sess.userauth_pubkey_file(&profile.username, None, Path::new(path), None);
-            authed = sess.authenticated();
+        AuthType::Default => {
+            let (def_mode, def_path) = global_default_ssh_key();
+            if def_mode == DefaultSshKeyMode::KeyFile && !def_path.trim().is_empty() {
+                match try_pubkey_file(&sess, &profile.username, &def_path, pwd_opt) {
+                    Ok(()) => authed = true,
+                    Err(e) => auth_notes.push(e),
+                }
+            } else {
+                authed = try_system_keys(&sess, &profile.username, pwd_opt, &mut auth_notes);
+            }
+            if !authed {
+                if let Some(pwd) = pwd_opt {
+                    authed = try_password_auth(&sess, &profile.username, pwd, &mut auth_notes);
+                }
+            }
         }
-    }
-
-    if !authed {
-        let _ = sess.userauth_agent(&profile.username);
-        authed = sess.authenticated();
-    }
-
-    if !authed {
-        let mut search_dirs: Vec<PathBuf> = Vec::new();
-        if let Some(home) = dirs::home_dir() {
-            search_dirs.push(home.join(".ssh"));
-        }
-        #[cfg(target_os = "android")]
-        search_dirs.push(crate::profile::app_data_dir().join("ssh"));
-
-        'key_search: for dir in search_dirs {
-            for key_name in ["id_ed25519", "id_rsa", "id_ecdsa"] {
-                let key_path = dir.join(key_name);
-                if key_path.exists() {
-                    let _ = sess.userauth_pubkey_file(&profile.username, None, &key_path, None);
-                    if sess.authenticated() {
-                        authed = true;
-                        break 'key_search;
-                    }
+        AuthType::Agent => {
+            authed = try_system_keys(&sess, &profile.username, pwd_opt, &mut auth_notes);
+            if !authed {
+                if let Some(pwd) = pwd_opt {
+                    authed = try_password_auth(&sess, &profile.username, pwd, &mut auth_notes);
                 }
             }
         }
     }
 
     if !authed {
+        let details = if auth_notes.is_empty() {
+            if cfg!(target_os = "android") {
+                "Укажите приватный ключ в ⚙ Настройки → 🔑 Учётные записи или введите пароль".to_string()
+            } else {
+                "Проверьте ключ или пароль.".to_string()
+            }
+        } else {
+            auth_notes.join("; ")
+        };
         return Err(format!(
-            "Ошибка авторизации для пользователя '{}'. Проверьте ключ или пароль.",
-            profile.username
+            "Ошибка авторизации для '{}': {}",
+            profile.username, details
         ));
     }
 
     Ok(sess)
 }
+// === END: [2026-12-01] Авторизация по файлу ключа (раскрытие ~/, passphrase) и подробная диагностика ===
 
 fn read_dir_entries(sftp: &Sftp, path: &Path) -> Result<Vec<RemoteFileEntry>, ssh2::Error> {
     let dir = sftp.readdir(path)?;
@@ -571,6 +698,7 @@ fn upload_recursive(
 
 // === START: [2026-11-27] Резервный PTY-транспорт через системный OpenSSH с legacy-алгоритмами для Cisco ASA ===
 // === START: [2026-11-30] Keepalive и отслеживание обрыва для резервного OpenSSH PTY ===
+#[cfg(not(target_os = "android"))]
 fn run_legacy_openssh_pty(
     profile: &Profile,
     term: &SharedTerminal,
@@ -580,25 +708,6 @@ fn run_legacy_openssh_pty(
     conn_state: &Arc<Mutex<SessionConnState>>,
     cancelled: &Arc<AtomicBool>,
 ) {
-    #[cfg(target_os = "android")]
-    {
-        let _ = (profile, rx, cols, rows);
-        let msg = "Режим совместимости OpenSSH недоступен на Android".to_string();
-        term.write_bytes(format!("\r\n[{}]\r\n", msg).as_bytes());
-        set_conn_state(
-            conn_state,
-            term,
-            cancelled,
-            SessionConnState::Disconnected {
-                reason: msg,
-                clean_exit: false,
-            },
-        );
-        return;
-    }
-
-    #[cfg(not(target_os = "android"))]
-    {
     let pty_system = native_pty_system();
     let pair = match pty_system.openpty(PtySize {
         rows,
@@ -793,7 +902,6 @@ fn run_legacy_openssh_pty(
             );
         }
     }
-    }
 // === END: [2026-11-30] Завершение дочернего процесса legacy OpenSSH PTY при закрытии сессии ===
 }
 // === END: [2026-11-30] Keepalive и отслеживание обрыва для резервного OpenSSH PTY ===
@@ -948,6 +1056,8 @@ impl Session {
             let sess = match establish_ssh_session(&p_clone) {
                 Ok(s) => s,
                 Err(err) => {
+// === START: [2026-12-01] На Android не запускать OpenSSH fallback, показывать реальную ошибку libssh2 ===
+                    #[cfg(not(target_os = "android"))]
                     if err.contains("-5")
                         || err.contains("Unable to exchange encryption keys")
                         || err.contains("Ошибка авторизации")
@@ -964,6 +1074,7 @@ impl Session {
                         );
                         return;
                     }
+// === END: [2026-12-01] На Android не запускать OpenSSH fallback, показывать реальную ошибку libssh2 ===
                     term_clone.write_bytes(format!("\r\n[{}]\r\n", err).as_bytes());
                     set_conn_state(
                         &conn_state,

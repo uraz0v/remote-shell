@@ -604,6 +604,20 @@ pub(super) fn render_rdp_pane(
                             modifiers,
                             ..
                         } => {
+// === START: [2026-12-01] Нормализация BrowserBack -> Escape на Android для RDP ===
+                            let key = if super::hotkeys::is_escape_key(key) {
+                                Key::Escape
+                            } else {
+                                key
+                            };
+                            let physical_key = physical_key.map(|k| {
+                                if super::hotkeys::is_escape_key(k) {
+                                    Key::Escape
+                                } else {
+                                    k
+                                }
+                            });
+// === END: [2026-12-01] Нормализация BrowserBack -> Escape на Android для RDP ===
                             if modifiers.mac_cmd || cur_mods.mac_cmd {
                                 if !pressed {
                                     continue;

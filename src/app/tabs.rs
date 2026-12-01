@@ -394,7 +394,7 @@ impl SshApp {
                                 self.renaming_just_started = false;
                             }
                             let enter = ui.input(|inp| inp.key_pressed(egui::Key::Enter));
-                            let esc = ui.input(|inp| inp.key_pressed(egui::Key::Escape));
+                            let esc = ui.input(super::hotkeys::escape_pressed);
                             if enter || resp.lost_focus() {
                                 let new_name = self.renaming_tab_buf.trim().to_string();
                                 if !new_name.is_empty() {
@@ -452,17 +452,23 @@ impl SshApp {
                                         ..Default::default()
                                     },
                                 );
-                                ui.add(egui::Button::selectable(is_active, job))
-                                    .interact(Sense::click_and_drag())
+// === START: [2026-12-01] На Android чистый Sense::click() для надёжного тапа по вкладкам ===
+                                let btn = ui.add(egui::Button::selectable(is_active, job));
+                                #[cfg(not(target_os = "android"))]
+                                let btn = btn.interact(Sense::click_and_drag());
+                                btn
                             } else {
                                 let rich = if is_active {
                                     RichText::new(label_text).color(text_col).strong()
                                 } else {
                                     RichText::new(label_text).color(text_col)
                                 };
-                                ui.add(egui::Button::selectable(is_active, rich))
-                                    .interact(Sense::click_and_drag())
+                                let btn = ui.add(egui::Button::selectable(is_active, rich));
+                                #[cfg(not(target_os = "android"))]
+                                let btn = btn.interact(Sense::click_and_drag());
+                                btn
                             };
+// === END: [2026-12-01] На Android чистый Sense::click() для надёжного тапа по вкладкам ===
                             let tab_resp = if let Some((_, Some(reason))) = conn_badge {
                                 let tip = if reason.starts_with("RDP:") {
                                     reason
@@ -721,9 +727,17 @@ impl SshApp {
 // === START: [2026-12-01] ASCII-иконки сплита для Android вместо отсутствующих глифов ◫/⬓ ===
                             let split_down_icon = if cfg!(target_os = "android") { "[=]" } else { "⬓" };
                             let split_right_icon = if cfg!(target_os = "android") { "[|]" } else { "◫" };
+                            let split_down_tip = format!(
+                                "Разделить вниз ({})",
+                                self.profile_store.hotkeys.split_down.display_label()
+                            );
+                            let split_right_tip = format!(
+                                "Разделить вправо ({})",
+                                self.profile_store.hotkeys.split_right.display_label()
+                            );
                             if ui
                                 .button(split_down_icon)
-                                .on_hover_text("Разделить вниз (Cmd+Shift+D)")
+                                .on_hover_text(split_down_tip)
                                 .clicked()
                             {
                                 self.pending_split = Some(false);
@@ -731,7 +745,7 @@ impl SshApp {
                             }
                             if ui
                                 .button(split_right_icon)
-                                .on_hover_text("Разделить вправо (Cmd+D)")
+                                .on_hover_text(split_right_tip)
                                 .clicked()
                             {
                                 self.pending_split = Some(true);
@@ -741,12 +755,16 @@ impl SshApp {
                         }
 // === END: [2026-11-27] Кнопки Broadcast и Split в верхней панели ===
 
+                        let qc_tip = format!(
+                            "Быстрое подключение ({})",
+                            self.profile_store.hotkeys.quick_connect.display_label()
+                        );
                         if ui
                             .button(
                                 RichText::new("🔌 Подключиться")
                                     .color(Color32::from_rgb(74, 222, 128)),
                             )
-                            .on_hover_text("Быстрое подключение (Cmd+E)")
+                            .on_hover_text(qc_tip)
                             .clicked()
                         {
                             self.pending_split = None;

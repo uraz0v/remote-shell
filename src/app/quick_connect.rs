@@ -1,5 +1,6 @@
 // === START: [2026-11-30] Модуль окна быстрого подключения Quick Connect (выделен из app.rs) ===
-use super::SshApp;
+use super::hotkeys::escape_pressed;
+use super::{KeyPickerTarget, SshApp};
 use crate::profile::{resolve_from_ssh_config, uuid_simple, AuthType, Profile, ProtocolKind};
 use eframe::egui::{
     self,
@@ -13,6 +14,7 @@ impl SshApp {
         self.quick_connect_just_opened = true;
         self.quick_connect_query.clear();
         self.quick_connect_password.clear();
+        self.quick_connect_key_path.clear();
         self.quick_connect_selected_idx = 0;
         self.quick_connect_username = self.profile_store.default_username.clone();
         self.quick_connect_protocol = ProtocolKind::Ssh;
@@ -63,13 +65,19 @@ impl SshApp {
         } else if is_cisco {
             Profile::new_cisco(host_clean, host_clean, user)
         } else {
+            let key_trimmed = self.quick_connect_key_path.trim();
+            let auth_type = if key_trimmed.is_empty() {
+                AuthType::Default
+            } else {
+                AuthType::KeyFile(key_trimmed.to_string())
+            };
             Profile {
                 id: uuid_simple(),
                 name: host_clean.to_string(),
                 host: host_clean.to_string(),
                 port,
                 username: user.to_string(),
-                auth_type: AuthType::Agent,
+                auth_type,
                 ..Default::default()
             }
         }
@@ -94,6 +102,9 @@ impl SshApp {
         } else {
             Some(self.quick_connect_password.clone())
         };
+        if !self.quick_connect_key_path.trim().is_empty() && profile.protocol == ProtocolKind::Ssh {
+            profile.auth_type = AuthType::KeyFile(self.quick_connect_key_path.trim().to_string());
+        }
 
         self.connect_with_profile(profile);
     }
@@ -130,6 +141,9 @@ impl SshApp {
         } else {
             Some(self.quick_connect_password.clone())
         };
+        if !self.quick_connect_key_path.trim().is_empty() && profile.protocol == ProtocolKind::Ssh {
+            profile.auth_type = AuthType::KeyFile(self.quick_connect_key_path.trim().to_string());
+        }
 
         self.connect_with_profile(profile);
     }
@@ -244,6 +258,22 @@ impl SshApp {
 
                 ui.add_space(4.0);
                 if self.quick_connect_protocol == ProtocolKind::Ssh {
+// === START: [2026-12-01] Выбор/вставка файла SSH-ключа прямо в Quick Connect ===
+                    ui.horizontal(|ui| {
+                        ui.label("Ключ SSH (опц.):");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.quick_connect_key_path)
+                                .desired_width(180.0)
+                                .hint_text("по умолчанию из настроек"),
+                        );
+                        if ui.button("📂").on_hover_text("Выбрать файл ключа").clicked() {
+                            self.trigger_key_file_picker(KeyPickerTarget::QuickConnect);
+                        }
+                        if ui.button("📋").on_hover_text("Вставить текст ключа (PEM)").clicked() {
+                            self.open_key_paste_modal(KeyPickerTarget::QuickConnect);
+                        }
+                    });
+// === END: [2026-12-01] Выбор/вставка файла SSH-ключа прямо в Quick Connect ===
                     ui.checkbox(
                         &mut self.quick_connect_cisco,
                         "🛡 Режим Cisco ASA / Network Hardware (VT100 + Paste Delay)",
@@ -410,15 +440,17 @@ impl SshApp {
                 }
 
                 ui.separator();
+                let key_modal_open =
+                    self.key_picker_target.is_some() || self.key_paste_target.is_some();
                 let (enter_plain, shift_enter, cmd_enter, esc_pressed) = ui.input(|i| {
                     let eff = super::hotkeys::effective_modifiers(i);
                     let cmd = eff.mac_cmd || eff.command || eff.ctrl;
                     let shift = eff.shift;
                     (
-                        i.key_pressed(Key::Enter) && !cmd && !shift,
-                        i.key_pressed(Key::Enter) && shift && !cmd,
-                        i.key_pressed(Key::Enter) && cmd,
-                        i.key_pressed(Key::Escape),
+                        i.key_pressed(Key::Enter) && !cmd && !shift && !key_modal_open,
+                        i.key_pressed(Key::Enter) && shift && !cmd && !key_modal_open,
+                        i.key_pressed(Key::Enter) && cmd && !key_modal_open,
+                        escape_pressed(i) && !key_modal_open,
                     )
                 });
 

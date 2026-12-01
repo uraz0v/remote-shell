@@ -61,7 +61,10 @@ impl SshApp {
                 mods.ctrl
             };
 
-            if cmd_key && !mods.shift && !mods.alt {
+// === START: [2026-12-01] Переключение вкладок по Ctrl+1..9 и Ctrl+Shift+1..9 на Android ===
+            let tab_switch_mods = (cmd_key && !mods.shift && !mods.alt)
+                || (cfg!(target_os = "android") && mods.ctrl && !mods.alt && !mods.mac_cmd);
+            if tab_switch_mods {
                 const DIGIT_KEYS: [Key; 9] = [
                     Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5,
                     Key::Num6, Key::Num7, Key::Num8, Key::Num9,
@@ -72,6 +75,7 @@ impl SshApp {
                     }
                 }
             }
+// === END: [2026-12-01] Переключение вкладок по Ctrl+1..9 и Ctrl+Shift+1..9 на Android ===
 
             if hotkey_matches(input, &hk.new_local_tab) {
                 list.push(ShortcutAction::NewLocalTab);
@@ -459,6 +463,15 @@ fn key_pressed_any(input: &egui::InputState, k: Key) -> bool {
         )
     })
 }
+
+pub(super) fn is_escape_key(key: Key) -> bool {
+    key == Key::Escape || (cfg!(target_os = "android") && key == Key::BrowserBack)
+}
+
+pub(super) fn escape_pressed(input: &egui::InputState) -> bool {
+    input.key_pressed(Key::Escape)
+        || (cfg!(target_os = "android") && input.key_pressed(Key::BrowserBack))
+}
 // === END: [2026-12-01] Восстановление модификаторов клавиатуры на Android (winit 0.30.13 не шлёт ModifiersChanged) ===
 
 fn hotkey_matches(input: &egui::InputState, hb: &HotkeyBinding) -> bool {
@@ -500,7 +513,9 @@ pub(super) fn is_rdp_reserved_app_hotkey(
         modifiers.ctrl
     };
 
-    if cmd_held && !modifiers.shift && !modifiers.alt {
+    let android_tab_switch =
+        cfg!(target_os = "android") && modifiers.ctrl && !modifiers.alt && !modifiers.mac_cmd;
+    if (cmd_held && !modifiers.shift && !modifiers.alt) || android_tab_switch {
         const DIGIT_KEYS: [Key; 9] = [
             Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5,
             Key::Num6, Key::Num7, Key::Num8, Key::Num9,

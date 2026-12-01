@@ -208,7 +208,7 @@ impl SshApp {
                             self.show_sftp_mkdir = false;
                         }
                         if ui.button("Отмена").clicked()
-                            || ui.input(|i| i.key_pressed(Key::Escape))
+                            || ui.input(super::hotkeys::escape_pressed)
                         {
                             self.show_sftp_mkdir = false;
                         }

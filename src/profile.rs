@@ -92,12 +92,31 @@ pub fn vault_key_for_credential(id: &str) -> String {
 }
 // === END: [2026-11-27] Поддержка протоколов SSH/RDP и настроек RDP в Profile ===
 
+// === START: [2026-12-01] Режим приватного SSH-ключа по умолчанию и варианты AuthType::Default ===
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum DefaultSshKeyMode {
+    #[default]
+    System,
+    KeyFile,
+}
+
+impl DefaultSshKeyMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::System => "Системное хранилище (ssh-agent / ~/.ssh)",
+            Self::KeyFile => "Файл приватного ключа",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AuthType {
+    Default,
     Password,
     KeyFile(String),
     Agent,
 }
+// === END: [2026-12-01] Режим приватного SSH-ключа по умолчанию и варианты AuthType::Default ===
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Profile {
@@ -171,7 +190,7 @@ impl Default for Profile {
             host: "127.0.0.1".to_string(),
             port: 22,
             username: whoami(),
-            auth_type: AuthType::Agent,
+            auth_type: AuthType::Default,
             cisco_mode: false,
             paste_line_delay_ms: 0,
             term_type: "xterm-256color".to_string(),
@@ -427,6 +446,12 @@ pub struct ProfileStore {
     #[serde(default = "default_true")]
     pub android_hide_status_bar: bool,
 // === END: [2026-12-01] Настройка скрытия системного статус-бара на Android ===
+// === START: [2026-12-01] Глобальный SSH-ключ по умолчанию (режим и путь к файлу) ===
+    #[serde(default)]
+    pub default_ssh_key_mode: DefaultSshKeyMode,
+    #[serde(default)]
+    pub default_ssh_key_path: String,
+// === END: [2026-12-01] Глобальный SSH-ключ по умолчанию (режим и путь к файлу) ===
     #[serde(default)]
     pub saved_tabs: Vec<SavedTab>,
     #[serde(default)]
@@ -527,6 +552,15 @@ impl HotkeyBinding {
     }
 
     pub fn display_label(&self) -> String {
+// === START: [2026-12-01] Подсказка Ctrl+Shift+<key> на Android вместо Win/Cmd ===
+        if cfg!(target_os = "android") && self.cmd && !self.shift && !self.alt {
+            return if self.key.is_empty() {
+                "Ctrl+Shift".to_string()
+            } else {
+                format!("Ctrl+Shift+{}", self.key)
+            };
+        }
+// === END: [2026-12-01] Подсказка Ctrl+Shift+<key> на Android вместо Win/Cmd ===
         let mut parts = Vec::new();
         if self.cmd {
             parts.push(if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" });
@@ -681,6 +715,10 @@ impl Default for ProfileStore {
 // === START: [2026-12-01] Значение по умолчанию android_hide_status_bar ===
             android_hide_status_bar: true,
 // === END: [2026-12-01] Значение по умолчанию android_hide_status_bar ===
+// === START: [2026-12-01] Значения по умолчанию default_ssh_key_mode и default_ssh_key_path ===
+            default_ssh_key_mode: DefaultSshKeyMode::System,
+            default_ssh_key_path: String::new(),
+// === END: [2026-12-01] Значения по умолчанию default_ssh_key_mode и default_ssh_key_path ===
             saved_tabs: Vec::new(),
             saved_active_tab: 0,
         }
@@ -768,6 +806,10 @@ impl ProfileStore {
 // === START: [2026-12-01] Значение по умолчанию android_hide_status_bar ===
             android_hide_status_bar: true,
 // === END: [2026-12-01] Значение по умолчанию android_hide_status_bar ===
+// === START: [2026-12-01] Значения по умолчанию default_ssh_key_mode и default_ssh_key_path ===
+            default_ssh_key_mode: DefaultSshKeyMode::System,
+            default_ssh_key_path: String::new(),
+// === END: [2026-12-01] Значения по умолчанию default_ssh_key_mode и default_ssh_key_path ===
             saved_tabs: Vec::new(),
             saved_active_tab: 0,
             saved_credentials: Vec::new(),
@@ -1053,6 +1095,120 @@ pub fn delete_vault_password(key: &str) {
     }
 }
 
+// === START: [2026-12-01] Раскрытие ~/, импорт приватного ключа (chmod 600) и поиск файлов ключей ===
+pub fn expand_tilde_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        return dirs::home_dir().unwrap_or_else(|| PathBuf::from(trimmed));
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
+pub fn ssh_keys_dir() -> PathBuf {
+    app_data_dir().join("keys")
+}
+
+pub fn import_ssh_key_content(name: &str, content: &str) -> Result<PathBuf, String> {
+    let body = content.trim();
+    if body.is_empty() {
+        return Err("Текст приватного ключа пуст".to_string());
+    }
+    let clean: String = name
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .collect();
+    let clean = clean.trim_start_matches('.').to_string();
+    let filename = if clean.is_empty() {
+        "id_ed25519".to_string()
+    } else {
+        clean
+    };
+
+    let dir = ssh_keys_dir();
+    fs::create_dir_all(&dir).map_err(|e| format!("Не удалось создать папку ключей: {e}"))?;
+    let path = dir.join(filename);
+    let mut normalized = body.replace("\r\n", "\n");
+    normalized.push('\n');
+    fs::write(&path, normalized.as_bytes())
+        .map_err(|e| format!("Не удалось сохранить ключ: {e}"))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
+
+    Ok(path)
+}
+
+fn is_candidate_key_file(path: &PathBuf, in_ssh_dir: bool) -> bool {
+    let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !in_ssh_dir && fname.starts_with('.') {
+        return false;
+    }
+    let lower = fname.to_ascii_lowercase();
+    if lower.ends_with(".pub")
+        || lower.starts_with("known_hosts")
+        || lower == "config"
+        || lower == "authorized_keys"
+        || lower.ends_with(".apk")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".png")
+        || lower.ends_with(".pdf")
+        || lower.ends_with(".xlsx")
+        || lower.ends_with(".docx")
+        || lower.ends_with(".zip")
+        || lower.ends_with(".mp4")
+    {
+        return false;
+    }
+    fs::metadata(path)
+        .map(|m| m.is_file() && m.len() > 0 && m.len() <= 65_536)
+        .unwrap_or(false)
+}
+
+pub fn discover_ssh_key_files() -> Vec<PathBuf> {
+    let mut dirs_to_scan: Vec<(PathBuf, bool)> = vec![
+        (ssh_keys_dir(), true),
+        (app_data_dir().join("ssh"), true),
+    ];
+    #[cfg(not(target_os = "android"))]
+    if let Some(home) = dirs::home_dir() {
+        dirs_to_scan.push((home.join(".ssh"), true));
+    }
+    #[cfg(target_os = "android")]
+    {
+        dirs_to_scan.push((
+            PathBuf::from("/sdcard/Android/data/com.urazov.sshclient/files"),
+            false,
+        ));
+        dirs_to_scan.push((PathBuf::from("/sdcard/Download"), false));
+    }
+
+    let mut result = Vec::new();
+    for (dir, in_ssh_dir) in dirs_to_scan {
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if is_candidate_key_file(&p, in_ssh_dir) && !result.contains(&p) {
+                    result.push(p);
+                }
+            }
+        }
+    }
+    result
+}
+// === END: [2026-12-01] Раскрытие ~/, импорт приватного ключа (chmod 600) и поиск файлов ключей ===
+
 // === START: [2026-11-30] Unit-тест совместимости формата vault.dat (sha2 0.11 + aes-gcm 0.11) ===
 #[cfg(test)]
 mod tests {
@@ -1083,6 +1239,31 @@ mod tests {
             .unwrap();
         assert_eq!(decrypted, plain);
     }
+
+// === START: [2026-12-01] Unit-тесты для expand_tilde_path, import_ssh_key_content и AuthType::Default ===
+    #[test]
+    fn expand_tilde_and_default_key_serde() {
+        let expanded = super::expand_tilde_path("~/.ssh/id_ed25519");
+        if let Some(home) = dirs::home_dir() {
+            assert_eq!(expanded, home.join(".ssh/id_ed25519"));
+        }
+        assert_eq!(
+            super::expand_tilde_path("/data/user/0/key"),
+            std::path::PathBuf::from("/data/user/0/key")
+        );
+
+        let err = super::import_ssh_key_content("test", "   ").unwrap_err();
+        assert!(err.contains("пуст"));
+
+        let json = serde_json::to_string(&super::AuthType::Default).unwrap();
+        let back: super::AuthType = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, super::AuthType::Default);
+
+        let mode_json = serde_json::to_string(&super::DefaultSshKeyMode::KeyFile).unwrap();
+        let mode_back: super::DefaultSshKeyMode = serde_json::from_str(&mode_json).unwrap();
+        assert_eq!(mode_back, super::DefaultSshKeyMode::KeyFile);
+    }
+// === END: [2026-12-01] Unit-тесты для expand_tilde_path, import_ssh_key_content и AuthType::Default ===
 }
 // === END: [2026-11-30] Unit-тест совместимости формата vault.dat (sha2 0.11 + aes-gcm 0.11) ===
 // === END: [2026-11-27] Зашифрованное локальное хранилище паролей (vault.dat, AES-256-GCM) ===
