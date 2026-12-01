@@ -680,7 +680,12 @@ fn render_single_pane(
                                 continue;
                             }
                         }
-                        if ev_mods.mac_cmd || ev_mods.command {
+                        if (ev_mods.mac_cmd || ev_mods.command)
+                            && !matches!(
+                                *key,
+                                Key::PageUp | Key::PageDown | Key::Home | Key::End | Key::F1 | Key::F2 | Key::F3 | Key::F4 | Key::F5 | Key::F6 | Key::F7 | Key::F8 | Key::F9 | Key::F10 | Key::F11 | Key::F12
+                            )
+                        {
                             continue;
                         }
 

@@ -819,14 +819,9 @@ impl eframe::App for SshApp {
                         continue;
                     }
 
-                    // 3. F1-F12 по выбранному модификатору (по умолчанию Command + 1..0/-/=)
+                    // 3. F1-F12 по выбранному модификатору (по умолчанию Правый Ctrl + 1..0/-/=)
                     let fkey_trigger = match fkey_mod {
-                        AndroidFKeyModifier::Command => {
-                            primary_mod != PrimaryHotkeyModifier::Command
-                                && super_now
-                                && !ctrl_now
-                                && !alt_now
-                        }
+                        AndroidFKeyModifier::Command => super_now && !ctrl_now && !alt_now,
                         AndroidFKeyModifier::Alt => {
                             primary_mod != PrimaryHotkeyModifier::Alt
                                 && alt_now
@@ -853,6 +848,32 @@ impl eframe::App for SshApp {
                                 pressed,
                                 repeat,
                                 modifiers,
+                            });
+                            continue;
+                        }
+                    }
+
+                    // 3b. Command + стрелки -> PageUp/PageDown/Home/End и пропуск уже переназначенных навигационных клавиш
+                    if super_now && !ctrl_now && !alt_now {
+                        let mapped_nav = match phys {
+                            Key::ArrowUp => Some(Key::PageUp),
+                            Key::ArrowDown => Some(Key::PageDown),
+                            Key::ArrowLeft => Some(Key::Home),
+                            Key::ArrowRight => Some(Key::End),
+                            Key::PageUp | Key::PageDown | Key::Home | Key::End => Some(phys),
+                            _ => None,
+                        };
+                        if let Some(nav_key) = mapped_nav {
+                            suppress_next_text = pressed;
+                            out.push(Event::Key {
+                                key: nav_key,
+                                physical_key: Some(nav_key),
+                                pressed,
+                                repeat,
+                                modifiers: Modifiers {
+                                    shift: shift_now,
+                                    ..Modifiers::NONE
+                                },
                             });
                             continue;
                         }
