@@ -430,11 +430,12 @@ pub(super) fn render_rdp_pane(
                     && !rcx.wants_kb_elsewhere
                     && !rcx.suppress_input
                     && rcx.ctx.input(|i| {
+                        let mods = super::hotkeys::effective_modifiers(i);
                         i.key_pressed(Key::Enter)
-                            && !i.modifiers.ctrl
-                            && !i.modifiers.alt
-                            && !i.modifiers.mac_cmd
-                            && !i.modifiers.command
+                            && !mods.ctrl
+                            && !mods.alt
+                            && !mods.mac_cmd
+                            && !mods.command
                     })
                 {
                     overlay_reconnect = true;
@@ -549,7 +550,9 @@ pub(super) fn render_rdp_pane(
             }
 
             if is_active && !rcx.wants_kb_elsewhere && !rcx.suppress_input {
-                let cur_mods = rcx.ctx.input(|i| i.modifiers);
+// === START: [2026-12-01] Учёт восстановленных модификаторов клавиатуры в RDP на Android ===
+                let cur_mods = rcx.ctx.input(super::hotkeys::effective_modifiers);
+// === END: [2026-12-01] Учёт восстановленных модификаторов клавиатуры в RDP на Android ===
                 if cur_mods.ctrl != rcx.rdp_prev_mods.ctrl {
                     rdp.send_key_scancode(ironrdp_input::Scancode::from_u16(0x1D), cur_mods.ctrl);
                 }

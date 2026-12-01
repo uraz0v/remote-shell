@@ -239,9 +239,44 @@ pub fn run_desktop() -> Result<(), eframe::Error> {
     )
 }
 
+// === START: [2026-12-01] Управление статус-баром и верхним отступом Android (NativeActivity) ===
+#[cfg(target_os = "android")]
+static ANDROID_APP: std::sync::OnceLock<winit::platform::android::activity::AndroidApp> =
+    std::sync::OnceLock::new();
+
+#[cfg(target_os = "android")]
+pub fn apply_android_status_bar(hide: bool) {
+    use winit::platform::android::activity::WindowManagerFlags;
+    if let Some(app) = ANDROID_APP.get() {
+        if hide {
+            app.set_window_flags(
+                WindowManagerFlags::FULLSCREEN,
+                WindowManagerFlags::FORCE_NOT_FULLSCREEN,
+            );
+        } else {
+            app.set_window_flags(
+                WindowManagerFlags::FORCE_NOT_FULLSCREEN,
+                WindowManagerFlags::FULLSCREEN,
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+pub fn android_top_inset_px() -> i32 {
+    ANDROID_APP
+        .get()
+        .map(|a| a.content_rect().top.max(0))
+        .unwrap_or(0)
+}
+// === END: [2026-12-01] Управление статус-баром и верхним отступом Android (NativeActivity) ===
+
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub fn android_main(app: winit::platform::android::activity::AndroidApp) {
+// === START: [2026-12-01] Сохранение AndroidApp для управления окном и инсетами ===
+    let _ = ANDROID_APP.set(app.clone());
+// === END: [2026-12-01] Сохранение AndroidApp для управления окном и инсетами ===
     if let Some(dir) = app.internal_data_path() {
         profile::set_app_data_dir(dir);
     }

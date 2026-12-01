@@ -468,22 +468,39 @@ fn render_single_pane(
             *rcx.toggle_notify_idx = Some(pane_idx);
         }
         ui.separator();
-        if ui.button("◫ Разделить вправо (SSH / Quick Connect)").clicked() {
+// === START: [2026-12-01] ASCII-иконки сплита в контекстном меню на Android ===
+        let (lbl_ssh_h, lbl_ssh_v, lbl_loc_h, lbl_loc_v) = if cfg!(target_os = "android") {
+            (
+                "[|] Разделить вправо (SSH / Quick Connect)",
+                "[=] Разделить вниз (SSH / Quick Connect)",
+                "[|] Локальный терминал вправо",
+                "[=] Локальный терминал вниз",
+            )
+        } else {
+            (
+                "◫ Разделить вправо (SSH / Quick Connect)",
+                "⬓ Разделить вниз (SSH / Quick Connect)",
+                "◫ Локальный терминал вправо",
+                "⬓ Локальный терминал вниз",
+            )
+        };
+        if ui.button(lbl_ssh_h).clicked() {
             ctx_split_ssh_h = true;
             ui.close();
         }
-        if ui.button("⬓ Разделить вниз (SSH / Quick Connect)").clicked() {
+        if ui.button(lbl_ssh_v).clicked() {
             ctx_split_ssh_v = true;
             ui.close();
         }
-        if ui.button("◫ Локальный терминал вправо").clicked() {
+        if ui.button(lbl_loc_h).clicked() {
             ctx_split_loc_h = true;
             ui.close();
         }
-        if ui.button("⬓ Локальный терминал вниз").clicked() {
+        if ui.button(lbl_loc_v).clicked() {
             ctx_split_loc_v = true;
             ui.close();
         }
+// === END: [2026-12-01] ASCII-иконки сплита в контекстном меню на Android ===
         if has_prof && ui.button("📄 Дублировать SSH вправо").clicked() {
             ctx_dup_h = true;
             ui.close();
@@ -556,6 +573,8 @@ fn render_single_pane(
             .unwrap_or(false);
 
         rcx.ctx.input(|i| {
+// === START: [2026-12-01] Учёт восстановленных модификаторов (Ctrl/Alt/Shift/⌘) при вводе в терминал на Android ===
+            let eff_mods = super::hotkeys::effective_modifiers(i);
             #[cfg(target_os = "android")]
             let android_alt_fn_active = i.events.iter().any(|ev| {
                 matches!(
@@ -565,11 +584,14 @@ fn render_single_pane(
                         pressed: true,
                         modifiers,
                         ..
-                    } if modifiers.alt
-                        && !modifiers.ctrl
-                        && !modifiers.mac_cmd
-                        && !modifiers.command
-                        && super::hotkeys::alt_key_to_fkey(*key).is_some()
+                    } if {
+                        let em = super::hotkeys::merge_modifiers(*modifiers, eff_mods);
+                        em.alt
+                            && !em.ctrl
+                            && !em.mac_cmd
+                            && !em.command
+                            && super::hotkeys::alt_key_to_fkey(*key).is_some()
+                    }
                 )
             });
 
@@ -580,13 +602,13 @@ fn render_single_pane(
                     }
                     egui::Event::Text(text) => {
                         #[cfg(target_os = "android")]
-                        if android_alt_fn_active && i.modifiers.alt {
+                        if android_alt_fn_active && eff_mods.alt {
                             continue;
                         }
                         if !is_ssh_disconnected
-                            && !i.modifiers.command
-                            && !i.modifiers.ctrl
-                            && !i.modifiers.mac_cmd
+                            && !eff_mods.command
+                            && !eff_mods.ctrl
+                            && !eff_mods.mac_cmd
                         {
                             rcx.pending_input.extend_from_slice(text.as_bytes());
                         }
@@ -597,29 +619,33 @@ fn render_single_pane(
                         modifiers,
                         ..
                     } => {
+                        let ev_mods = super::hotkeys::merge_modifiers(*modifiers, eff_mods);
                         if is_ssh_disconnected {
                             if *key == Key::Enter
-                                && !modifiers.ctrl
-                                && !modifiers.alt
-                                && !modifiers.mac_cmd
-                                && !modifiers.command
+                                && !ev_mods.ctrl
+                                && !ev_mods.alt
+                                && !ev_mods.mac_cmd
+                                && !ev_mods.command
                             {
                                 *rcx.reconnect_pane_idx = Some(pane_idx);
                             }
                             continue;
                         }
-                        if modifiers.ctrl && !modifiers.mac_cmd {
+                        if ev_mods.ctrl
+                            && !ev_mods.mac_cmd
+                            && !(cfg!(target_os = "android") && ev_mods.shift)
+                        {
                             if let Some(ctrl_byte) = key_to_ctrl_byte(*key) {
                                 rcx.pending_input.push(ctrl_byte);
                                 continue;
                             }
                         }
-                        if modifiers.mac_cmd || modifiers.command {
+                        if ev_mods.mac_cmd || ev_mods.command {
                             continue;
                         }
 
                         #[cfg(target_os = "android")]
-                        if modifiers.alt && !modifiers.ctrl {
+                        if ev_mods.alt && !ev_mods.ctrl {
                             if let Some(fk) = super::hotkeys::alt_key_to_fkey(*key) {
                                 let seq: &[u8] = match fk {
                                     Key::F1 => b"\x1bOP",
@@ -653,7 +679,8 @@ fn render_single_pane(
                             }
                         }
 
-                        let is_alt = modifiers.alt;
+                        let is_alt = ev_mods.alt;
+// === END: [2026-12-01] Учёт восстановленных модификаторов (Ctrl/Alt/Shift/⌘) при вводе в терминал на Android ===
                         match key {
                             Key::Enter => rcx.pending_input.push(b'\r'),
                             Key::Backspace => rcx.pending_input.push(0x7f),

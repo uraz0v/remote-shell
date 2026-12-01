@@ -152,6 +152,15 @@ impl SshApp {
         let store_default_cred = store.default_rdp_credential_id.clone();
         let font_family = store.font_family.clone();
         Self::setup_fonts(&cc.egui_ctx, &font_family);
+// === START: [2026-12-01] Применение настройки статус-бара и тач-допуска клика на Android ===
+        #[cfg(target_os = "android")]
+        {
+            crate::apply_android_status_bar(store.android_hide_status_bar);
+            cc.egui_ctx.options_mut(|o| {
+                o.input_options.max_click_dist = 18.0;
+            });
+        }
+// === END: [2026-12-01] Применение настройки статус-бара и тач-допуска клика на Android ===
 
         let mut app = Self {
             profile_store: store,
@@ -420,6 +429,15 @@ impl SshApp {
             (TextStyle::Monospace, FontId::new(ui_sz, FontFamily::Monospace)),
         ]
         .into();
+// === START: [2026-12-01] Комфортные размеры и радиус нажатия виджетов для сенсорного экрана Android ===
+        #[cfg(target_os = "android")]
+        {
+            style.interaction.interact_radius = 8.0;
+            style.spacing.button_padding = Vec2::new(10.0, 6.0);
+            style.spacing.interact_size.y = 32.0;
+            style.spacing.item_spacing = Vec2::new(8.0, 6.0);
+        }
+// === END: [2026-12-01] Комфортные размеры и радиус нажатия виджетов для сенсорного экрана Android ===
         ctx.set_global_style(style);
     }
 

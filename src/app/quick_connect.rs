@@ -411,8 +411,9 @@ impl SshApp {
 
                 ui.separator();
                 let (enter_plain, shift_enter, cmd_enter, esc_pressed) = ui.input(|i| {
-                    let cmd = i.modifiers.mac_cmd || i.modifiers.command || i.modifiers.ctrl;
-                    let shift = i.modifiers.shift;
+                    let eff = super::hotkeys::effective_modifiers(i);
+                    let cmd = eff.mac_cmd || eff.command || eff.ctrl;
+                    let shift = eff.shift;
                     (
                         i.key_pressed(Key::Enter) && !cmd && !shift,
                         i.key_pressed(Key::Enter) && shift && !cmd,

@@ -423,6 +423,10 @@ pub struct ProfileStore {
     #[serde(default = "default_true")]
     pub ssh_auto_reconnect: bool,
 // === END: [2026-11-30] Настройки SSH Keepalive и авто-реконнекта при обрыве (сон/VPN) ===
+// === START: [2026-12-01] Настройка скрытия системного статус-бара на Android ===
+    #[serde(default = "default_true")]
+    pub android_hide_status_bar: bool,
+// === END: [2026-12-01] Настройка скрытия системного статус-бара на Android ===
     #[serde(default)]
     pub saved_tabs: Vec<SavedTab>,
     #[serde(default)]
@@ -674,6 +678,9 @@ impl Default for ProfileStore {
             ssh_keepalive_secs: default_ssh_keepalive_secs(),
             ssh_auto_reconnect: true,
 // === END: [2026-11-30] Значения по умолчанию ssh_keepalive_secs и ssh_auto_reconnect ===
+// === START: [2026-12-01] Значение по умолчанию android_hide_status_bar ===
+            android_hide_status_bar: true,
+// === END: [2026-12-01] Значение по умолчанию android_hide_status_bar ===
             saved_tabs: Vec::new(),
             saved_active_tab: 0,
         }
@@ -758,6 +765,9 @@ impl ProfileStore {
             ssh_keepalive_secs: default_ssh_keepalive_secs(),
             ssh_auto_reconnect: true,
 // === END: [2026-11-30] Значения по умолчанию ssh_keepalive_secs и ssh_auto_reconnect ===
+// === START: [2026-12-01] Значение по умолчанию android_hide_status_bar ===
+            android_hide_status_bar: true,
+// === END: [2026-12-01] Значение по умолчанию android_hide_status_bar ===
             saved_tabs: Vec::new(),
             saved_active_tab: 0,
             saved_credentials: Vec::new(),

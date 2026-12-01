@@ -332,11 +332,32 @@ impl Tab {
 impl SshApp {
     pub(super) fn render_top_bar(&mut self, ui: &mut egui::Ui, palette: &crate::terminal::ThemePalette) {
         let ctx = &ui.ctx().clone();
+// === START: [2026-12-01] Безопасный верхний отступ панели под статус-баром Android ===
+        #[cfg(target_os = "android")]
+        let top_bar_margin = {
+            let raw_inset_pt =
+                (crate::android_top_inset_px() as f32 / ctx.pixels_per_point()).clamp(0.0, 80.0);
+            let inset_pt = if self.profile_store.android_hide_status_bar || raw_inset_pt >= 16.0 {
+                raw_inset_pt
+            } else {
+                32.0
+            };
+            let top_margin = (inset_pt.round() as i32 + 8).clamp(8, 100) as i8;
+            egui::Margin {
+                left: 10,
+                right: 10,
+                top: top_margin,
+                bottom: 8,
+            }
+        };
+        #[cfg(not(target_os = "android"))]
+        let top_bar_margin = egui::Margin::symmetric(8, 5);
+// === END: [2026-12-01] Безопасный верхний отступ панели под статус-баром Android ===
         egui::Panel::top("top_unified_bar")
             .frame(
                 egui::Frame::NONE
                     .fill(palette.ui_bar_bg)
-                    .inner_margin(egui::Margin::symmetric(8, 5))
+                    .inner_margin(top_bar_margin)
                     .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(32, 36, 46))),
             )
             .show(ui, |ui| {
@@ -697,8 +718,11 @@ impl SshApp {
                                     tab.reconnect_all(ctx_opt);
                                 }
                             }
+// === START: [2026-12-01] ASCII-иконки сплита для Android вместо отсутствующих глифов ◫/⬓ ===
+                            let split_down_icon = if cfg!(target_os = "android") { "[=]" } else { "⬓" };
+                            let split_right_icon = if cfg!(target_os = "android") { "[|]" } else { "◫" };
                             if ui
-                                .button("⬓")
+                                .button(split_down_icon)
                                 .on_hover_text("Разделить вниз (Cmd+Shift+D)")
                                 .clicked()
                             {
@@ -706,13 +730,14 @@ impl SshApp {
                                 self.open_quick_connect();
                             }
                             if ui
-                                .button("◫")
+                                .button(split_right_icon)
                                 .on_hover_text("Разделить вправо (Cmd+D)")
                                 .clicked()
                             {
                                 self.pending_split = Some(true);
                                 self.open_quick_connect();
                             }
+// === END: [2026-12-01] ASCII-иконки сплита для Android вместо отсутствующих глифов ◫/⬓ ===
                         }
 // === END: [2026-11-27] Кнопки Broadcast и Split в верхней панели ===
 

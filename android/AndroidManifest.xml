@@ -5,15 +5,17 @@
     android:versionCode="1"
     android:versionName="0.1.0">
 
+    <!-- === START: [2026-12-01] targetSdkVersion 34 без принудительного edge-to-edge, hardwareAccelerated и тема Fullscreen === -->
     <uses-sdk
         android:minSdkVersion="26"
-        android:targetSdkVersion="35" />
+        android:targetSdkVersion="34" />
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <application
         android:allowBackup="false"
+        android:hardwareAccelerated="true"
         android:hasCode="false"
         android:icon="@mipmap/ic_launcher"
         android:label="Urazov SSH">
@@ -21,7 +23,9 @@
             android:name="android.app.NativeActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode"
             android:exported="true"
+            android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"
             android:windowSoftInputMode="adjustResize">
+    <!-- === END: [2026-12-01] targetSdkVersion 34 без принудительного edge-to-edge, hardwareAccelerated и тема Fullscreen === -->
             <meta-data
                 android:name="android.app.lib_name"
                 android:value="ssh_client" />

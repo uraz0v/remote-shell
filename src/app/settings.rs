@@ -107,6 +107,26 @@ impl SshApp {
                             .num_columns(2)
                             .spacing([12.0, 10.0])
                             .show(ui, |ui| {
+// === START: [2026-12-01] Переключатель системного статус-бара Android в настройках ===
+                                #[cfg(target_os = "android")]
+                                {
+                                    ui.label("Статус-бар Android:");
+                                    if ui
+                                        .checkbox(
+                                            &mut self.profile_store.android_hide_status_bar,
+                                            "Скрывать системный статус-бар (полный экран)",
+                                        )
+                                        .on_hover_text("При отключении статус-бар виден постоянно, а верхняя панель сдвигается ниже него")
+                                        .changed()
+                                    {
+                                        crate::apply_android_status_bar(
+                                            self.profile_store.android_hide_status_bar,
+                                        );
+                                        save_now = true;
+                                    }
+                                    ui.end_row();
+                                }
+// === END: [2026-12-01] Переключатель системного статус-бара Android в настройках ===
                                 ui.label("Масштаб интерфейса:");
                                 ui.horizontal(|ui| {
                                     if ui
@@ -451,6 +471,7 @@ impl SshApp {
                     SettingsTab::Hotkeys => {
                         if let Some(target_id) = self.capturing_hotkey {
                             let captured = ctx.input(|i| {
+                                let eff = super::hotkeys::effective_modifiers(i);
                                 for ev in &i.events {
                                     if let egui::Event::Key {
                                         key,
@@ -463,15 +484,16 @@ impl SshApp {
                                             return Some(None);
                                         }
                                         if let Some(kname) = key_to_str(*key) {
-                                            let cmd = if cfg!(target_os = "macos") {
-                                                modifiers.mac_cmd || modifiers.command
+                                            let mods = super::hotkeys::merge_modifiers(*modifiers, eff);
+                                            let cmd = if cfg!(any(target_os = "macos", target_os = "android")) {
+                                                mods.mac_cmd || mods.command
                                             } else {
-                                                modifiers.ctrl
+                                                mods.ctrl
                                             };
                                             return Some(Some(HotkeyBinding::new(
                                                 cmd,
-                                                modifiers.shift,
-                                                modifiers.alt,
+                                                mods.shift,
+                                                mods.alt,
                                                 kname,
                                             )));
                                         }

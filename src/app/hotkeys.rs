@@ -54,19 +54,20 @@ impl SshApp {
                 return list;
             }
 
-            let cmd_key = if cfg!(target_os = "macos") {
-                input.modifiers.mac_cmd || input.modifiers.command
+            let mods = effective_modifiers(input);
+            let cmd_key = if cfg!(any(target_os = "macos", target_os = "android")) {
+                mods.mac_cmd || mods.command
             } else {
-                input.modifiers.ctrl
+                mods.ctrl
             };
 
-            if cmd_key && !input.modifiers.shift && !input.modifiers.alt {
+            if cmd_key && !mods.shift && !mods.alt {
                 const DIGIT_KEYS: [Key; 9] = [
                     Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5,
                     Key::Num6, Key::Num7, Key::Num8, Key::Num9,
                 ];
                 for (idx, &k) in DIGIT_KEYS.iter().enumerate() {
-                    if idx < num_tabs && input.key_pressed(k) {
+                    if idx < num_tabs && key_pressed_any(input, k) {
                         list.push(ShortcutAction::SwitchTab(idx));
                     }
                 }
@@ -410,19 +411,79 @@ fn str_to_key(s: &str) -> Option<Key> {
     })
 }
 
+// === START: [2026-12-01] Восстановление модификаторов клавиатуры на Android (winit 0.30.13 не шлёт ModifiersChanged) ===
+pub(super) fn effective_modifiers(input: &egui::InputState) -> egui::Modifiers {
+    let m = input.modifiers;
+    #[cfg(target_os = "android")]
+    {
+        let mut out = m;
+        out.ctrl |= input.key_down(Key::ControlLeft) || input.key_down(Key::ControlRight);
+        out.shift |= input.key_down(Key::ShiftLeft) || input.key_down(Key::ShiftRight);
+        out.alt |= input.key_down(Key::AltLeft) || input.key_down(Key::AltRight);
+        let super_held = input.key_down(Key::SuperLeft) || input.key_down(Key::SuperRight);
+        if super_held {
+            out.mac_cmd = true;
+            out.command = true;
+        }
+        out
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        m
+    }
+}
+
+pub(super) fn merge_modifiers(ev: egui::Modifiers, eff: egui::Modifiers) -> egui::Modifiers {
+    egui::Modifiers {
+        alt: ev.alt || eff.alt,
+        ctrl: ev.ctrl || eff.ctrl,
+        shift: ev.shift || eff.shift,
+        mac_cmd: ev.mac_cmd || eff.mac_cmd,
+        command: ev.command || eff.command,
+    }
+}
+
+fn key_pressed_any(input: &egui::InputState, k: Key) -> bool {
+    if input.key_pressed(k) {
+        return true;
+    }
+    input.events.iter().any(|ev| {
+        matches!(
+            ev,
+            egui::Event::Key {
+                key,
+                physical_key,
+                pressed: true,
+                ..
+            } if *key == k || *physical_key == Some(k)
+        )
+    })
+}
+// === END: [2026-12-01] Восстановление модификаторов клавиатуры на Android (winit 0.30.13 не шлёт ModifiersChanged) ===
+
 fn hotkey_matches(input: &egui::InputState, hb: &HotkeyBinding) -> bool {
     let Some(k) = str_to_key(&hb.key) else {
         return false;
     };
-    let cmd_held = if cfg!(target_os = "macos") {
-        input.modifiers.mac_cmd || input.modifiers.command
+    if !key_pressed_any(input, k) {
+        return false;
+    }
+    let mods = effective_modifiers(input);
+    let cmd_held = if cfg!(any(target_os = "macos", target_os = "android")) {
+        mods.mac_cmd || mods.command
     } else {
-        input.modifiers.ctrl
+        mods.ctrl
     };
-    cmd_held == hb.cmd
-        && input.modifiers.shift == hb.shift
-        && input.modifiers.alt == hb.alt
-        && input.key_pressed(k)
+    let primary = cmd_held == hb.cmd && mods.shift == hb.shift && mods.alt == hb.alt;
+    let android_fallback = cfg!(target_os = "android")
+        && hb.cmd
+        && !hb.shift
+        && !hb.alt
+        && mods.ctrl
+        && mods.shift
+        && !mods.alt
+        && !mods.mac_cmd;
+    primary || android_fallback
 }
 
 // === START: [2026-11-30] Динамическая проверка настроенных хоткеев Urazov SSH (исключая copy_selection) для RDP ===
@@ -433,7 +494,7 @@ pub(super) fn is_rdp_reserved_app_hotkey(
     modifiers: egui::Modifiers,
     num_tabs: usize,
 ) -> bool {
-    let cmd_held = if cfg!(target_os = "macos") {
+    let cmd_held = if cfg!(any(target_os = "macos", target_os = "android")) {
         modifiers.mac_cmd || modifiers.command
     } else {
         modifiers.ctrl
@@ -455,10 +516,21 @@ pub(super) fn is_rdp_reserved_app_hotkey(
         let Some(k) = str_to_key(&hb.key) else {
             return false;
         };
-        cmd_held == hb.cmd
+        if key != k && physical_key != Some(k) {
+            return false;
+        }
+        let primary = cmd_held == hb.cmd
             && modifiers.shift == hb.shift
-            && modifiers.alt == hb.alt
-            && (key == k || physical_key == Some(k))
+            && modifiers.alt == hb.alt;
+        let android_fallback = cfg!(target_os = "android")
+            && hb.cmd
+            && !hb.shift
+            && !hb.alt
+            && modifiers.ctrl
+            && modifiers.shift
+            && !modifiers.alt
+            && !modifiers.mac_cmd;
+        primary || android_fallback
     };
 
     let font_inc_plus = hk.font_increase.key == "="
