@@ -731,6 +731,25 @@ impl eframe::App for SshApp {
                     self.apply_picked_key_path(target, path);
                 }
             }
+            let sftp_uploads = crate::take_android_sftp_uploads();
+            if !sftp_uploads.is_empty() {
+                if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
+                    if let Some(session) = tab.active_session_mut() {
+                        if session.is_ssh() {
+                            if !session.sftp_open {
+                                session.sftp_open = true;
+                                session.request_sftp_list("");
+                            }
+                            let cwd = session
+                                .sftp_state
+                                .lock()
+                                .map(|s| s.cwd.clone())
+                                .unwrap_or_else(|_| "/".to_string());
+                            session.request_sftp_upload_items(sftp_uploads, cwd);
+                        }
+                    }
+                }
+            }
         }
 // === END: [2026-12-01] Приём Esc и результата системного выбора ключа Android в начале кадра ===
         self.apply_ui_visuals(ctx);

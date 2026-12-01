@@ -2277,6 +2277,12 @@ fn send_system_notification(title: &str, body: &str) {
                 .args([&_title_owned, &_body_owned])
                 .output();
         }
+// === START: [2026-12-01] Нативные уведомления Android о завершении команды ===
+        #[cfg(target_os = "android")]
+        {
+            crate::android_show_notification(&_title_owned, &_body_owned);
+        }
+// === END: [2026-12-01] Нативные уведомления Android о завершении команды ===
     });
 }
 // === END: [2026-11-27] Нативная отправка уведомлений macOS из .app-бандла (с иконкой приложения) и fallback на osascript ===

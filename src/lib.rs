@@ -256,6 +256,20 @@ static ANDROID_ESCAPE_QUEUED: std::sync::atomic::AtomicBool =
 static ANDROID_ESCAPE_FRAME: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+// === START: [2026-12-01] Очередь SFTP-загрузок и флаги правых Alt/Ctrl для Android ===
+#[cfg(target_os = "android")]
+static ANDROID_PENDING_SFTP_UPLOADS: std::sync::Mutex<Vec<std::path::PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(target_os = "android")]
+static ANDROID_RIGHT_ALT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "android")]
+static ANDROID_RIGHT_CTRL: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+// === END: [2026-12-01] Очередь SFTP-загрузок и флаги правых Alt/Ctrl для Android ===
+
 #[cfg(target_os = "android")]
 fn wake_android_ui() {
     if let Some(app) = ANDROID_APP.get() {
@@ -292,6 +306,155 @@ pub extern "system" fn Java_com_urazov_sshclient_MainActivity_nativeOnEscapeKey<
     ANDROID_ESCAPE_QUEUED.store(true, std::sync::atomic::Ordering::SeqCst);
     wake_android_ui();
 }
+
+// === START: [2026-12-01] JNI-колбэки и методы для SFTP-загрузки, уведомлений, клавиатуры и Alt_R/Ctrl_R ===
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_urazov_sshclient_MainActivity_nativeOnRightModsChanged<'caller>(
+    _unowned_env: jni::EnvUnowned<'caller>,
+    _class: jni::objects::JClass<'caller>,
+    right_alt: jni::sys::jboolean,
+    right_ctrl: jni::sys::jboolean,
+) {
+    ANDROID_RIGHT_ALT.store(right_alt, std::sync::atomic::Ordering::SeqCst);
+    ANDROID_RIGHT_CTRL.store(right_ctrl, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_urazov_sshclient_MainActivity_nativeOnSftpUploadPicked<'caller>(
+    mut unowned_env: jni::EnvUnowned<'caller>,
+    _class: jni::objects::JClass<'caller>,
+    paths: jni::objects::JObjectArray<'caller, jni::objects::JString<'caller>>,
+) {
+    let outcome = unowned_env.with_env(|env| -> jni::errors::Result<()> {
+        let len = paths.len(env)?;
+        let mut collected = Vec::with_capacity(len);
+        for i in 0..len {
+            let elem = paths.get_element(env, i)?;
+            let s = elem.try_to_string(env)?;
+            if !s.is_empty() {
+                collected.push(std::path::PathBuf::from(s));
+            }
+        }
+        if !collected.is_empty() {
+            if let Ok(mut guard) = ANDROID_PENDING_SFTP_UPLOADS.lock() {
+                guard.extend(collected);
+            }
+            wake_android_ui();
+        }
+        Ok(())
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+}
+
+#[cfg(target_os = "android")]
+pub fn android_right_alt_down() -> bool {
+    ANDROID_RIGHT_ALT.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(target_os = "android")]
+pub fn android_right_ctrl_down() -> bool {
+    ANDROID_RIGHT_CTRL.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(target_os = "android")]
+pub fn android_open_sftp_files_picker() {
+    use jni::{jni_sig, jni_str};
+    let _ = with_android_activity(|env, activity| {
+        env.call_method(
+            activity,
+            jni_str!("openSftpFilesPicker"),
+            jni_sig!(() -> ()),
+            &[],
+        )?;
+        Ok(())
+    });
+}
+
+#[cfg(target_os = "android")]
+pub fn android_open_sftp_folder_picker() {
+    use jni::{jni_sig, jni_str};
+    let _ = with_android_activity(|env, activity| {
+        env.call_method(
+            activity,
+            jni_str!("openSftpFolderPicker"),
+            jni_sig!(() -> ()),
+            &[],
+        )?;
+        Ok(())
+    });
+}
+
+#[cfg(target_os = "android")]
+pub fn take_android_sftp_uploads() -> Vec<std::path::PathBuf> {
+    ANDROID_PENDING_SFTP_UPLOADS
+        .lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default()
+}
+
+#[cfg(target_os = "android")]
+pub fn android_toggle_soft_keyboard() {
+    use jni::{jni_sig, jni_str};
+    let _ = with_android_activity(|env, activity| {
+        env.call_method(
+            activity,
+            jni_str!("toggleSoftKeyboard"),
+            jni_sig!(() -> ()),
+            &[],
+        )?;
+        Ok(())
+    });
+}
+
+#[cfg(target_os = "android")]
+pub fn android_show_notification(title: &str, body: &str) {
+    use jni::{
+        jni_sig, jni_str,
+        objects::{JString, JValue},
+    };
+    let _ = with_android_activity(|env, activity| {
+        let jtitle = JString::from_str(env, title)?;
+        let jbody = JString::from_str(env, body)?;
+        env.call_method(
+            activity,
+            jni_str!("showNotification"),
+            jni_sig!((title: JString, body: JString) -> ()),
+            &[JValue::Object(&jtitle), JValue::Object(&jbody)],
+        )?;
+        Ok(())
+    });
+}
+
+#[cfg(target_os = "android")]
+pub fn android_downloads_dir() -> std::path::PathBuf {
+    use jni::{jni_sig, jni_str, objects::JString};
+    if let Some(Some(path)) = with_android_activity(|env, activity| {
+        let obj = env
+            .call_method(
+                activity,
+                jni_str!("getDownloadsDirPath"),
+                jni_sig!(() -> JString),
+                &[],
+            )?
+            .l()?;
+        if obj.is_null() {
+            return Ok(None);
+        }
+        let jstr = env.cast_local::<JString>(obj)?;
+        let s = jstr.try_to_string(env)?;
+        if s.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(std::path::PathBuf::from(s)))
+        }
+    }) {
+        return path;
+    }
+    std::path::PathBuf::from("/sdcard/Download/UrazovSSH")
+}
+// === END: [2026-12-01] JNI-колбэки и методы для SFTP-загрузки, уведомлений, клавиатуры и Alt_R/Ctrl_R ===
 
 #[cfg(target_os = "android")]
 fn with_android_activity<T>(

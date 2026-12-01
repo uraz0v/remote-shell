@@ -1,16 +1,22 @@
-// === START: [2026-12-01] MainActivity для Android (SAF пикер, WindowInsetsController, буфер обмена, Esc/Back) ===
+// === START: [2026-12-01] MainActivity для Android (SAF пикер/загрузка SFTP, уведомления, IME, Esc, Alt_R/Ctrl_R) ===
 package com.urazov.sshclient;
 
+import android.Manifest;
 import android.app.NativeActivity;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Looper;
+import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.util.Log;
 import android.view.KeyEvent;
@@ -19,34 +25,52 @@ import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
+import android.view.inputmethod.InputMethodManager;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
 
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 public class MainActivity extends NativeActivity {
     private static final String TAG = "UrazovSSH";
+    private static final String NOTIF_CHANNEL_ID = "urazov_ssh_commands";
     private static final int REQUEST_PICK_KEY_FILE = 4101;
+    private static final int REQUEST_PICK_SFTP_FILES = 4102;
+    private static final int REQUEST_PICK_SFTP_FOLDER = 4103;
+    private static final int REQUEST_POST_NOTIF = 4104;
     private static final int MAX_KEY_FILE_BYTES = 512 * 1024;
+
+    private volatile boolean hideStatusBar = true;
+    private volatile boolean rightAltDown = false;
+    private volatile boolean rightCtrlDown = false;
+    private final AtomicInteger notifIdCounter = new AtomicInteger(100);
 
     static {
         System.loadLibrary("ssh_client");
     }
 
-    private volatile boolean hideStatusBar = true;
-
     private static native void nativeOnKeyFilePicked(String path);
+    private static native void nativeOnSftpUploadPicked(String[] paths);
     private static native void nativeOnEscapeKey();
+    private static native void nativeOnRightModsChanged(boolean rightAlt, boolean rightCtrl);
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        ensureNotificationChannel();
         if (Build.VERSION.SDK_INT >= 33) {
+            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                    != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQUEST_POST_NOTIF);
+            }
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
                     OnBackInvokedDispatcher.PRIORITY_DEFAULT,
                     new OnBackInvokedCallback() {
@@ -73,8 +97,36 @@ public class MainActivity extends NativeActivity {
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
         int code = event.getKeyCode();
-        if (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_ESCAPE) {
-            if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+        int scan = event.getScanCode();
+        boolean isDown = event.getAction() == KeyEvent.ACTION_DOWN;
+        boolean isUp = event.getAction() == KeyEvent.ACTION_UP;
+
+        // Отслеживание правых Alt и Ctrl для F1..F12
+        if (code == KeyEvent.KEYCODE_ALT_RIGHT && (isDown || isUp)) {
+            rightAltDown = isDown;
+            try {
+                nativeOnRightModsChanged(rightAltDown, rightCtrlDown);
+            } catch (UnsatisfiedLinkError ignored) {
+            }
+        } else if (code == KeyEvent.KEYCODE_CTRL_RIGHT && (isDown || isUp)) {
+            rightCtrlDown = isDown;
+            try {
+                nativeOnRightModsChanged(rightAltDown, rightCtrlDown);
+            } catch (UnsatisfiedLinkError ignored) {
+            }
+        }
+
+        // Command (Meta) + Space -> системный переключатель языка / раскладки
+        if (code == KeyEvent.KEYCODE_SPACE && isDown && event.getRepeatCount() == 0
+                && (event.isMetaPressed() || (event.getMetaState() & KeyEvent.META_META_ON) != 0)) {
+            showInputMethodPicker();
+            return true;
+        }
+
+        // Физическая клавиша Esc (scanCode=1 на Xiaomi Pad 5) даже при активном текстовом поле
+        if (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_ESCAPE
+                || (scan == 1 && code == KeyEvent.KEYCODE_GRAVE)) {
+            if (isDown && event.getRepeatCount() == 0) {
                 try {
                     nativeOnEscapeKey();
                 } catch (UnsatisfiedLinkError ignored) {
@@ -83,6 +135,92 @@ public class MainActivity extends NativeActivity {
             return true;
         }
         return super.dispatchKeyEvent(event);
+    }
+
+    public void showInputMethodPicker() {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+                    if (imm != null) {
+                        imm.showInputMethodPicker();
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        });
+    }
+
+    public void toggleSoftKeyboard() {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+                    View decor = getWindow() != null ? getWindow().getDecorView() : null;
+                    if (imm != null && decor != null) {
+                        decor.requestFocus();
+                        imm.toggleSoftInput(InputMethodManager.SHOW_FORCED, 0);
+                    }
+                } catch (Exception e) {
+                    Log.e(TAG, "toggleSoftKeyboard failed", e);
+                }
+            }
+        });
+    }
+
+    private void ensureNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= 26) {
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null && nm.getNotificationChannel(NOTIF_CHANNEL_ID) == null) {
+                NotificationChannel ch = new NotificationChannel(
+                        NOTIF_CHANNEL_ID,
+                        "Urazov SSH",
+                        NotificationManager.IMPORTANCE_DEFAULT
+                );
+                ch.setDescription("Уведомления о завершении команд");
+                nm.createNotificationChannel(ch);
+            }
+        }
+    }
+
+    public void showNotification(final String title, final String body) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    ensureNotificationChannel();
+                    NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                    if (nm == null) {
+                        return;
+                    }
+                    android.app.Notification.Builder builder = Build.VERSION.SDK_INT >= 26
+                            ? new android.app.Notification.Builder(MainActivity.this, NOTIF_CHANNEL_ID)
+                            : new android.app.Notification.Builder(MainActivity.this);
+                    builder.setSmallIcon(android.R.drawable.stat_notify_more)
+                            .setContentTitle(title != null ? title : "Urazov SSH")
+                            .setContentText(body != null ? body : "")
+                            .setAutoCancel(true);
+                    if (Build.VERSION.SDK_INT >= 16) {
+                        builder.setStyle(new android.app.Notification.BigTextStyle().bigText(body != null ? body : ""));
+                    }
+                    nm.notify(notifIdCounter.incrementAndGet(), builder.build());
+                } catch (Exception e) {
+                    Log.e(TAG, "showNotification failed", e);
+                }
+            }
+        });
+    }
+
+    public String getDownloadsDirPath() {
+        File dl = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+        File target = new File(dl, "UrazovSSH");
+        if (!target.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            target.mkdirs();
+        }
+        return target.getAbsolutePath();
     }
 
     public void setHideStatusBar(final boolean hide) {
@@ -167,12 +305,40 @@ public class MainActivity extends NativeActivity {
         });
     }
 
+    public void openSftpFilesPicker() {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                intent.setType("*/*");
+                try {
+                    startActivityForResult(intent, REQUEST_PICK_SFTP_FILES);
+                } catch (Exception ignored) {
+                }
+            }
+        });
+    }
+
+    public void openSftpFolderPicker() {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+                try {
+                    startActivityForResult(intent, REQUEST_PICK_SFTP_FOLDER);
+                } catch (Exception ignored) {
+                }
+            }
+        });
+    }
+
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         if (requestCode == REQUEST_PICK_KEY_FILE) {
             if (resultCode == RESULT_OK && data != null && data.getData() != null) {
-                Uri uri = data.getData();
-                String copied = copyKeyUriToPrivateStorage(uri);
+                String copied = copyKeyUriToPrivateStorage(data.getData());
                 if (copied != null) {
                     try {
                         nativeOnKeyFilePicked(copied);
@@ -182,24 +348,112 @@ public class MainActivity extends NativeActivity {
             }
             return;
         }
+        if (requestCode == REQUEST_PICK_SFTP_FILES) {
+            if (resultCode == RESULT_OK && data != null) {
+                List<String> paths = new ArrayList<>();
+                File stageDir = new File(getCacheDir(), "sftp_upload_" + System.currentTimeMillis());
+                //noinspection ResultOfMethodCallIgnored
+                stageDir.mkdirs();
+                ClipData clip = data.getClipData();
+                if (clip != null) {
+                    for (int i = 0; i < clip.getItemCount(); i++) {
+                        Uri u = clip.getItemAt(i).getUri();
+                        if (u != null) {
+                            String p = copyUriToDir(u, stageDir);
+                            if (p != null) {
+                                paths.add(p);
+                            }
+                        }
+                    }
+                } else if (data.getData() != null) {
+                    String p = copyUriToDir(data.getData(), stageDir);
+                    if (p != null) {
+                        paths.add(p);
+                    }
+                }
+                if (!paths.isEmpty()) {
+                    try {
+                        nativeOnSftpUploadPicked(paths.toArray(new String[0]));
+                    } catch (UnsatisfiedLinkError ignored) {
+                    }
+                }
+            }
+            return;
+        }
+        if (requestCode == REQUEST_PICK_SFTP_FOLDER) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                Uri treeUri = data.getData();
+                File stageRoot = new File(getCacheDir(), "sftp_upload_" + System.currentTimeMillis());
+                String folderName = queryDisplayName(treeUri);
+                if (folderName == null || folderName.isEmpty()) {
+                    folderName = "folder";
+                }
+                File targetFolder = new File(stageRoot, sanitizeFileName(folderName, "folder"));
+                //noinspection ResultOfMethodCallIgnored
+                targetFolder.mkdirs();
+                String docId = DocumentsContract.getTreeDocumentId(treeUri);
+                copyDocumentTreeRecursive(treeUri, docId, targetFolder);
+                try {
+                    nativeOnSftpUploadPicked(new String[]{targetFolder.getAbsolutePath()});
+                } catch (UnsatisfiedLinkError ignored) {
+                }
+            }
+            return;
+        }
         super.onActivityResult(requestCode, resultCode, data);
     }
 
-    private String copyKeyUriToPrivateStorage(Uri uri) {
-        String displayName = null;
+    private void copyDocumentTreeRecursive(Uri treeUri, String parentDocId, File outDir) {
+        Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId);
+        Cursor c = null;
+        try {
+            c = getContentResolver().query(
+                    childrenUri,
+                    new String[]{
+                            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                            DocumentsContract.Document.COLUMN_MIME_TYPE
+                    },
+                    null, null, null
+            );
+            if (c == null) {
+                return;
+            }
+            while (c.moveToNext()) {
+                String docId = c.getString(0);
+                String name = sanitizeFileName(c.getString(1), "item");
+                String mime = c.getString(2);
+                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                    File sub = new File(outDir, name);
+                    //noinspection ResultOfMethodCallIgnored
+                    sub.mkdirs();
+                    copyDocumentTreeRecursive(treeUri, docId, sub);
+                } else {
+                    Uri fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
+                    copyUriToFile(fileUri, new File(outDir, name));
+                }
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "copyDocumentTreeRecursive failed", e);
+        } finally {
+            if (c != null) {
+                c.close();
+            }
+        }
+    }
+
+    private String queryDisplayName(Uri uri) {
         Cursor cursor = null;
         try {
             cursor = getContentResolver().query(
                     uri,
                     new String[]{OpenableColumns.DISPLAY_NAME},
-                    null,
-                    null,
-                    null
+                    null, null, null
             );
             if (cursor != null && cursor.moveToFirst()) {
                 int idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
                 if (idx >= 0) {
-                    displayName = cursor.getString(idx);
+                    return cursor.getString(idx);
                 }
             }
         } catch (Exception ignored) {
@@ -208,7 +462,47 @@ public class MainActivity extends NativeActivity {
                 cursor.close();
             }
         }
+        return null;
+    }
 
+    private String sanitizeFileName(String raw, String fallback) {
+        if (raw == null) {
+            return fallback;
+        }
+        String cleaned = raw.replace('/', '_').replace('\\', '_').trim();
+        if (cleaned.isEmpty() || cleaned.equals(".") || cleaned.equals("..")) {
+            return fallback;
+        }
+        return cleaned;
+    }
+
+    private String copyUriToDir(Uri uri, File dir) {
+        String name = sanitizeFileName(queryDisplayName(uri), "file_" + System.currentTimeMillis());
+        File out = new File(dir, name);
+        return copyUriToFile(uri, out) ? out.getAbsolutePath() : null;
+    }
+
+    private boolean copyUriToFile(Uri uri, File outFile) {
+        try (InputStream in = getContentResolver().openInputStream(uri);
+             FileOutputStream out = new FileOutputStream(outFile, false)) {
+            if (in == null) {
+                return false;
+            }
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                out.write(buf, 0, n);
+            }
+            out.flush();
+            return true;
+        } catch (Exception e) {
+            Log.e(TAG, "copyUriToFile failed", e);
+            return false;
+        }
+    }
+
+    private String copyKeyUriToPrivateStorage(Uri uri) {
+        String displayName = queryDisplayName(uri);
         StringBuilder safe = new StringBuilder();
         if (displayName != null) {
             for (int i = 0; i < displayName.length(); i++) {
@@ -317,4 +611,4 @@ public class MainActivity extends NativeActivity {
         });
     }
 }
-// === END: [2026-12-01] MainActivity для Android (SAF пикер, WindowInsetsController, буфер обмена, Esc/Back) ===
+// === END: [2026-12-01] MainActivity для Android (SAF пикер/загрузка SFTP, уведомления, IME, Esc, Alt_R/Ctrl_R) ===

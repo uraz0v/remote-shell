@@ -623,6 +623,14 @@ impl SshApp {
                         if ui.button("⚙").on_hover_text("Настройки и профили").clicked() {
                             self.show_settings_modal = true;
                         }
+                        #[cfg(target_os = "android")]
+                        if ui
+                            .button("⌨")
+                            .on_hover_text("Показать/скрыть экранную клавиатуру")
+                            .clicked()
+                        {
+                            crate::android_toggle_soft_keyboard();
+                        }
 
                         if ui.button("A+").on_hover_text("Увеличить шрифт").clicked() {
                             self.profile_store.font_size = (self.profile_store.font_size + 1.0).min(28.0);

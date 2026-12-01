@@ -320,7 +320,12 @@ impl SshApp {
                 }
                 #[cfg(target_os = "android")]
                 {
-                    let _ = (trigger_upload_files, trigger_upload_folder);
+                    if trigger_upload_files {
+                        crate::android_open_sftp_files_picker();
+                    }
+                    if trigger_upload_folder {
+                        crate::android_open_sftp_folder_picker();
+                    }
                 }
             });
 
@@ -330,7 +335,7 @@ impl SshApp {
         if !download_items.is_empty() {
             #[cfg(target_os = "android")]
             {
-                let target_dir = crate::profile::app_data_dir().join("downloads");
+                let target_dir = crate::android_downloads_dir();
                 let _ = std::fs::create_dir_all(&target_dir);
                 session.request_sftp_download_items(download_items, target_dir);
                 self.sftp_selected.clear();

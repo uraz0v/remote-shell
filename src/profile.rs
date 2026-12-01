@@ -580,6 +580,28 @@ impl PrimaryHotkeyModifier {
         }
     }
 }
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum AndroidFKeyModifier {
+    #[default]
+    RightAlt,
+    RightCtrl,
+    AnyAlt,
+}
+
+impl AndroidFKeyModifier {
+    pub fn all() -> &'static [Self] {
+        &[Self::RightAlt, Self::RightCtrl, Self::AnyAlt]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::RightAlt => "Правый Alt",
+            Self::RightCtrl => "Правый Ctrl",
+            Self::AnyAlt => "Любой Alt",
+        }
+    }
+}
 // === END: [2026-12-01] Выбор основного модификатора горячих клавиш (Command / Ctrl / Alt) ===
 
 impl HotkeyBinding {
@@ -623,10 +645,12 @@ impl HotkeyBinding {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HotkeySettings {
-// === START: [2026-12-01] Поле primary_modifier в HotkeySettings ===
+// === START: [2026-12-01] Поле primary_modifier и android_fkey_modifier в HotkeySettings ===
     #[serde(default)]
     pub primary_modifier: PrimaryHotkeyModifier,
-// === END: [2026-12-01] Поле primary_modifier в HotkeySettings ===
+    #[serde(default)]
+    pub android_fkey_modifier: AndroidFKeyModifier,
+// === END: [2026-12-01] Поле primary_modifier и android_fkey_modifier в HotkeySettings ===
     pub new_local_tab: HotkeyBinding,
     pub quick_connect: HotkeyBinding,
     pub split_right: HotkeyBinding,
@@ -653,6 +677,7 @@ impl Default for HotkeySettings {
     fn default() -> Self {
         Self {
             primary_modifier: PrimaryHotkeyModifier::default(),
+            android_fkey_modifier: AndroidFKeyModifier::default(),
             new_local_tab: HotkeyBinding::new(true, false, false, "T"),
             quick_connect: HotkeyBinding::new(true, false, false, "E"),
             split_right: HotkeyBinding::new(true, false, false, "D"),

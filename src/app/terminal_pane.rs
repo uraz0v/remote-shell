@@ -412,6 +412,22 @@ fn render_single_pane(
                     *rcx.sel_end = None;
                 }
                 *rcx.is_selecting = false;
+            } else if cfg!(target_os = "android") && response.dragged_by(egui::PointerButton::Primary) {
+                let delta_y = ui.input(|i| i.pointer.delta().y);
+                if delta_y.abs() > 0.5 {
+                    if let Ok(mut parser) = session.terminal.parser.lock() {
+                        if !parser.screen().alternate_screen() {
+                            let cur_sb = parser.screen().scrollback();
+                            let lines_delta = ((delta_y.abs() / line_h).round() as usize).max(1);
+                            let new_sb = if delta_y > 0.0 {
+                                cur_sb.saturating_add(lines_delta)
+                            } else {
+                                cur_sb.saturating_sub(lines_delta)
+                            };
+                            parser.screen_mut().set_scrollback(new_sb);
+                        }
+                    }
+                }
             } else if response.drag_started_by(egui::PointerButton::Primary) {
                 *rcx.sel_start = Some((r, c));
                 *rcx.sel_end = Some((r, c));
@@ -604,10 +620,16 @@ fn render_single_pane(
                         ..
                     } if {
                         let em = super::hotkeys::merge_modifiers(*modifiers, eff_mods);
-                        let fn_mods_ok = if alt_is_primary {
-                            em.alt && em.ctrl && !em.mac_cmd && !em.command
-                        } else {
-                            em.alt && !em.ctrl && !em.mac_cmd && !em.command
+                        let fn_mods_ok = match rcx.hotkeys.android_fkey_modifier {
+                            crate::profile::AndroidFKeyModifier::RightAlt => crate::android_right_alt_down(),
+                            crate::profile::AndroidFKeyModifier::RightCtrl => crate::android_right_ctrl_down(),
+                            crate::profile::AndroidFKeyModifier::AnyAlt => {
+                                if alt_is_primary {
+                                    em.alt && em.ctrl && !em.mac_cmd && !em.command
+                                } else {
+                                    em.alt && !em.ctrl && !em.mac_cmd && !em.command
+                                }
+                            }
                         };
                         fn_mods_ok && super::hotkeys::alt_key_to_fkey(*key).is_some()
                     }
@@ -691,10 +713,16 @@ fn render_single_pane(
                         }
 
                         #[cfg(target_os = "android")]
-                        let fn_mods_ok = if alt_is_primary {
-                            ev_mods.alt && ev_mods.ctrl
-                        } else {
-                            ev_mods.alt && !ev_mods.ctrl
+                        let fn_mods_ok = match rcx.hotkeys.android_fkey_modifier {
+                            crate::profile::AndroidFKeyModifier::RightAlt => crate::android_right_alt_down(),
+                            crate::profile::AndroidFKeyModifier::RightCtrl => crate::android_right_ctrl_down(),
+                            crate::profile::AndroidFKeyModifier::AnyAlt => {
+                                if alt_is_primary {
+                                    ev_mods.alt && ev_mods.ctrl
+                                } else {
+                                    ev_mods.alt && !ev_mods.ctrl
+                                }
+                            }
                         };
                         #[cfg(target_os = "android")]
                         if fn_mods_ok {

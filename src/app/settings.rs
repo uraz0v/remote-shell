@@ -3,9 +3,9 @@ use super::hotkeys::{escape_pressed, is_escape_key, key_to_str};
 use super::{KeyPickerTarget, ProfileFilter, SettingsTab, SshApp};
 use crate::profile::{
     delete_vault_password, import_ssh_key_content, load_vault_password, save_vault_password,
-    uuid_simple, vault_key_for_credential, vault_key_for_profile, AuthType, DefaultSshKeyMode,
-    HighlightSettings, HotkeyBinding, HotkeySettings, PrimaryHotkeyModifier, Profile, ProtocolKind,
-    RdpQuality, SavedCredential,
+    uuid_simple, vault_key_for_credential, vault_key_for_profile, AndroidFKeyModifier, AuthType,
+    DefaultSshKeyMode, HighlightSettings, HotkeyBinding, HotkeySettings, PrimaryHotkeyModifier,
+    Profile, ProtocolKind, RdpQuality, SavedCredential,
 // === START: [2026-11-30] Импорт TimestampMode для настройки меток времени ===
     TerminalTheme, TimestampMode,
 // === END: [2026-11-30] Импорт TimestampMode для настройки меток времени ===
@@ -73,7 +73,7 @@ impl SshApp {
                     if ui
                         .selectable_label(
                             self.settings_tab == SettingsTab::Highlight,
-                            "🖍 Подсветка",
+                            "✦ Подсветка",
                         )
                         .clicked()
                     {
@@ -575,6 +575,30 @@ impl SshApp {
                         ui.label(RichText::new(mod_hint).small().weak());
                         ui.add_space(4.0);
 // === END: [2026-12-01] Выбор основного модификатора сочетаний (Command / Ctrl / Alt) в настройках ===
+
+// === START: [2026-12-01] Выбор модификатора для F1-F12 на планшете (Правый Alt / Правый Ctrl / Любой Alt) ===
+                        ui.horizontal(|ui| {
+                            ui.label("Клавиши F1–F12 (Android):");
+                            for &fm in AndroidFKeyModifier::all() {
+                                if ui
+                                    .selectable_label(
+                                        self.profile_store.hotkeys.android_fkey_modifier == fm,
+                                        fm.label(),
+                                    )
+                                    .clicked()
+                                {
+                                    self.profile_store.hotkeys.android_fkey_modifier = fm;
+                                    save_now = true;
+                                }
+                            }
+                        });
+                        ui.label(
+                            RichText::new("Используется с цифрами 1..0, -, = для отправки F1–F12 (например, Правый Alt + 1 = F1).")
+                                .small()
+                                .weak(),
+                        );
+                        ui.add_space(4.0);
+// === END: [2026-12-01] Выбор модификатора для F1-F12 на планшете (Правый Alt / Правый Ctrl / Любой Alt) ===
 
                         let primary_mod = self.profile_store.hotkeys.primary_modifier;
                         ui.horizontal(|ui| {
