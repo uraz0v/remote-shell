@@ -353,6 +353,9 @@ impl SshApp {
             "/System/Library/Fonts/Menlo.ttc",
             "/System/Library/Fonts/SFNSMono.ttf",
             "/System/Library/Fonts/Monaco.ttf",
+            "/system/fonts/DroidSansMono.ttf",
+            "/system/fonts/RobotoMono-Regular.ttf",
+            "/system/fonts/CutiveMono.ttf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
             "C:\\Windows\\Fonts\\consola.ttf",
         ]);
@@ -540,6 +543,7 @@ impl SshApp {
                     let text = session.terminal.get_selected_text(start, end);
                     if !text.is_empty() {
                         ctx.copy_text(text.clone());
+                        #[cfg(not(target_os = "android"))]
                         if let Ok(mut cb) = arboard::Clipboard::new() {
                             let _ = cb.set_text(text);
                         }
@@ -650,19 +654,19 @@ impl SshApp {
 }
 
 impl eframe::App for SshApp {
-// === START: [2026-11-30] Адаптация App::on_exit под wgpu на macOS и glow на остальных ОС ===
-    #[cfg(target_os = "macos")]
+// === START: [2026-11-30] Адаптация App::on_exit под wgpu на macOS/Android и glow на остальных ОС ===
+    #[cfg(any(target_os = "macos", target_os = "android"))]
     fn on_exit(&mut self) {
         self.save_tabs_state();
         self.flush_pending_config_save(true);
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "android")))]
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_tabs_state();
         self.flush_pending_config_save(true);
     }
-// === END: [2026-11-30] Адаптация App::on_exit под wgpu на macOS и glow на остальных ОС ===
+// === END: [2026-11-30] Адаптация App::on_exit под wgpu на macOS/Android и glow на остальных ОС ===
 
 // === START: [2026-11-30] Адаптация eframe::App::ui под egui/eframe 0.37 ===
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {

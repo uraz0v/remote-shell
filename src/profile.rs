@@ -2,6 +2,24 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
+// === START: [2026-12-01] Переопределение каталога данных приложения для Android (internal_data_path) ===
+use std::sync::OnceLock;
+
+static APP_DATA_DIR_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn set_app_data_dir(dir: PathBuf) {
+    let _ = APP_DATA_DIR_OVERRIDE.set(dir);
+}
+
+pub fn app_data_dir() -> PathBuf {
+    if let Some(dir) = APP_DATA_DIR_OVERRIDE.get() {
+        return dir.clone();
+    }
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("antigravity-ssh-client")
+}
+// === END: [2026-12-01] Переопределение каталога данных приложения для Android (internal_data_path) ===
 
 // === START: [2026-11-27] Поддержка протоколов SSH/RDP и настроек RDP в Profile ===
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -676,8 +694,7 @@ impl ProfileStore {
     }
 
     pub fn config_path() -> PathBuf {
-        let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
-        base.join("antigravity-ssh-client").join("profiles.json")
+        app_data_dir().join("profiles.json")
     }
 
     pub fn load() -> Self {

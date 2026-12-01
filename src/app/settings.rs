@@ -4,11 +4,13 @@ use super::{ProfileFilter, SettingsTab, SshApp};
 use crate::profile::{
     delete_vault_password, load_vault_password, save_vault_password, uuid_simple,
     vault_key_for_credential, vault_key_for_profile, AuthType, HighlightSettings, HotkeyBinding,
-    HotkeySettings, Profile, ProtocolKind, RdpQuality, RdpSharedFolder, SavedCredential,
+    HotkeySettings, Profile, ProtocolKind, RdpQuality, SavedCredential,
 // === START: [2026-11-30] Импорт TimestampMode для настройки меток времени ===
     TerminalTheme, TimestampMode,
 // === END: [2026-11-30] Импорт TimestampMode для настройки меток времени ===
 };
+#[cfg(not(target_os = "android"))]
+use crate::profile::RdpSharedFolder;
 use crate::terminal::set_global_scrollback;
 use eframe::egui::{self, Color32, Key, RichText, Vec2};
 
@@ -989,9 +991,12 @@ impl SshApp {
                     ui.checkbox(&mut prof.rdp_auto_resize, "📐 Авторазмер экрана под размер вкладки");
                     ui.checkbox(&mut prof.rdp_stretch_to_fit, "↔ Растягивать изображение на всё окно (без чёрных полей)");
                     ui.checkbox(&mut prof.rdp_clipboard, "📋 Синхронизировать буфер обмена");
+                    #[cfg(not(target_os = "android"))]
                     ui.checkbox(&mut prof.rdp_redirect_devices, "🔌 Проброс дисков и устройств");
                     ui.checkbox(&mut prof.rdp_ignore_cert, "🔓 Принимать самоподписанные сертификаты");
 
+                    #[cfg(not(target_os = "android"))]
+                    {
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("📁 Пробрасываемые папки:").strong());
@@ -1009,6 +1014,7 @@ impl SshApp {
                             }
                         }
                     });
+                    }
                     if cfg!(any(target_os = "macos", target_os = "linux")) && prof.rdp_shared_folders.len() > 1 {
                         ui.label(
                             RichText::new("(на macOS/Linux сейчас пробрасывается первая папка)")

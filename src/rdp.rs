@@ -1,6 +1,7 @@
 // === START: [2026-11-27] Модуль RDP-подключений (встроенный IronRDP + внешний клиент macOS/Windows/Linux) ===
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
+#[cfg(not(target_os = "android"))]
 use std::process::Command;
 // === START: [2026-11-30] Импорты AtomicBool/Ordering и RdpQuality ===
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,16 +28,21 @@ use ironrdp_connector::{
 };
 use ironrdp_core::{impl_as_any, WriteBuf};
 use ironrdp_displaycontrol::client::DisplayControlClient;
-use ironrdp_dvc::{encode_dvc_messages, DrdynvcClient};
+use ironrdp_dvc::DrdynvcClient;
+#[cfg(not(target_os = "android"))]
+use ironrdp_dvc::encode_dvc_messages;
 // === START: [2026-11-27] Импорты MS-RDPEGFX (EGFX + OpenH264 + PersistentCache) ===
 use ironrdp_egfx::cache::{
     CachedBitmap, PersistentCacheEntry, PersistentCacheError, PersistentCacheStore,
     MAX_CACHE_IMPORT_ENTRY_BYTES, SMALL_CACHE_BYTES, SMALL_CACHE_SLOTS,
 };
 use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler};
-use ironrdp_egfx::decode::{H264Decoder, OpenH264Decoder};
+use ironrdp_egfx::decode::H264Decoder;
+#[cfg(not(target_os = "android"))]
+use ironrdp_egfx::decode::OpenH264Decoder;
 use ironrdp_egfx::pdu::CacheEntryMetadata;
 // === END: [2026-11-27] Импорты MS-RDPEGFX (EGFX + OpenH264 + PersistentCache) ===
+#[cfg(not(target_os = "android"))]
 use ironrdp_svc::ChannelFlags;
 use ironrdp_graphics::image_processing::PixelFormat;
 use ironrdp_input::{
@@ -51,11 +57,14 @@ use ironrdp_pdu::rdp::client_info::{CompressionType, PerformanceFlags, TimezoneI
 use ironrdp_pdu::rdp::headers::ShareDataPdu;
 use ironrdp_pdu::rdp::refresh_rectangle::RefreshRectanglePdu;
 // === END: [2026-12-01] Импорты PDU для однократного keepalive-пинга RDP после пробуждения ===
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "android"))]
 use ironrdp_rdpdr::NoopRdpdrBackend;
 use ironrdp_rdpdr::Rdpdr;
+#[cfg(not(target_os = "android"))]
 use ironrdp_rdpeusb::client::{UrbdrcControlClient, UrbdrcDeviceClient};
+#[cfg(not(target_os = "android"))]
 use ironrdp_rdpeusb::io::CompletionData;
+#[cfg(not(target_os = "android"))]
 use ironrdp_rdpeusb_native::{urbdrc_listener, UrbdrcEvent, UrbdrcEventKind, UsbRedirectionConfig};
 use ironrdp_rdpsnd::client::{NoopRdpsndBackend, Rdpsnd};
 use ironrdp_session::image::DecodedImage;
@@ -599,51 +608,56 @@ impl RdpSession {
         };
 
         if should_poll {
-            let busy = Arc::clone(&self.clipboard_busy);
-            let state = Arc::clone(&self.last_clipboard_state);
-            let tx = self.tx.clone();
-            std::thread::spawn(move || {
-                let _guard = BusyReset(busy);
-                let Ok(mut cb) = arboard::Clipboard::new() else {
-                    return;
-                };
-                if let Ok(txt) = cb.get_text() {
-                    if !txt.is_empty() {
-                        let changed = {
-                            let mut st = state.lock().unwrap();
-                            if txt != st.0 {
-                                st.0 = txt.clone();
-                                true
-                            } else {
-                                false
-                            }
-                        };
-                        if changed {
-                            let _ = tx.send(RdpCmd::LocalClipboardText(txt));
-                        }
+            #[cfg(not(target_os = "android"))]
+            {
+                let busy = Arc::clone(&self.clipboard_busy);
+                let state = Arc::clone(&self.last_clipboard_state);
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let _guard = BusyReset(busy);
+                    let Ok(mut cb) = arboard::Clipboard::new() else {
                         return;
-                    }
-                }
-                if let Ok(img) = cb.get_image() {
-                    let sig = fast_img_sig(img.width, img.height, &img.bytes);
-                    if sig != 0 {
-                        let changed = {
-                            let mut st = state.lock().unwrap();
-                            if sig != st.1 {
-                                st.1 = sig;
-                                true
-                            } else {
-                                false
+                    };
+                    if let Ok(txt) = cb.get_text() {
+                        if !txt.is_empty() {
+                            let changed = {
+                                let mut st = state.lock().unwrap();
+                                if txt != st.0 {
+                                    st.0 = txt.clone();
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if changed {
+                                let _ = tx.send(RdpCmd::LocalClipboardText(txt));
                             }
-                        };
-                        if changed {
-                            if let Some(dib) = encode_rgba_to_dib(img.width, img.height, &img.bytes) {
-                                let _ = tx.send(RdpCmd::LocalClipboardImage(dib));
+                            return;
+                        }
+                    }
+                    if let Ok(img) = cb.get_image() {
+                        let sig = fast_img_sig(img.width, img.height, &img.bytes);
+                        if sig != 0 {
+                            let changed = {
+                                let mut st = state.lock().unwrap();
+                                if sig != st.1 {
+                                    st.1 = sig;
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if changed {
+                                if let Some(dib) = encode_rgba_to_dib(img.width, img.height, &img.bytes) {
+                                    let _ = tx.send(RdpCmd::LocalClipboardImage(dib));
+                                }
                             }
                         }
                     }
-                }
-            });
+                });
+            }
+            #[cfg(target_os = "android")]
+            self.clipboard_busy.store(false, Ordering::Release);
         }
     }
 }
@@ -1008,6 +1022,7 @@ impl CliprdrBackend for ArboardCliprdrBackend {
     fn on_ready(&mut self) {}
 
     fn on_request_format_list(&mut self) {
+        #[cfg(not(target_os = "android"))]
         if let Ok(mut cb) = arboard::Clipboard::new() {
             if let Ok(txt) = cb.get_text() {
                 if !txt.is_empty() {
@@ -1088,6 +1103,7 @@ impl CliprdrBackend for ArboardCliprdrBackend {
                 let sig = fast_img_sig(width, height, &rgba);
                 self.last_clipboard_state.lock().unwrap().1 = sig;
 // === END: [2026-11-30] Предотвращение эха при копировании картинки из RDP в macOS ===
+                #[cfg(not(target_os = "android"))]
                 if let Ok(mut cb) = arboard::Clipboard::new() {
                     let _ = cb.set_image(arboard::ImageData {
                         width,
@@ -1095,6 +1111,8 @@ impl CliprdrBackend for ArboardCliprdrBackend {
                         bytes: std::borrow::Cow::Owned(rgba),
                     });
                 }
+                #[cfg(target_os = "android")]
+                let _ = rgba;
             }
             return;
         }
@@ -1113,6 +1131,7 @@ impl CliprdrBackend for ArboardCliprdrBackend {
 // === START: [2026-11-30] Предотвращение эха при копировании текста из RDP в macOS ===
                     self.last_clipboard_state.lock().unwrap().0 = text.clone();
 // === END: [2026-11-30] Предотвращение эха при копировании текста из RDP в macOS ===
+                    #[cfg(not(target_os = "android"))]
                     if let Ok(mut cb) = arboard::Clipboard::new() {
                         let _ = cb.set_text(text);
                     }
@@ -1162,6 +1181,9 @@ impl DiskPersistentCache {
         host.trim().to_lowercase().hash(&mut hasher);
         port.hash(&mut hasher);
         let host_hash = hasher.finish();
+        #[cfg(target_os = "android")]
+        let dir = crate::profile::app_data_dir().join("cache");
+        #[cfg(not(target_os = "android"))]
         let dir = dirs::cache_dir()
             .unwrap_or_else(std::env::temp_dir)
             .join("urazov-ssh");
@@ -1596,7 +1618,7 @@ async fn run_rdp_loop(args: RdpLoopArgs) {
         platform: MajorPlatformType::WINDOWS,
         #[cfg(target_os = "macos")]
         platform: MajorPlatformType::MACINTOSH,
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         platform: MajorPlatformType::UNIX,
         enable_server_pointer: false,
         request_data: None,
@@ -1667,12 +1689,27 @@ async fn run_rdp_loop(args: RdpLoopArgs) {
         }
     }
 
+    #[cfg(target_os = "android")]
+    {
+        if !profile.rdp_shared_folders.is_empty() || profile.rdp_redirect_devices {
+            let rdpdr = Rdpdr::new(Box::new(NoopRdpdrBackend), "UrazovSSH".to_string())
+                .with_drives(None);
+            connector.attach_static_channel(rdpdr);
+            connector.attach_static_channel(Rdpsnd::new(Box::new(NoopRdpsndBackend)));
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
     let (usb_tx, mut usb_rx) = mpsc::unbounded_channel::<UrbdrcEvent>();
 // === START: [2026-11-27] Подключение канала GraphicsPipelineClient (MS-RDPEGFX + OpenH264) и сигнала готовности DisplayControl ===
     let (disp_ready_tx, mut disp_ready_rx) = mpsc::unbounded_channel::<()>();
+    #[cfg(not(target_os = "android"))]
     let h264_decoder: Option<Box<dyn H264Decoder>> = OpenH264Decoder::new()
         .ok()
         .map(|d| Box::new(d) as Box<dyn H264Decoder>);
+    #[cfg(target_os = "android")]
+    let h264_decoder: Option<Box<dyn H264Decoder>> = None;
+    #[cfg_attr(target_os = "android", allow(unused_mut))]
     let mut dvc = DrdynvcClient::new()
         .with_dynamic_channel(DisplayControlClient::new(move |_| {
             let _ = disp_ready_tx.send(());
@@ -1683,6 +1720,7 @@ async fn run_rdp_loop(args: RdpLoopArgs) {
                 .with_persistent_cache(Box::new(DiskPersistentCache::open(&profile.host, profile.port))),
         );
 // === END: [2026-11-27] Подключение канала GraphicsPipelineClient (MS-RDPEGFX + OpenH264) и сигнала готовности DisplayControl ===
+    #[cfg(not(target_os = "android"))]
     if profile.rdp_redirect_devices {
         let sink = Arc::new(move |ev: UrbdrcEvent| {
             let _ = usb_tx.send(ev);
@@ -2173,7 +2211,17 @@ async fn run_rdp_loop(args: RdpLoopArgs) {
                     }
                 }
             }
-            Some(usb_ev) = usb_rx.recv() => {
+            Some(usb_ev) = async {
+                #[cfg(not(target_os = "android"))]
+                {
+                    usb_rx.recv().await
+                }
+                #[cfg(target_os = "android")]
+                {
+                    std::future::pending::<Option<()>>().await
+                }
+            } => {
+                #[cfg(not(target_os = "android"))]
                 if let Some(kind) = usb_ev.into_current() {
                     match kind {
                         UrbdrcEventKind::Completion { channel_id, request_id, completion } => {
@@ -2222,6 +2270,8 @@ async fn run_rdp_loop(args: RdpLoopArgs) {
                         }
                     }
                 }
+                #[cfg(target_os = "android")]
+                let _ = usb_ev;
             }
         }
     }
@@ -2229,6 +2279,13 @@ async fn run_rdp_loop(args: RdpLoopArgs) {
 
 /// Запуск RDP во внешнем клиенте (Windows App на macOS, mstsc на Windows, xfreerdp/remmina на Linux)
 pub fn launch_external_rdp(profile: &Profile) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        let _ = profile;
+        Err("Внешний RDP-клиент не поддерживается на Android".to_string())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
     let rdp_path = write_temp_rdp_file(profile)?;
     let path_str = rdp_path.to_string_lossy().to_string();
 
@@ -2309,8 +2366,10 @@ pub fn launch_external_rdp(profile: &Profile) -> Result<(), String> {
         }
         Err("Не найден внешний RDP-клиент (установите xfreerdp или remmina)".to_string())
     }
+    }
 }
 
+#[cfg(not(target_os = "android"))]
 fn write_temp_rdp_file(profile: &Profile) -> Result<PathBuf, String> {
     let dir = std::env::temp_dir();
     let safe_id: String = profile

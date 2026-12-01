@@ -486,11 +486,42 @@ pub(super) fn is_rdp_reserved_app_hotkey(
         || matches_binding(&hk.toggle_broadcast)
 }
 
+// === START: [2026-12-01] Маппинг Alt+цифры/-/+ -> F1..F12 для планшетных клавиатур (Xiaomi Pad 5) ===
+#[allow(dead_code)]
+pub(crate) fn alt_key_to_fkey(key: Key) -> Option<Key> {
+    Some(match key {
+        Key::Num1 => Key::F1,
+        Key::Num2 => Key::F2,
+        Key::Num3 => Key::F3,
+        Key::Num4 => Key::F4,
+        Key::Num5 => Key::F5,
+        Key::Num6 => Key::F6,
+        Key::Num7 => Key::F7,
+        Key::Num8 => Key::F8,
+        Key::Num9 => Key::F9,
+        Key::Num0 => Key::F10,
+        Key::Minus => Key::F11,
+        Key::Equals => Key::F12,
+        _ => return None,
+    })
+}
+// === END: [2026-12-01] Маппинг Alt+цифры/-/+ -> F1..F12 для планшетных клавиатур (Xiaomi Pad 5) ===
+
 #[cfg(test)]
 mod tests {
-    use super::is_rdp_reserved_app_hotkey;
+    use super::{alt_key_to_fkey, is_rdp_reserved_app_hotkey};
     use crate::profile::{HotkeyBinding, HotkeySettings};
     use eframe::egui::{Key, Modifiers};
+
+    #[test]
+    fn alt_key_to_fkey_maps_all_twelve_fkeys() {
+        assert_eq!(alt_key_to_fkey(Key::Num1), Some(Key::F1));
+        assert_eq!(alt_key_to_fkey(Key::Num5), Some(Key::F5));
+        assert_eq!(alt_key_to_fkey(Key::Num0), Some(Key::F10));
+        assert_eq!(alt_key_to_fkey(Key::Minus), Some(Key::F11));
+        assert_eq!(alt_key_to_fkey(Key::Equals), Some(Key::F12));
+        assert_eq!(alt_key_to_fkey(Key::A), None);
+    }
 
     #[test]
     fn rdp_reserved_hotkey_respects_custom_settings() {

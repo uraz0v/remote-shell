@@ -502,6 +502,7 @@ fn render_single_pane(
             let text = session.terminal.get_selected_text(s, e);
             if !text.is_empty() {
                 rcx.ctx.copy_text(text.clone());
+                #[cfg(not(target_os = "android"))]
                 if let Ok(mut cb) = arboard::Clipboard::new() {
                     let _ = cb.set_text(text);
                 }
@@ -510,6 +511,7 @@ fn render_single_pane(
     }
     if ctx_paste {
         *rcx.focus_pane = Some(pane_idx);
+        #[cfg(not(target_os = "android"))]
         if let Ok(mut cb) = arboard::Clipboard::new() {
             if let Ok(text) = cb.get_text() {
                 *rcx.pending_paste = Some(text);
@@ -554,12 +556,33 @@ fn render_single_pane(
             .unwrap_or(false);
 
         rcx.ctx.input(|i| {
+            #[cfg(target_os = "android")]
+            let android_alt_fn_active = i.events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if modifiers.alt
+                        && !modifiers.ctrl
+                        && !modifiers.mac_cmd
+                        && !modifiers.command
+                        && super::hotkeys::alt_key_to_fkey(*key).is_some()
+                )
+            });
+
             for event in &i.events {
                 match event {
                     egui::Event::Paste(text) => {
                         *rcx.pending_paste = Some(text.clone());
                     }
                     egui::Event::Text(text) => {
+                        #[cfg(target_os = "android")]
+                        if android_alt_fn_active && i.modifiers.alt {
+                            continue;
+                        }
                         if !is_ssh_disconnected
                             && !i.modifiers.command
                             && !i.modifiers.ctrl
@@ -593,6 +616,41 @@ fn render_single_pane(
                         }
                         if modifiers.mac_cmd || modifiers.command {
                             continue;
+                        }
+
+                        #[cfg(target_os = "android")]
+                        if modifiers.alt && !modifiers.ctrl {
+                            if let Some(fk) = super::hotkeys::alt_key_to_fkey(*key) {
+                                let seq: &[u8] = match fk {
+                                    Key::F1 => b"\x1bOP",
+                                    Key::F2 => b"\x1bOQ",
+                                    Key::F3 => b"\x1bOR",
+                                    Key::F4 => b"\x1bOS",
+                                    Key::F5 => b"\x1b[15~",
+                                    Key::F6 => b"\x1b[17~",
+                                    Key::F7 => b"\x1b[18~",
+                                    Key::F8 => b"\x1b[19~",
+                                    Key::F9 => b"\x1b[20~",
+                                    Key::F10 => b"\x1b[21~",
+                                    Key::F11 => b"\x1b[23~",
+                                    Key::F12 => b"\x1b[24~",
+                                    _ => b"",
+                                };
+                                rcx.pending_input.extend_from_slice(seq);
+                                continue;
+                            }
+                            if *key == Key::Backspace {
+                                rcx.pending_input.extend_from_slice(b"\x1b[3~");
+                                continue;
+                            }
+                            if *key == Key::ArrowUp {
+                                rcx.pending_input.extend_from_slice(b"\x1b[5~");
+                                continue;
+                            }
+                            if *key == Key::ArrowDown {
+                                rcx.pending_input.extend_from_slice(b"\x1b[6~");
+                                continue;
+                            }
                         }
 
                         let is_alt = modifiers.alt;

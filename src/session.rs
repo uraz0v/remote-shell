@@ -7,7 +7,9 @@ use crate::rdp::{RdpSession, RdpStatus};
 // === END: [2026-11-27] Импорт RdpSession ===
 use crate::terminal::SharedTerminal;
 // === START: [2026-11-30] Импорт TryRecvError/RecvTimeoutError и атомиков для keepalive и авто-реконнекта SSH ===
-use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, Sender, TryRecvError};
+#[cfg(not(target_os = "android"))]
+use crossbeam_channel::RecvTimeoutError;
+use crossbeam_channel::{unbounded, Receiver, Sender, TryRecvError};
 // === END: [2026-11-30] Импорт TryRecvError/RecvTimeoutError и атомиков для keepalive и авто-реконнекта SSH ===
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 // === START: [2026-11-27] Поддержка legacy KEX/HostKey/Ciphers/MAC и keyboard-interactive для Cisco ASA ===
@@ -219,7 +221,7 @@ pub(crate) fn configure_tcp_keepalive_raw_fd(fd: i32, keepalive_secs: u32) {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn configure_tcp_keepalive_raw_fd(fd: i32, keepalive_secs: u32) {
     unsafe extern "C" {
         fn setsockopt(
@@ -256,16 +258,16 @@ pub(crate) fn configure_tcp_keepalive_raw_fd(fd: i32, keepalive_secs: u32) {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
 pub(crate) fn configure_tcp_keepalive_raw_fd(_fd: i32, _keepalive_secs: u32) {}
 
 fn configure_tcp_keepalive(tcp: &TcpStream, keepalive_secs: u32) {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
     {
         use std::os::unix::io::AsRawFd;
         configure_tcp_keepalive_raw_fd(tcp.as_raw_fd(), keepalive_secs);
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
     {
         let _ = (tcp, keepalive_secs);
     }
@@ -373,14 +375,21 @@ fn establish_ssh_session(profile: &Profile) -> Result<Ssh2Session, String> {
     }
 
     if !authed {
+        let mut search_dirs: Vec<PathBuf> = Vec::new();
         if let Some(home) = dirs::home_dir() {
+            search_dirs.push(home.join(".ssh"));
+        }
+        #[cfg(target_os = "android")]
+        search_dirs.push(crate::profile::app_data_dir().join("ssh"));
+
+        'key_search: for dir in search_dirs {
             for key_name in ["id_ed25519", "id_rsa", "id_ecdsa"] {
-                let key_path = home.join(".ssh").join(key_name);
+                let key_path = dir.join(key_name);
                 if key_path.exists() {
                     let _ = sess.userauth_pubkey_file(&profile.username, None, &key_path, None);
                     if sess.authenticated() {
                         authed = true;
-                        break;
+                        break 'key_search;
                     }
                 }
             }
@@ -571,6 +580,25 @@ fn run_legacy_openssh_pty(
     conn_state: &Arc<Mutex<SessionConnState>>,
     cancelled: &Arc<AtomicBool>,
 ) {
+    #[cfg(target_os = "android")]
+    {
+        let _ = (profile, rx, cols, rows);
+        let msg = "Режим совместимости OpenSSH недоступен на Android".to_string();
+        term.write_bytes(format!("\r\n[{}]\r\n", msg).as_bytes());
+        set_conn_state(
+            conn_state,
+            term,
+            cancelled,
+            SessionConnState::Disconnected {
+                reason: msg,
+                clean_exit: false,
+            },
+        );
+        return;
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
     let pty_system = native_pty_system();
     let pair = match pty_system.openpty(PtySize {
         rows,
@@ -765,6 +793,7 @@ fn run_legacy_openssh_pty(
             );
         }
     }
+    }
 // === END: [2026-11-30] Завершение дочернего процесса legacy OpenSSH PTY при закрытии сессии ===
 }
 // === END: [2026-11-30] Keepalive и отслеживание обрыва для резервного OpenSSH PTY ===
@@ -783,21 +812,31 @@ impl Session {
         let shell = std::env::var("SHELL").unwrap_or_else(|_| {
             if cfg!(target_os = "windows") {
                 "cmd.exe".to_string()
+            } else if cfg!(target_os = "android") {
+                "/system/bin/sh".to_string()
             } else {
                 "/bin/zsh".to_string()
             }
         });
 
         let mut cmd = CommandBuilder::new(&shell);
-// === START: [2026-11-27] Запуск локального шелла как login shell (-l) с рабочей папкой $HOME ===
-        #[cfg(not(target_os = "windows"))]
+// === START: [2026-11-27] Запуск локального шелла как login shell (-l) с рабочей папкой $HOME (и /system/bin/sh на Android) ===
+        #[cfg(target_os = "android")]
+        {
+            let data_dir = crate::profile::app_data_dir();
+            let _ = fs::create_dir_all(&data_dir);
+            cmd.cwd(&data_dir);
+            cmd.env("HOME", data_dir.to_string_lossy().as_ref());
+            cmd.env("PATH", "/system/bin:/system/xbin:/vendor/bin");
+        }
+        #[cfg(all(not(target_os = "windows"), not(target_os = "android")))]
         {
             cmd.arg("-l");
             if let Some(home) = dirs::home_dir() {
                 cmd.cwd(home);
             }
         }
-// === END: [2026-11-27] Запуск локального шелла как login shell (-l) с рабочей папкой $HOME ===
+// === END: [2026-11-27] Запуск локального шелла как login shell (-l) с рабочей папкой $HOME (и /system/bin/sh на Android) ===
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         cmd.env("LANG", "en_US.UTF-8");
@@ -2088,16 +2127,16 @@ unsafe extern "C" {
 }
 
 fn send_system_notification(title: &str, body: &str) {
-    let title_owned = title.to_string();
-    let body_owned = body.to_string();
+    let _title_owned = title.to_string();
+    let _body_owned = body.to_string();
     thread::spawn(move || {
         #[cfg(target_os = "macos")]
         {
             let has_bundle = unsafe { urazov_has_bundle_id() != 0 };
             if has_bundle {
                 if let (Ok(c_title), Ok(c_body)) = (
-                    std::ffi::CString::new(title_owned.as_str()),
-                    std::ffi::CString::new(body_owned.as_str()),
+                    std::ffi::CString::new(_title_owned.as_str()),
+                    std::ffi::CString::new(_body_owned.as_str()),
                 ) {
                     unsafe {
                         urazov_send_notification(c_title.as_ptr(), c_body.as_ptr());
@@ -2105,8 +2144,8 @@ fn send_system_notification(title: &str, body: &str) {
                     return;
                 }
             }
-            let title_esc = title_owned.replace('\\', "\\\\").replace('"', "\\\"");
-            let body_esc = body_owned.replace('\\', "\\\\").replace('"', "\\\"");
+            let title_esc = _title_owned.replace('\\', "\\\\").replace('"', "\\\"");
+            let body_esc = _body_owned.replace('\\', "\\\\").replace('"', "\\\"");
             let script = format!(
                 "display notification \"{}\" with title \"{}\" sound name \"Glass\"",
                 body_esc, title_esc
@@ -2115,10 +2154,10 @@ fn send_system_notification(title: &str, body: &str) {
                 .args(["-e", &script])
                 .output();
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(target_os = "android")))]
         {
             let _ = std::process::Command::new("notify-send")
-                .args([&title_owned, &body_owned])
+                .args([&_title_owned, &_body_owned])
                 .output();
         }
     });

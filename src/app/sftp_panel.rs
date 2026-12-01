@@ -305,15 +305,22 @@ impl SshApp {
                         });
                 });
 
-                if trigger_upload_files {
-                    if let Some(paths) = rfd::FileDialog::new().pick_files() {
-                        session.request_sftp_upload_items(paths, cwd.clone());
+                #[cfg(not(target_os = "android"))]
+                {
+                    if trigger_upload_files {
+                        if let Some(paths) = rfd::FileDialog::new().pick_files() {
+                            session.request_sftp_upload_items(paths, cwd.clone());
+                        }
+                    }
+                    if trigger_upload_folder {
+                        if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                            session.request_sftp_upload_items(vec![folder], cwd.clone());
+                        }
                     }
                 }
-                if trigger_upload_folder {
-                    if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                        session.request_sftp_upload_items(vec![folder], cwd.clone());
-                    }
+                #[cfg(target_os = "android")]
+                {
+                    let _ = (trigger_upload_files, trigger_upload_folder);
                 }
             });
 
@@ -321,6 +328,15 @@ impl SshApp {
             session.request_sftp_list(&path);
         }
         if !download_items.is_empty() {
+            #[cfg(target_os = "android")]
+            {
+                let target_dir = crate::profile::app_data_dir().join("downloads");
+                let _ = std::fs::create_dir_all(&target_dir);
+                session.request_sftp_download_items(download_items, target_dir);
+                self.sftp_selected.clear();
+            }
+            #[cfg(not(target_os = "android"))]
+            {
             let dl_dir = dirs::download_dir().or_else(dirs::home_dir);
             if download_items.len() == 1 && !download_items[0].2 {
                 let (remote, name, _) = &download_items[0];
@@ -349,6 +365,7 @@ impl SshApp {
                     session.request_sftp_download_items(download_items, target_dir);
                     self.sftp_selected.clear();
                 }
+            }
             }
         }
     }

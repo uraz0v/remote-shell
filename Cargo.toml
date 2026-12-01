@@ -6,6 +6,12 @@ edition = "2021"
 authors = ["Antigravity"]
 description = "Легковесный кроссплатформенный SSH-клиент со сплитами, быстрым SFTP в сессии, человеческими хоткеями и поддержкой Cisco ASA"
 
+# === START: [2026-12-01] Сборка как cdylib+rlib для поддержки Android NativeActivity (arm64-v8a) ===
+[lib]
+name = "ssh_client"
+crate-type = ["cdylib", "rlib"]
+# === END: [2026-12-01] Сборка как cdylib+rlib для поддержки Android NativeActivity (arm64-v8a) ===
+
 [dependencies]
 # === START: [2026-11-30] Миграция egui/eframe на 0.37 + monochrome_emoji_fonts для значков UI/SFTP ===
 egui = { version = "0.37", features = ["monochrome_emoji_fonts"] }
@@ -15,13 +21,6 @@ egui = { version = "0.37", features = ["monochrome_emoji_fonts"] }
 # Полноценный эмулятор терминала (5000+ строк scrollback, 256/TrueColor, alt-screen, DEC псевдографика)
 vt100 = "0.18"
 portable-pty = "0.9"
-
-# Буфер обмена и нативный диалог выбора файлов (Finder / Explorer)
-arboard = "3.4"
-rfd = "0.18"
-
-# SSH и передача файлов SFTP
-ssh2 = { version = "0.9", features = ["openssl-on-win32"] }
 
 # Многопоточность, каналы и форматирование дат файлов
 crossbeam-channel = "0.5"
@@ -45,15 +44,9 @@ ironrdp-input = "0.9"
 ironrdp-dvc = "0.10"
 ironrdp-svc = "0.10"
 ironrdp-displaycontrol = "0.10"
-# === START: [2026-11-27] Поддержка MS-RDPEGFX + H.264 для совместимости с Fedora (GNOME Remote Desktop) ===
-ironrdp-egfx = { version = "0.5", features = ["openh264-bundled"] }
-# === END: [2026-11-27] Поддержка MS-RDPEGFX + H.264 для совместимости с Fedora (GNOME Remote Desktop) ===
 ironrdp-cliprdr = "0.9"
 ironrdp-rdpdr = "0.9"
-ironrdp-rdpdr-native = "0.9"
 ironrdp-rdpsnd = "0.11"
-ironrdp-rdpeusb = "0.2"
-ironrdp-rdpeusb-native = "0.1"
 ironrdp-tokio = "0.12"
 ironrdp-tls = { version = "0.3", features = ["rustls"] }
 # === START: [2026-11-30] Оптимизация фич tokio (только current_thread rt вместо rt-multi-thread) ===
@@ -61,11 +54,28 @@ tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"] }
 # === END: [2026-11-30] Оптимизация фич tokio (только current_thread rt вместо rt-multi-thread) ===
 # === END: [2026-11-27] Актуальные прямые подкрейты IronRDP (единая ветка + USB-проброс RDPEUSB) ===
 
+# === START: [2026-12-01] Десктопные зависимости (arboard, rfd, ssh2, openh264-bundled, rdpdr-native, USB-проброс RDPEUSB) ===
+[target.'cfg(not(target_os = "android"))'.dependencies]
+arboard = "3.4"
+rfd = "0.18"
+ssh2 = { version = "0.9", features = ["openssl-on-win32"] }
+ironrdp-egfx = { version = "0.5", features = ["openh264-bundled"] }
+ironrdp-rdpdr-native = "0.9"
+ironrdp-rdpeusb = "0.2"
+ironrdp-rdpeusb-native = "0.1"
+
+[target.'cfg(target_os = "android")'.dependencies]
+ssh2 = { version = "0.9", features = ["vendored-openssl"] }
+ironrdp-egfx = "0.5"
+winit = { version = "0.30", default-features = false, features = ["android-native-activity"] }
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "wgpu", "android-native-activity"] }
+# === END: [2026-12-01] Десктопные зависимости (arboard, rfd, ssh2, openh264-bundled, rdpdr-native, USB-проброс RDPEUSB) ===
+
 # === START: [2026-11-30] Нативный Metal (wgpu) на macOS + clipboard/links (и x11/wayland на Linux) для eframe 0.37 ===
 [target.'cfg(target_os = "macos")'.dependencies]
 eframe = { version = "0.37", default-features = false, features = ["default_fonts", "clipboard", "links", "wgpu"] }
 
-[target.'cfg(not(target_os = "macos"))'.dependencies]
+[target.'cfg(not(any(target_os = "macos", target_os = "android")))'.dependencies]
 eframe = { version = "0.37", default-features = false, features = ["default_fonts", "clipboard", "links", "x11", "wayland", "glow"] }
 # === END: [2026-11-30] Нативный Metal (wgpu) на macOS + clipboard/links (и x11/wayland на Linux) для eframe 0.37 ===
 

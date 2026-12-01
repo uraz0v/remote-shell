@@ -628,6 +628,28 @@ pub(super) fn render_rdp_pane(
                                 continue;
                             }
                             if pressed {
+                                #[cfg(target_os = "android")]
+                                if (modifiers.alt || cur_mods.alt)
+                                    && !modifiers.ctrl
+                                    && !cur_mods.ctrl
+                                    && !modifiers.shift
+                                    && !cur_mods.shift
+                                {
+                                    if let Some(fk) = super::hotkeys::alt_key_to_fkey(
+                                        physical_key.unwrap_or(key),
+                                    ) {
+                                        if let Some(sc) = egui_key_to_scancode(fk) {
+                                            let alt_sc = ironrdp_input::Scancode::from_u16(0x38);
+                                            rdp.send_ops(vec![
+                                                ironrdp_input::Operation::KeyReleased(alt_sc),
+                                                ironrdp_input::Operation::KeyPressed(sc),
+                                                ironrdp_input::Operation::KeyReleased(sc),
+                                                ironrdp_input::Operation::KeyPressed(alt_sc),
+                                            ]);
+                                            continue;
+                                        }
+                                    }
+                                }
                                 let ctrl_or_alt = modifiers.ctrl
                                     || modifiers.alt
                                     || cur_mods.ctrl
