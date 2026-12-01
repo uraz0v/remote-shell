@@ -685,9 +685,10 @@ impl eframe::App for SshApp {
         if let Some(at) = self.pending_wake_probe_at {
             if now_mono >= at {
                 self.pending_wake_probe_at = None;
+                let auto_enabled = self.profile_store.ssh_auto_reconnect;
                 for tab in &mut self.tabs {
                     for pane in &mut tab.panes {
-                        pane.probe_keepalive();
+                        pane.probe_keepalive(auto_enabled);
                     }
                 }
             }
@@ -1033,14 +1034,11 @@ impl eframe::App for SshApp {
         if self.config_dirty_since.is_some() {
             repaint_ms = repaint_ms.min(250);
         }
-        let has_pending_reconnect = self.pending_wake_probe_at.is_some()
-            || self
-                .tabs
-                .iter()
-                .any(|t| t.panes.iter().any(|p| p.next_reconnect_at.is_some()));
-        if has_pending_reconnect {
+// === START: [2026-12-01] Экономный repaint: не учащаем кадры в фоне при ожидании авто-реконнекта ===
+        if self.pending_wake_probe_at.is_some() {
             repaint_ms = repaint_ms.min(500);
         }
+// === END: [2026-12-01] Экономный repaint: не учащаем кадры в фоне при ожидании авто-реконнекта ===
         ctx.request_repaint_after(Duration::from_millis(repaint_ms));
     }
 }

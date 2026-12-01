@@ -3,7 +3,7 @@
 use crate::profile::{AuthType, Profile, SavedTab};
 // === END: [2026-11-27] Импорт SavedTab ===
 // === START: [2026-11-27] Импорт RdpSession ===
-use crate::rdp::RdpSession;
+use crate::rdp::{RdpSession, RdpStatus};
 // === END: [2026-11-27] Импорт RdpSession ===
 use crate::terminal::SharedTerminal;
 // === START: [2026-11-30] Импорт TryRecvError/RecvTimeoutError и атомиков для keepalive и авто-реконнекта SSH ===
@@ -26,6 +26,20 @@ const SFTP_CHUNK_SIZE: usize = 1024 * 1024; // 1 МБ буфер для макс
 
 // === START: [2026-11-30] Глобальный интервал SSH Keepalive и расписание пауз авто-реконнекта ===
 static SSH_KEEPALIVE_SECS: AtomicU32 = AtomicU32::new(15);
+
+// === START: [2026-12-01] Лимит авто-попыток реконнекта и распознавание ошибок авторизации RDP ===
+pub const MAX_AUTO_RECONNECT_ATTEMPTS: u32 = 8;
+
+pub fn is_rdp_auth_error(err: &str) -> bool {
+    let lower = err.to_lowercase();
+    err.contains("CredSSP")
+        || lower.contains("credssp")
+        || lower.contains("авторизац")
+        || lower.contains("парол")
+        || lower.contains("logon_failure")
+        || lower.contains("logon failure")
+}
+// === END: [2026-12-01] Лимит авто-попыток реконнекта и распознавание ошибок авторизации RDP ===
 
 pub fn set_global_ssh_keepalive_secs(secs: u32) {
     SSH_KEEPALIVE_SECS.store(secs.min(120), Ordering::Relaxed);
@@ -167,10 +181,9 @@ impl KeyboardInteractivePrompt for PasswordPrompt {
     }
 }
 
-// === START: [2026-11-30] Настройка TCP_KEEPALIVE и TCP_RXT_CONNDROPTIME/TCP_USER_TIMEOUT на сокете ===
+// === START: [2026-12-01] Общая настройка TCP_KEEPALIVE и TCP_RXT_CONNDROPTIME/TCP_USER_TIMEOUT для SSH и RDP ===
 #[cfg(target_os = "macos")]
-fn configure_tcp_keepalive(tcp: &TcpStream, keepalive_secs: u32) {
-    use std::os::unix::io::AsRawFd;
+pub(crate) fn configure_tcp_keepalive_raw_fd(fd: i32, keepalive_secs: u32) {
     unsafe extern "C" {
         fn setsockopt(
             socket: i32,
@@ -191,7 +204,6 @@ fn configure_tcp_keepalive(tcp: &TcpStream, keepalive_secs: u32) {
     if keepalive_secs == 0 {
         return;
     }
-    let fd = tcp.as_raw_fd();
     let enable: i32 = 1;
     let idle: i32 = keepalive_secs.max(10) as i32;
     let intvl: i32 = 5;
@@ -208,8 +220,7 @@ fn configure_tcp_keepalive(tcp: &TcpStream, keepalive_secs: u32) {
 }
 
 #[cfg(target_os = "linux")]
-fn configure_tcp_keepalive(tcp: &TcpStream, keepalive_secs: u32) {
-    use std::os::unix::io::AsRawFd;
+pub(crate) fn configure_tcp_keepalive_raw_fd(fd: i32, keepalive_secs: u32) {
     unsafe extern "C" {
         fn setsockopt(
             socket: i32,
@@ -230,7 +241,6 @@ fn configure_tcp_keepalive(tcp: &TcpStream, keepalive_secs: u32) {
     if keepalive_secs == 0 {
         return;
     }
-    let fd = tcp.as_raw_fd();
     let enable: i32 = 1;
     let idle: i32 = keepalive_secs.max(10) as i32;
     let intvl: i32 = 5;
@@ -247,7 +257,20 @@ fn configure_tcp_keepalive(tcp: &TcpStream, keepalive_secs: u32) {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn configure_tcp_keepalive(_tcp: &TcpStream, _keepalive_secs: u32) {}
+pub(crate) fn configure_tcp_keepalive_raw_fd(_fd: i32, _keepalive_secs: u32) {}
+
+fn configure_tcp_keepalive(tcp: &TcpStream, keepalive_secs: u32) {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use std::os::unix::io::AsRawFd;
+        configure_tcp_keepalive_raw_fd(tcp.as_raw_fd(), keepalive_secs);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (tcp, keepalive_secs);
+    }
+}
+// === END: [2026-12-01] Общая настройка TCP_KEEPALIVE и TCP_RXT_CONNDROPTIME/TCP_USER_TIMEOUT для SSH и RDP ===
 
 fn set_conn_state(
     conn_state: &Arc<Mutex<SessionConnState>>,
@@ -1569,20 +1592,43 @@ impl Session {
             .unwrap_or(SessionConnState::Local)
     }
 
-    pub fn probe_keepalive(&mut self) {
-        if !self.is_ssh() {
-            return;
-        }
-        match self.conn_state() {
-            SessionConnState::Connected => {
-                let _ = self.tx_cmd.send(SessionCommand::ProbeNow);
-            }
-            SessionConnState::Disconnected { clean_exit: false, .. }
-                if self.next_reconnect_at.is_some() =>
-            {
-                self.next_reconnect_at = Some(Instant::now() + Duration::from_secs(1));
-            }
-            _ => {}
+// === START: [2026-12-01] Поддержка probe_keepalive и авто-реконнекта с лимитом попыток для SSH и RDP ===
+    pub fn reset_auto_reconnect_state(&mut self) {
+        self.auto_reconnect_attempts = 0;
+        self.auto_reconnect_cancelled = false;
+        self.next_reconnect_at = None;
+    }
+
+    pub fn probe_keepalive(&mut self, auto_enabled: bool) {
+        match &self.kind {
+            SessionKind::Ssh { .. } => match self.conn_state() {
+                SessionConnState::Connected => {
+                    let _ = self.tx_cmd.send(SessionCommand::ProbeNow);
+                }
+                SessionConnState::Disconnected { clean_exit: false, .. }
+                    if auto_enabled && !self.auto_reconnect_cancelled && self.had_connected_once =>
+                {
+                    self.auto_reconnect_attempts = 0;
+                    self.next_reconnect_at = Some(Instant::now() + Duration::from_secs(1));
+                }
+                _ => {}
+            },
+            SessionKind::Rdp(st) => match st.rdp.get_status() {
+                RdpStatus::Connected => {
+                    st.rdp.probe_alive();
+                }
+                RdpStatus::Error(ref e)
+                    if !is_rdp_auth_error(e)
+                        && auto_enabled
+                        && !self.auto_reconnect_cancelled
+                        && self.had_connected_once =>
+                {
+                    self.auto_reconnect_attempts = 0;
+                    self.next_reconnect_at = Some(Instant::now() + Duration::from_secs(1));
+                }
+                _ => {}
+            },
+            SessionKind::Local => {}
         }
     }
 
@@ -1631,41 +1677,78 @@ impl Session {
     }
 
     pub fn tick_auto_reconnect(&mut self, auto_enabled: bool) {
-        if !self.is_ssh() {
+        if self.is_ssh() {
+            match self.conn_state() {
+                SessionConnState::Connected => {
+                    self.had_connected_once = true;
+                    self.auto_reconnect_attempts = 0;
+                    self.next_reconnect_at = None;
+                    self.auto_reconnect_cancelled = false;
+                }
+                SessionConnState::Disconnected { clean_exit: false, .. } => {
+                    if !auto_enabled
+                        || self.auto_reconnect_cancelled
+                        || (!self.had_connected_once && self.auto_reconnect_attempts == 0)
+                        || self.auto_reconnect_attempts >= MAX_AUTO_RECONNECT_ATTEMPTS
+                    {
+                        self.next_reconnect_at = None;
+                        return;
+                    }
+                    if let Some(target) = self.next_reconnect_at {
+                        if Instant::now() >= target {
+                            self.auto_reconnect_attempts = self.auto_reconnect_attempts.saturating_add(1);
+                            self.next_reconnect_at = None;
+                            self.reconnect_ssh_in_place(true);
+                        }
+                    } else {
+                        let delay = ssh_reconnect_backoff_secs(self.auto_reconnect_attempts);
+                        self.next_reconnect_at = Some(Instant::now() + Duration::from_secs(delay));
+                    }
+                }
+                SessionConnState::Disconnected { clean_exit: true, .. } | SessionConnState::Local => {
+                    self.next_reconnect_at = None;
+                }
+                SessionConnState::Connecting => {}
+            }
             return;
         }
-        match self.conn_state() {
-            SessionConnState::Connected => {
-                self.had_connected_once = true;
-                self.auto_reconnect_attempts = 0;
-                self.next_reconnect_at = None;
-                self.auto_reconnect_cancelled = false;
-            }
-            SessionConnState::Disconnected { clean_exit: false, .. } => {
-                if !auto_enabled
-                    || self.auto_reconnect_cancelled
-                    || (!self.had_connected_once && self.auto_reconnect_attempts == 0)
-                {
+
+        if let SessionKind::Rdp(st) = &mut self.kind {
+            match st.rdp.get_status() {
+                RdpStatus::Connected => {
+                    self.had_connected_once = true;
+                    self.auto_reconnect_attempts = 0;
                     self.next_reconnect_at = None;
-                    return;
+                    self.auto_reconnect_cancelled = false;
                 }
-                if let Some(target) = self.next_reconnect_at {
-                    if Instant::now() >= target {
-                        self.auto_reconnect_attempts = self.auto_reconnect_attempts.saturating_add(1);
+                RdpStatus::Error(ref err) if !is_rdp_auth_error(err) => {
+                    if !auto_enabled
+                        || self.auto_reconnect_cancelled
+                        || (!self.had_connected_once && self.auto_reconnect_attempts == 0)
+                        || self.auto_reconnect_attempts >= MAX_AUTO_RECONNECT_ATTEMPTS
+                    {
                         self.next_reconnect_at = None;
-                        self.reconnect_ssh_in_place(true);
+                        return;
                     }
-                } else {
-                    let delay = ssh_reconnect_backoff_secs(self.auto_reconnect_attempts);
-                    self.next_reconnect_at = Some(Instant::now() + Duration::from_secs(delay));
+                    if let Some(target) = self.next_reconnect_at {
+                        if Instant::now() >= target {
+                            self.auto_reconnect_attempts = self.auto_reconnect_attempts.saturating_add(1);
+                            self.next_reconnect_at = None;
+                            st.rdp.reconnect_last_geom();
+                        }
+                    } else {
+                        let delay = ssh_reconnect_backoff_secs(self.auto_reconnect_attempts);
+                        self.next_reconnect_at = Some(Instant::now() + Duration::from_secs(delay));
+                    }
                 }
+                RdpStatus::Closed | RdpStatus::NeedPassword | RdpStatus::Error(_) => {
+                    self.next_reconnect_at = None;
+                }
+                RdpStatus::Connecting | RdpStatus::NeedReconnect => {}
             }
-            SessionConnState::Disconnected { clean_exit: true, .. } | SessionConnState::Local => {
-                self.next_reconnect_at = None;
-            }
-            SessionConnState::Connecting => {}
         }
     }
+// === END: [2026-12-01] Поддержка probe_keepalive и авто-реконнекта с лимитом попыток для SSH и RDP ===
 // === END: [2026-11-30] Методы статуса соединения, пробуждения (probe), отмены и in-place авто-реконнекта SSH ===
 
 // === START: [2026-11-27] Умный трекинг имени запущенной команды и краткого вывода для уведомления ===
@@ -2046,7 +2129,16 @@ fn send_system_notification(title: &str, body: &str) {
 // === START: [2026-11-30] Unit-тесты распознавания промпта, ключевых слов ошибок и расписания авто-реконнекта ===
 #[cfg(test)]
 mod tests {
-    use super::{ssh_reconnect_backoff_secs, Session};
+    use super::{is_rdp_auth_error, ssh_reconnect_backoff_secs, Session};
+
+    #[test]
+    fn rdp_auth_error_detection() {
+        assert!(is_rdp_auth_error("Ошибка авторизации CredSSP"));
+        assert!(is_rdp_auth_error("STATUS_LOGON_FAILURE"));
+        assert!(is_rdp_auth_error("Неверный пароль"));
+        assert!(!is_rdp_auth_error("Разрыв соединения: Operation timed out (os error 60)"));
+        assert!(!is_rdp_auth_error("Соединение разорвано при отправке"));
+    }
 
     #[test]
     fn ssh_reconnect_backoff_schedule() {

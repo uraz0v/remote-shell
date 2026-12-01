@@ -44,8 +44,13 @@ use ironrdp_input::{
     Scancode, WheelRotations,
 };
 use ironrdp_pdu::gcc::{ConnectionType, KeyboardType};
+// === START: [2026-12-01] Импорты PDU для однократного keepalive-пинга RDP после пробуждения ===
+use ironrdp_pdu::geometry::InclusiveRectangle;
 use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
 use ironrdp_pdu::rdp::client_info::{CompressionType, PerformanceFlags, TimezoneInfo};
+use ironrdp_pdu::rdp::headers::ShareDataPdu;
+use ironrdp_pdu::rdp::refresh_rectangle::RefreshRectanglePdu;
+// === END: [2026-12-01] Импорты PDU для однократного keepalive-пинга RDP после пробуждения ===
 #[cfg(windows)]
 use ironrdp_rdpdr::NoopRdpdrBackend;
 use ironrdp_rdpdr::Rdpdr;
@@ -119,6 +124,9 @@ pub enum RdpCmd {
         delay_ms: u64,
     },
 // === END: [2026-11-30] Отложенный Ctrl+V после синхронизации буфера обмена CLIPRDR ===
+// === START: [2026-12-01] Однократный keepalive-пинг RDP при пробуждении macOS ===
+    ProbeAlive,
+// === END: [2026-12-01] Однократный keepalive-пинг RDP при пробуждении macOS ===
     CtrlAltDel,
     CtrlShiftEsc,
     Close,
@@ -323,6 +331,17 @@ impl RdpSession {
         );
         *self = new_sess;
     }
+
+// === START: [2026-12-01] Методы probe_alive и reconnect_last_geom для RDP ===
+    pub fn probe_alive(&self) {
+        let _ = self.tx.send(RdpCmd::ProbeAlive);
+    }
+
+    pub fn reconnect_last_geom(&mut self) {
+        let (w, h, s) = self.last_sent_geom;
+        self.reconnect(w.max(640), h.max(480), s.max(100));
+    }
+// === END: [2026-12-01] Методы probe_alive и reconnect_last_geom для RDP ===
 
     pub fn set_visible(&self, visible: bool) {
         let prev = self.is_visible.swap(visible, Ordering::AcqRel);
@@ -807,6 +826,16 @@ async fn connect_tcp_ipv4_first(host: &str, port: u16) -> Result<TcpStream, Stri
         match tokio::time::timeout(Duration::from_secs(8), TcpStream::connect(addr)).await {
             Ok(Ok(stream)) => {
                 let _ = stream.set_nodelay(true);
+// === START: [2026-12-01] TCP Keepalive и TCP_RXT_CONNDROPTIME для RDP-сокета ===
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                {
+                    use std::os::unix::io::AsRawFd;
+                    crate::session::configure_tcp_keepalive_raw_fd(
+                        stream.as_raw_fd(),
+                        crate::session::global_ssh_keepalive_secs(),
+                    );
+                }
+// === END: [2026-12-01] TCP Keepalive и TCP_RXT_CONNDROPTIME для RDP-сокета ===
                 return Ok(stream);
             }
             Ok(Err(e)) => last_err = e.to_string(),
@@ -2100,6 +2129,29 @@ async fn run_rdp_loop(args: RdpLoopArgs) {
                             with_shift,
                         ));
                     }
+// === START: [2026-12-01] Однократная проверка живого TCP-канала RDP после пробуждения ===
+                    RdpCmd::ProbeAlive => {
+                        let mut frame_buf = WriteBuf::new();
+                        let pdu = ShareDataPdu::RefreshRectangle(RefreshRectanglePdu {
+                            areas_to_refresh: vec![InclusiveRectangle {
+                                left: 0,
+                                top: 0,
+                                right: 0,
+                                bottom: 0,
+                            }],
+                        });
+                        if active_stage.encode_static(&mut frame_buf, pdu).is_ok() {
+                            if let Err(e) = framed_write.write_all(frame_buf.filled()).await {
+                                set_status_and_repaint(
+                                    &status,
+                                    &repaint_ctx,
+                                    RdpStatus::Error(format!("Разрыв соединения после пробуждения: {e}")),
+                                );
+                                return;
+                            }
+                        }
+                    }
+// === END: [2026-12-01] Однократная проверка живого TCP-канала RDP после пробуждения ===
                     RdpCmd::Close => {
                         *status.lock().unwrap() = RdpStatus::Closed;
                         return;

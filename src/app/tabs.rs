@@ -1,6 +1,7 @@
 // === START: [2026-11-30] Модуль вкладок и Split-дерева (выделен из app.rs) ===
 use super::SshApp;
 use crate::profile::SavedSplitNode;
+use crate::rdp::RdpStatus;
 use crate::session::{Session, SessionConnState};
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, RichText, Sense};
 use std::collections::HashSet;
@@ -270,6 +271,30 @@ impl Tab {
     pub fn ssh_conn_badge(&self) -> Option<(Color32, Option<String>)> {
         let mut connecting = false;
         for p in &self.panes {
+            if let Some(rdp) = p.rdp_ref() {
+                match rdp.get_status() {
+                    RdpStatus::Error(e) => {
+                        return Some((Color32::from_rgb(248, 113, 113), Some(format!("RDP: {e}"))));
+                    }
+                    RdpStatus::Closed => {
+                        return Some((
+                            Color32::from_rgb(156, 163, 175),
+                            Some("RDP: сессия закрыта".to_string()),
+                        ));
+                    }
+                    RdpStatus::NeedPassword => {
+                        return Some((
+                            Color32::from_rgb(250, 204, 21),
+                            Some("RDP: требуется пароль".to_string()),
+                        ));
+                    }
+                    RdpStatus::Connecting | RdpStatus::NeedReconnect => {
+                        connecting = true;
+                    }
+                    RdpStatus::Connected => {}
+                }
+                continue;
+            }
             if !p.is_ssh() {
                 continue;
             }
@@ -418,7 +443,12 @@ impl SshApp {
                                     .interact(Sense::click_and_drag())
                             };
                             let tab_resp = if let Some((_, Some(reason))) = conn_badge {
-                                tab_resp.on_hover_text(format!("SSH отключён: {reason}"))
+                                let tip = if reason.starts_with("RDP:") {
+                                    reason
+                                } else {
+                                    format!("SSH отключён: {reason}")
+                                };
+                                tab_resp.on_hover_text(tip)
                             } else {
                                 tab_resp
                             };

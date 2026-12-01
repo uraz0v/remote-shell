@@ -50,6 +50,17 @@ pub(super) fn render_rdp_pane(
     let mut toggle_quality = false;
     let mut ext_err: Option<String> = None;
 
+// === START: [2026-12-01] Чтение состояния авто-реконнекта RDP перед заимствованием rdp_mut ===
+    let rdp_auto_attempts = session.auto_reconnect_attempts;
+    let rdp_auto_info = session.next_reconnect_at.map(|at| {
+        let rem = at
+            .saturating_duration_since(std::time::Instant::now())
+            .as_secs();
+        (rem.max(1), session.auto_reconnect_attempts + 1)
+    });
+    let mut did_manual_reconnect = false;
+// === END: [2026-12-01] Чтение состояния авто-реконнекта RDP перед заимствованием rdp_mut ===
+
     if let Some((profile, rdp, texture, user_buf, pass_buf)) = session.rdp_mut() {
         let status = rdp.get_status();
         let ppp = rcx.ctx.pixels_per_point();
@@ -215,6 +226,7 @@ pub(super) fn render_rdp_pane(
         if trigger_reconnect {
             *texture = None;
             rdp.reconnect(geom.width, geom.height, geom.scale_pct);
+            did_manual_reconnect = true;
         }
 
         if status == RdpStatus::Connected && !toggle_quality {
@@ -287,7 +299,7 @@ pub(super) fn render_rdp_pane(
             );
             let needs_auth_form = match &status {
                 RdpStatus::NeedPassword => true,
-                RdpStatus::Error(e) => e.contains("CredSSP") || e.contains("авторизац"),
+                RdpStatus::Error(e) => crate::session::is_rdp_auth_error(e),
                 _ => false,
             };
             if needs_auth_form {
@@ -355,12 +367,98 @@ pub(super) fn render_rdp_pane(
                         geom.scale_pct,
                     );
                 }
+// === START: [2026-12-01] Карточка обрыва/закрытия RDP с авто-реконнектом, кнопкой и Enter ===
+            } else if matches!(status, RdpStatus::Error(_) | RdpStatus::Closed) {
+                let mut overlay_reconnect = false;
+                let (title_text, title_col, border_col) = match &status {
+                    RdpStatus::Error(_) => (
+                        "● Соединение RDP потеряно",
+                        Color32::from_rgb(248, 113, 113),
+                        Color32::from_rgb(220, 68, 68),
+                    ),
+                    _ => (
+                        "● RDP-сессия завершена",
+                        Color32::from_rgb(156, 163, 175),
+                        Color32::from_rgb(75, 85, 99),
+                    ),
+                };
+                let card_rect = Rect::from_center_size(canvas_rect.center(), Vec2::new(430.0, 175.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(card_rect), |ui| {
+                    egui::Frame::window(ui.style())
+                        .fill(Color32::from_rgb(20, 25, 34))
+                        .stroke(Stroke::new(1.0_f32, border_col))
+                        .show(ui, |ui| {
+                            ui.set_min_width(390.0);
+                            ui.label(RichText::new(title_text).strong().color(title_col));
+                            if let RdpStatus::Error(err) = &status {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(err)
+                                        .small()
+                                        .color(Color32::from_rgb(226, 232, 240)),
+                                );
+                            }
+                            if let Some((secs, attempt)) = rdp_auto_info {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Авто-переподключение через {secs}с (попытка {attempt}/{})...",
+                                        crate::session::MAX_AUTO_RECONNECT_ATTEMPTS
+                                    ))
+                                    .small()
+                                    .color(Color32::from_rgb(250, 204, 21)),
+                                );
+                            }
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .button(RichText::new("🔄 Переподключить (Enter)").strong())
+                                    .clicked()
+                                {
+                                    overlay_reconnect = true;
+                                }
+                                if rdp_auto_info.is_some()
+                                    && ui.button("✕ Отмена").clicked()
+                                {
+                                    *rcx.cancel_auto_reconnect_idx = Some(pane_idx);
+                                }
+                            });
+                        });
+                });
+                if is_active
+                    && !rcx.modal_open
+                    && !rcx.wants_kb_elsewhere
+                    && !rcx.suppress_input
+                    && rcx.ctx.input(|i| {
+                        i.key_pressed(Key::Enter)
+                            && !i.modifiers.ctrl
+                            && !i.modifiers.alt
+                            && !i.modifiers.mac_cmd
+                            && !i.modifiers.command
+                    })
+                {
+                    overlay_reconnect = true;
+                }
+                if overlay_reconnect {
+                    *texture = None;
+                    rdp.reconnect(geom.width, geom.height, geom.scale_pct);
+                    did_manual_reconnect = true;
+                }
             } else {
                 let msg = match &status {
-                    RdpStatus::NeedReconnect | RdpStatus::Connecting => format!("Подключение к RDP {}:{}...", profile.host, profile.port),
-                    RdpStatus::Error(e) => format!("Ошибка RDP:\n{e}"),
-                    RdpStatus::Closed => "RDP-сессия завершена".to_string(),
-                    RdpStatus::Connected | RdpStatus::NeedPassword => String::new(),
+                    RdpStatus::NeedReconnect | RdpStatus::Connecting => {
+                        if rdp_auto_attempts > 0 {
+                            format!(
+                                "Подключение к RDP {}:{} (попытка {rdp_auto_attempts}/{})...",
+                                profile.host,
+                                profile.port,
+                                crate::session::MAX_AUTO_RECONNECT_ATTEMPTS
+                            )
+                        } else {
+                            format!("Подключение к RDP {}:{}...", profile.host, profile.port)
+                        }
+                    }
+                    _ => String::new(),
                 };
                 ui.painter().text(
                     canvas_rect.center(),
@@ -370,6 +468,7 @@ pub(super) fn render_rdp_pane(
                     Color32::WHITE,
                 );
             }
+// === END: [2026-12-01] Карточка обрыва/закрытия RDP с авто-реконнектом, кнопкой и Enter ===
         }
 
         if let Some(err) = ext_err {
@@ -606,6 +705,7 @@ pub(super) fn render_rdp_pane(
                                     if ui.small_button("🔄 Переподкл.").clicked() {
                                         *texture = None;
                                         rdp.reconnect(geom.width, geom.height, geom.scale_pct);
+                                        did_manual_reconnect = true;
                                     }
                                     if ui
                                         .small_button(profile.rdp_quality.short_label())
@@ -645,6 +745,11 @@ pub(super) fn render_rdp_pane(
                 });
         }
     }
+// === START: [2026-12-01] Сброс счётчика авто-реконнекта после ручного переподключения RDP ===
+    if did_manual_reconnect {
+        session.reset_auto_reconnect_state();
+    }
+// === END: [2026-12-01] Сброс счётчика авто-реконнекта после ручного переподключения RDP ===
 }
 
 pub(super) fn apply_rdp_credential(profile: &mut Profile, store: &ProfileStore) {

@@ -204,12 +204,12 @@ impl SshApp {
                                 }
                                 ui.end_row();
 
-// === START: [2026-11-30] Настройки SSH Keepalive и авто-реконнекта при обрыве (сон / VPN) ===
-                                ui.label("Авто-реконнект SSH:");
+// === START: [2026-11-30] Настройки Keepalive и авто-реконнекта SSH/RDP при обрыве (сон / VPN) ===
+                                ui.label("Авто-реконнект SSH/RDP:");
                                 if ui
                                     .checkbox(
                                         &mut self.profile_store.ssh_auto_reconnect,
-                                        "Автоматически переподключать SSH при обрыве (сон / VPN)",
+                                        "Автоматически переподключать SSH и RDP при обрыве (сон / VPN)",
                                     )
                                     .changed()
                                 {
@@ -217,7 +217,7 @@ impl SshApp {
                                 }
                                 ui.end_row();
 
-                                ui.label("SSH Keepalive (0 = выкл):");
+                                ui.label("Keepalive SSH/RDP (0 = выкл):");
                                 if ui
                                     .add(
                                         egui::DragValue::new(
@@ -227,7 +227,7 @@ impl SshApp {
                                         .speed(1.0)
                                         .suffix(" сек"),
                                     )
-                                    .on_hover_text("Интервал проверки живого SSH-соединения (защищает от зависания через WireGuard/VPN после сна)")
+                                    .on_hover_text("Интервал проверки живого соединения SSH/RDP (защищает от зависания через WireGuard/VPN после сна)")
                                     .changed()
                                 {
                                     crate::session::set_global_ssh_keepalive_secs(
@@ -236,7 +236,7 @@ impl SshApp {
                                     save_dirty = true;
                                 }
                                 ui.end_row();
-// === END: [2026-11-30] Настройки SSH Keepalive и авто-реконнекта при обрыве (сон / VPN) ===
+// === END: [2026-11-30] Настройки Keepalive и авто-реконнекта SSH/RDP при обрыве (сон / VPN) ===
 
                                 ui.label("Строк истории (scrollback):");
                                 if ui
