@@ -152,15 +152,14 @@ impl SshApp {
         let store_default_cred = store.default_rdp_credential_id.clone();
         let font_family = store.font_family.clone();
         Self::setup_fonts(&cc.egui_ctx, &font_family);
-// === START: [2026-12-01] Применение настройки статус-бара и тач-допуска клика на Android ===
+// === START: [2026-12-01] Настройка тач-допуска клика на Android (без синхронного set_window_flags в poll_events) ===
         #[cfg(target_os = "android")]
         {
-            crate::apply_android_status_bar(store.android_hide_status_bar);
             cc.egui_ctx.options_mut(|o| {
                 o.input_options.max_click_dist = 18.0;
             });
         }
-// === END: [2026-12-01] Применение настройки статус-бара и тач-допуска клика на Android ===
+// === END: [2026-12-01] Настройка тач-допуска клика на Android (без синхронного set_window_flags в poll_events) ===
 
         let mut app = Self {
             profile_store: store,

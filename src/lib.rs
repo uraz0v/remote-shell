@@ -240,27 +240,43 @@ pub fn run_desktop() -> Result<(), eframe::Error> {
 }
 
 // === START: [2026-12-01] Управление статус-баром и верхним отступом Android (NativeActivity) ===
+// === START: [2026-12-01] Управление статус-баром без self-deadlock на RwLock AndroidApp ===
 #[cfg(target_os = "android")]
 static ANDROID_APP: std::sync::OnceLock<winit::platform::android::activity::AndroidApp> =
     std::sync::OnceLock::new();
 
 #[cfg(target_os = "android")]
-pub fn apply_android_status_bar(hide: bool) {
+fn set_android_window_flags_direct(
+    app: &winit::platform::android::activity::AndroidApp,
+    hide: bool,
+) {
     use winit::platform::android::activity::WindowManagerFlags;
-    if let Some(app) = ANDROID_APP.get() {
-        if hide {
-            app.set_window_flags(
-                WindowManagerFlags::FULLSCREEN,
-                WindowManagerFlags::FORCE_NOT_FULLSCREEN,
-            );
-        } else {
-            app.set_window_flags(
-                WindowManagerFlags::FORCE_NOT_FULLSCREEN,
-                WindowManagerFlags::FULLSCREEN,
-            );
-        }
+    if hide {
+        app.set_window_flags(
+            WindowManagerFlags::FULLSCREEN,
+            WindowManagerFlags::FORCE_NOT_FULLSCREEN,
+        );
+    } else {
+        app.set_window_flags(
+            WindowManagerFlags::FORCE_NOT_FULLSCREEN,
+            WindowManagerFlags::FULLSCREEN,
+        );
     }
 }
+
+#[cfg(target_os = "android")]
+pub fn apply_android_status_bar(hide: bool) {
+    if let Some(app) = ANDROID_APP.get().cloned() {
+        let waker = app.create_waker();
+        let waker_after = app.create_waker();
+        std::thread::spawn(move || {
+            set_android_window_flags_direct(&app, hide);
+            waker_after.wake();
+        });
+        waker.wake();
+    }
+}
+// === END: [2026-12-01] Управление статус-баром без self-deadlock на RwLock AndroidApp ===
 
 #[cfg(target_os = "android")]
 pub fn android_top_inset_px() -> i32 {
@@ -274,12 +290,14 @@ pub fn android_top_inset_px() -> i32 {
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub fn android_main(app: winit::platform::android::activity::AndroidApp) {
-// === START: [2026-12-01] Сохранение AndroidApp для управления окном и инсетами ===
+// === START: [2026-12-01] Сохранение AndroidApp и установка флагов окна до запуска poll_events ===
     let _ = ANDROID_APP.set(app.clone());
-// === END: [2026-12-01] Сохранение AndroidApp для управления окном и инсетами ===
     if let Some(dir) = app.internal_data_path() {
         profile::set_app_data_dir(dir);
     }
+    let hide_status_bar = profile::ProfileStore::load().android_hide_status_bar;
+    set_android_window_flags_direct(&app, hide_status_bar);
+// === END: [2026-12-01] Сохранение AndroidApp и установка флагов окна до запуска poll_events ===
     let mut create_new = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
     create_new.instance_descriptor.backends =
         eframe::wgpu::Backends::VULKAN | eframe::wgpu::Backends::GL;
