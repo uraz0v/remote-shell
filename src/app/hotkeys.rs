@@ -488,15 +488,20 @@ pub(super) fn is_escape_key(key: Key) -> bool {
 }
 
 pub(super) fn escape_pressed(input: &egui::InputState) -> bool {
+// === START: [2026-12-01] Поддержка Ctrl+[ как Esc (на случай переключения Esc->` прошивкой планшета) ===
+    let mods = effective_modifiers(input);
+    let ctrl_bracket = mods.ctrl && !mods.alt && !mods.mac_cmd && key_pressed_any(input, Key::OpenBracket);
+// === END: [2026-12-01] Поддержка Ctrl+[ как Esc (на случай переключения Esc->` прошивкой планшета) ===
     #[cfg(target_os = "android")]
     {
         input.key_pressed(Key::Escape)
             || input.key_pressed(Key::BrowserBack)
+            || ctrl_bracket
             || crate::android_escape_this_frame()
     }
     #[cfg(not(target_os = "android"))]
     {
-        input.key_pressed(Key::Escape)
+        input.key_pressed(Key::Escape) || ctrl_bracket
     }
 }
 // === END: [2026-12-01] Восстановление модификаторов клавиатуры на Android (winit 0.30.13 не шлёт ModifiersChanged) ===

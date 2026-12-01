@@ -1,5 +1,6 @@
 // === START: [2026-12-01] Общая библиотека Urazov SSH с точками входа для Desktop и Android (NativeActivity) ===
 pub mod app;
+pub mod ppk;
 pub mod profile;
 pub mod rdp;
 pub mod session;

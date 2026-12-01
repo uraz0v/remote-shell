@@ -12,6 +12,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Looper;
 import android.provider.OpenableColumns;
+import android.util.Log;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.Window;
@@ -29,8 +30,13 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 public class MainActivity extends NativeActivity {
+    private static final String TAG = "UrazovSSH";
     private static final int REQUEST_PICK_KEY_FILE = 4101;
     private static final int MAX_KEY_FILE_BYTES = 512 * 1024;
+
+    static {
+        System.loadLibrary("ssh_client");
+    }
 
     private volatile boolean hideStatusBar = true;
 
@@ -242,7 +248,8 @@ public class MainActivity extends NativeActivity {
                 out.write(buf, 0, n);
             }
             out.flush();
-        } catch (Exception ignored) {
+        } catch (Exception e) {
+            Log.e(TAG, "Failed to copy picked key file", e);
             return null;
         }
 

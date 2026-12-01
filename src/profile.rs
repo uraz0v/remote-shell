@@ -1161,10 +1161,9 @@ pub fn ssh_keys_dir() -> PathBuf {
 }
 
 pub fn import_ssh_key_content(name: &str, content: &str) -> Result<PathBuf, String> {
-    let body = content.trim();
-    if body.is_empty() {
-        return Err("Текст приватного ключа пуст".to_string());
-    }
+// === START: [2026-12-01] Валидация, очистка и конвертация .ppk при импорте текста ключа ===
+    let normalized = crate::ppk::prepare_private_key_pem(content)?;
+// === END: [2026-12-01] Валидация, очистка и конвертация .ppk при импорте текста ключа ===
     let clean: String = name
         .trim()
         .chars()
@@ -1180,8 +1179,6 @@ pub fn import_ssh_key_content(name: &str, content: &str) -> Result<PathBuf, Stri
     let dir = ssh_keys_dir();
     fs::create_dir_all(&dir).map_err(|e| format!("Не удалось создать папку ключей: {e}"))?;
     let path = dir.join(filename);
-    let mut normalized = body.replace("\r\n", "\n");
-    normalized.push('\n');
     fs::write(&path, normalized.as_bytes())
         .map_err(|e| format!("Не удалось сохранить ключ: {e}"))?;
 

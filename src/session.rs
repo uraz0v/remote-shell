@@ -316,7 +316,7 @@ fn set_conn_state(
 }
 // === END: [2026-11-30] Настройка TCP_KEEPALIVE и TCP_RXT_CONNDROPTIME/TCP_USER_TIMEOUT на сокете ===
 
-// === START: [2026-12-01] Авторизация по файлу ключа (раскрытие ~/, passphrase) и подробная диагностика ===
+// === START: [2026-12-01] Чтение ключа средствами Rust + конвертация .ppk + userauth_pubkey_memory (обход BIO_new_file) ===
 fn try_pubkey_file(
     sess: &Ssh2Session,
     username: &str,
@@ -327,9 +327,14 @@ fn try_pubkey_file(
     if !path.exists() {
         return Err(format!("Файл ключа не найден: {}", path.display()));
     }
-    if let Err(err) = sess.userauth_pubkey_file(username, None, &path, None) {
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|e| format!("Не удалось прочитать ключ {}: {}", path.display(), e))?;
+    let pem = crate::ppk::prepare_private_key_pem(&raw)
+        .map_err(|e| format!("Ключ {}: {}", path.display(), e))?;
+
+    if let Err(err) = sess.userauth_pubkey_memory(username, None, &pem, None) {
         if let Some(pw) = passphrase.filter(|s| !s.is_empty()) {
-            match sess.userauth_pubkey_file(username, None, &path, Some(pw)) {
+            match sess.userauth_pubkey_memory(username, None, &pem, Some(pw)) {
                 Ok(()) if sess.authenticated() => return Ok(()),
                 Ok(()) => return Err(format!("Ключ {} отклонён сервером", path.display())),
                 Err(e2) => return Err(format!("Ключ {} не подошёл: {}", path.display(), e2)),
@@ -343,6 +348,7 @@ fn try_pubkey_file(
         Err(format!("Ключ {} отклонён сервером", path.display()))
     }
 }
+// === END: [2026-12-01] Чтение ключа средствами Rust + конвертация .ppk + userauth_pubkey_memory (обход BIO_new_file) ===
 
 fn try_system_keys(
     sess: &Ssh2Session,
