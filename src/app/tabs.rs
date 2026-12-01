@@ -3,7 +3,10 @@ use super::SshApp;
 use crate::profile::SavedSplitNode;
 use crate::rdp::RdpStatus;
 use crate::session::{Session, SessionConnState};
+#[cfg(not(target_os = "android"))]
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, RichText, Sense};
+#[cfg(target_os = "android")]
+use eframe::egui::{self, Color32, FontId, Pos2, Rect, RichText};
 use std::collections::HashSet;
 
 // === START: [2026-11-27] Поддержка Split Panes (SplitNode, Tab) и рассылки команд (BroadcastMode) ===
@@ -332,15 +335,19 @@ impl Tab {
 impl SshApp {
     pub(super) fn render_top_bar(&mut self, ui: &mut egui::Ui, palette: &crate::terminal::ThemePalette) {
         let ctx = &ui.ctx().clone();
-// === START: [2026-12-01] Безопасный верхний отступ панели под статус-баром Android ===
+// === START: [2026-12-01] Безопасный верхний отступ панели под статус-баром Android (реальная высота) ===
         #[cfg(target_os = "android")]
         let top_bar_margin = {
-            let raw_inset_pt =
-                (crate::android_top_inset_px() as f32 / ctx.pixels_per_point()).clamp(0.0, 80.0);
-            let inset_pt = if self.profile_store.android_hide_status_bar || raw_inset_pt >= 16.0 {
-                raw_inset_pt
+            let inset_pt = if self.profile_store.android_hide_status_bar {
+                0.0
             } else {
-                32.0
+                let raw = (crate::android_top_inset_px() as f32 / ctx.pixels_per_point())
+                    .clamp(0.0, 80.0);
+                if raw >= 12.0 {
+                    raw
+                } else {
+                    26.0
+                }
             };
             let top_margin = (inset_pt.round() as i32 + 8).clamp(8, 100) as i8;
             egui::Margin {
@@ -352,7 +359,7 @@ impl SshApp {
         };
         #[cfg(not(target_os = "android"))]
         let top_bar_margin = egui::Margin::symmetric(8, 5);
-// === END: [2026-12-01] Безопасный верхний отступ панели под статус-баром Android ===
+// === END: [2026-12-01] Безопасный верхний отступ панели под статус-баром Android (реальная высота) ===
         egui::Panel::top("top_unified_bar")
             .frame(
                 egui::Frame::NONE
@@ -727,13 +734,20 @@ impl SshApp {
 // === START: [2026-12-01] ASCII-иконки сплита для Android вместо отсутствующих глифов ◫/⬓ ===
                             let split_down_icon = if cfg!(target_os = "android") { "[=]" } else { "⬓" };
                             let split_right_icon = if cfg!(target_os = "android") { "[|]" } else { "◫" };
+                            let primary_mod = self.profile_store.hotkeys.primary_modifier;
                             let split_down_tip = format!(
                                 "Разделить вниз ({})",
-                                self.profile_store.hotkeys.split_down.display_label()
+                                self.profile_store
+                                    .hotkeys
+                                    .split_down
+                                    .display_label_for(primary_mod)
                             );
                             let split_right_tip = format!(
                                 "Разделить вправо ({})",
-                                self.profile_store.hotkeys.split_right.display_label()
+                                self.profile_store
+                                    .hotkeys
+                                    .split_right
+                                    .display_label_for(primary_mod)
                             );
                             if ui
                                 .button(split_down_icon)
@@ -757,7 +771,10 @@ impl SshApp {
 
                         let qc_tip = format!(
                             "Быстрое подключение ({})",
-                            self.profile_store.hotkeys.quick_connect.display_label()
+                            self.profile_store
+                                .hotkeys
+                                .quick_connect
+                                .display_label_for(self.profile_store.hotkeys.primary_modifier)
                         );
                         if ui
                             .button(

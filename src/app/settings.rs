@@ -2,16 +2,16 @@
 use super::hotkeys::{escape_pressed, is_escape_key, key_to_str};
 use super::{KeyPickerTarget, ProfileFilter, SettingsTab, SshApp};
 use crate::profile::{
-    delete_vault_password, discover_ssh_key_files, import_ssh_key_content, load_vault_password,
-    save_vault_password, uuid_simple, vault_key_for_credential, vault_key_for_profile, AuthType,
-    DefaultSshKeyMode, HighlightSettings, HotkeyBinding, HotkeySettings, Profile, ProtocolKind,
+    delete_vault_password, import_ssh_key_content, load_vault_password, save_vault_password,
+    uuid_simple, vault_key_for_credential, vault_key_for_profile, AuthType, DefaultSshKeyMode,
+    HighlightSettings, HotkeyBinding, HotkeySettings, PrimaryHotkeyModifier, Profile, ProtocolKind,
     RdpQuality, SavedCredential,
 // === START: [2026-11-30] Импорт TimestampMode для настройки меток времени ===
     TerminalTheme, TimestampMode,
 // === END: [2026-11-30] Импорт TimestampMode для настройки меток времени ===
 };
 #[cfg(not(target_os = "android"))]
-use crate::profile::RdpSharedFolder;
+use crate::profile::{discover_ssh_key_files, RdpSharedFolder};
 use crate::terminal::set_global_scrollback;
 use eframe::egui::{self, Color32, RichText, Vec2};
 
@@ -35,9 +35,11 @@ impl SshApp {
         if esc_pressed
             && self.editing_profile.is_none()
             && self.capturing_hotkey.is_none()
-            && self.key_picker_target.is_none()
+            && (cfg!(target_os = "android") || self.key_picker_target.is_none())
             && self.key_paste_target.is_none()
         {
+            #[cfg(target_os = "android")]
+            crate::consume_android_escape_frame();
             self.show_settings_modal = false;
             self.suppress_terminal_input_frames = 2;
             return;
@@ -475,6 +477,7 @@ impl SshApp {
                         }
                     }
                     SettingsTab::Hotkeys => {
+                        let primary_mod = self.profile_store.hotkeys.primary_modifier;
                         if let Some(target_id) = self.capturing_hotkey {
                             let captured = ctx.input(|i| {
                                 let eff = super::hotkeys::effective_modifiers(i);
@@ -491,15 +494,16 @@ impl SshApp {
                                         }
                                         if let Some(kname) = key_to_str(*key) {
                                             let mods = super::hotkeys::merge_modifiers(*modifiers, eff);
-                                            let cmd = if cfg!(any(target_os = "macos", target_os = "android")) {
-                                                mods.mac_cmd || mods.command
-                                            } else {
+                                            let cmd = super::hotkeys::primary_mod_held(mods, primary_mod);
+                                            let alt_flag = if primary_mod == PrimaryHotkeyModifier::Alt {
                                                 mods.ctrl
+                                            } else {
+                                                mods.alt
                                             };
                                             return Some(Some(HotkeyBinding::new(
                                                 cmd,
                                                 mods.shift,
-                                                mods.alt,
+                                                alt_flag,
                                                 kname,
                                             )));
                                         }
@@ -534,8 +538,43 @@ impl SshApp {
                             }
                         }
 
+// === START: [2026-12-01] Выбор основного модификатора сочетаний (Command / Ctrl / Alt) в настройках ===
                         ui.horizontal(|ui| {
-                            ui.label("Нажмите на комбинацию, затем нажмите новое сочетание клавиш (Cmd+1..9 всегда переключают вкладки):");
+                            ui.label("Основной модификатор сочетаний:");
+                            for &pm in PrimaryHotkeyModifier::all() {
+                                if ui
+                                    .selectable_label(
+                                        self.profile_store.hotkeys.primary_modifier == pm,
+                                        pm.label(),
+                                    )
+                                    .clicked()
+                                {
+                                    self.profile_store.hotkeys.primary_modifier = pm;
+                                    save_now = true;
+                                }
+                            }
+                        });
+                        let mod_hint = match self.profile_store.hotkeys.primary_modifier {
+                            PrimaryHotkeyModifier::Alt => {
+                                "Alt работает как Cmd на Mac: не перехватывается Android и не мешает Ctrl+C / Ctrl+D в терминале. F1–F12 на планшете: Ctrl+Alt+1..0/-/+"
+                            }
+                            PrimaryHotkeyModifier::Ctrl => {
+                                "Ctrl+C без выделения отправляет ^C в терминал (копирование при выделении или Ctrl+Shift+C). F1–F12 на планшете: Alt+1..0/-/+"
+                            }
+                            PrimaryHotkeyModifier::Command => {
+                                "Стандарт для macOS. На Android система сама перехватывает многие сочетания ⌘+буква — для планшета лучше выбрать Alt или Ctrl."
+                            }
+                        };
+                        ui.label(RichText::new(mod_hint).small().weak());
+                        ui.add_space(4.0);
+// === END: [2026-12-01] Выбор основного модификатора сочетаний (Command / Ctrl / Alt) в настройках ===
+
+                        let primary_mod = self.profile_store.hotkeys.primary_modifier;
+                        ui.horizontal(|ui| {
+                            ui.label(format!(
+                                "Нажмите на комбинацию, затем нажмите новое сочетание клавиш ({}+1..9 всегда переключают вкладки):",
+                                primary_mod.short_label()
+                            ));
                             if ui.button("↺ Сбросить по умолчанию").clicked() {
                                 self.profile_store.hotkeys = HotkeySettings::default();
                                 self.capturing_hotkey = None;
@@ -547,21 +586,21 @@ impl SshApp {
                         egui::ScrollArea::vertical().auto_shrink([true, true]).max_height(max_scroll_h).show(ui, |ui| {
                             let hk = &self.profile_store.hotkeys;
                             let items: [(&'static str, &str, String); 15] = [
-                                ("new_local_tab", "Новая локальная вкладка", hk.new_local_tab.display_label()),
-                                ("quick_connect", "Быстрое подключение", hk.quick_connect.display_label()),
-                                ("split_right", "Разделить панель вправо", hk.split_right.display_label()),
-                                ("split_down", "Разделить панель вниз", hk.split_down.display_label()),
-                                ("next_pane", "Следующая панель", hk.next_pane.display_label()),
-                                ("prev_pane", "Предыдущая панель", hk.prev_pane.display_label()),
-                                ("close_pane_or_tab", "Закрыть панель / вкладку", hk.close_pane_or_tab.display_label()),
-                                ("copy_selection", "Копировать выделение", hk.copy_selection.display_label()),
-                                ("move_tab_left", "Сдвинуть вкладку влево", hk.move_tab_left.display_label()),
-                                ("move_tab_right", "Сдвинуть вкладку вправо", hk.move_tab_right.display_label()),
-                                ("font_increase", "Увеличить шрифт", hk.font_increase.display_label()),
-                                ("font_decrease", "Уменьшить шрифт", hk.font_decrease.display_label()),
-                                ("reconnect_pane", "Переподключить активное окно", hk.reconnect_pane.display_label()),
-                                ("toggle_broadcast", "Вкл/Выкл Broadcast (Во все)", hk.toggle_broadcast.display_label()),
-                                ("rdp_fullscreen", "RDP: во весь экран / оконный", hk.rdp_fullscreen.display_label()),
+                                ("new_local_tab", "Новая локальная вкладка", hk.new_local_tab.display_label_for(primary_mod)),
+                                ("quick_connect", "Быстрое подключение", hk.quick_connect.display_label_for(primary_mod)),
+                                ("split_right", "Разделить панель вправо", hk.split_right.display_label_for(primary_mod)),
+                                ("split_down", "Разделить панель вниз", hk.split_down.display_label_for(primary_mod)),
+                                ("next_pane", "Следующая панель", hk.next_pane.display_label_for(primary_mod)),
+                                ("prev_pane", "Предыдущая панель", hk.prev_pane.display_label_for(primary_mod)),
+                                ("close_pane_or_tab", "Закрыть панель / вкладку", hk.close_pane_or_tab.display_label_for(primary_mod)),
+                                ("copy_selection", "Копировать выделение", hk.copy_selection.display_label_for(primary_mod)),
+                                ("move_tab_left", "Сдвинуть вкладку влево", hk.move_tab_left.display_label_for(primary_mod)),
+                                ("move_tab_right", "Сдвинуть вкладку вправо", hk.move_tab_right.display_label_for(primary_mod)),
+                                ("font_increase", "Увеличить шрифт", hk.font_increase.display_label_for(primary_mod)),
+                                ("font_decrease", "Уменьшить шрифт", hk.font_decrease.display_label_for(primary_mod)),
+                                ("reconnect_pane", "Переподключить активное окно", hk.reconnect_pane.display_label_for(primary_mod)),
+                                ("toggle_broadcast", "Вкл/Выкл Broadcast (Во все)", hk.toggle_broadcast.display_label_for(primary_mod)),
+                                ("rdp_fullscreen", "RDP: во весь экран / оконный", hk.rdp_fullscreen.display_label_for(primary_mod)),
                             ];
                             egui::Grid::new("hotkeys_grid")
                                 .num_columns(2)
@@ -887,8 +926,12 @@ impl SshApp {
         };
 
         let esc_pressed = ctx.input(escape_pressed)
-            && self.key_picker_target.is_none()
+            && (cfg!(target_os = "android") || self.key_picker_target.is_none())
             && self.key_paste_target.is_none();
+        #[cfg(target_os = "android")]
+        if esc_pressed {
+            crate::consume_android_escape_frame();
+        }
         let mut keep_open = !esc_pressed;
         let mut save_clicked = false;
 
@@ -1222,6 +1265,7 @@ impl SshApp {
         #[cfg(target_os = "android")]
         {
             self.key_picker_target = Some(target);
+            crate::android_open_key_file_picker();
         }
     }
 
@@ -1232,7 +1276,7 @@ impl SshApp {
         self.key_paste_error = None;
     }
 
-    fn apply_picked_key_path(&mut self, target: KeyPickerTarget, path: String) {
+    pub(super) fn apply_picked_key_path(&mut self, target: KeyPickerTarget, path: String) {
         match target {
             KeyPickerTarget::DefaultKey => {
                 self.profile_store.default_ssh_key_mode = DefaultSshKeyMode::KeyFile;
@@ -1255,6 +1299,7 @@ impl SshApp {
     pub(super) fn render_key_modals(&mut self, ctx: &egui::Context) {
         let esc = ctx.input(escape_pressed);
 
+        #[cfg(not(target_os = "android"))]
         if let Some(target) = self.key_picker_target {
             if esc {
                 self.key_picker_target = None;
@@ -1320,11 +1365,27 @@ impl SshApp {
 
         if let Some(target) = self.key_paste_target {
             if esc {
+                #[cfg(target_os = "android")]
+                crate::consume_android_escape_frame();
                 self.key_paste_target = None;
             } else {
                 let mut open = true;
                 let mut save_req = false;
                 let mut close_req = false;
+                let mut paste_from_cb = false;
+
+                let primary_mod = self.profile_store.hotkeys.primary_modifier;
+                let kb_paste = ctx.input(|i| {
+                    let eff = super::hotkeys::effective_modifiers(i);
+                    i.key_pressed(egui::Key::V)
+                        && (eff.ctrl
+                            || eff.mac_cmd
+                            || eff.command
+                            || (primary_mod == PrimaryHotkeyModifier::Alt && eff.alt))
+                });
+                if kb_paste {
+                    paste_from_cb = true;
+                }
 
                 egui::Window::new("📋 Импорт приватного SSH-ключа")
                     .collapsible(false)
@@ -1339,6 +1400,9 @@ impl SshApp {
                                 egui::TextEdit::singleline(&mut self.key_paste_name)
                                     .desired_width(180.0),
                             );
+                            if ui.button("📋 Вставить из буфера").clicked() {
+                                paste_from_cb = true;
+                            }
                         });
                         ui.add_space(4.0);
                         ui.label(
@@ -1369,6 +1433,22 @@ impl SshApp {
                             }
                         });
                     });
+
+                if paste_from_cb {
+                    #[cfg(target_os = "android")]
+                    let clip = crate::android_clipboard_get();
+                    #[cfg(not(target_os = "android"))]
+                    let clip = arboard::Clipboard::new()
+                        .ok()
+                        .and_then(|mut cb| cb.get_text().ok())
+                        .filter(|s| !s.is_empty());
+                    if let Some(text) = clip {
+                        self.key_paste_content = text;
+                        self.key_paste_error = None;
+                    } else {
+                        self.key_paste_error = Some("Буфер обмена пуст или не содержит текста.".to_string());
+                    }
+                }
 
                 if !open || close_req {
                     self.key_paste_target = None;

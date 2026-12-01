@@ -63,11 +63,19 @@ if [ ! -f "$SO_PATH" ]; then
     exit 1
 fi
 
-# 2. Сборка ресурсов и APK
+# 2. Сборка Java-обвязки MainActivity и ресурсов APK
 OUT_DIR="target/android"
 WORK_DIR="$OUT_DIR/work"
 rm -rf "$WORK_DIR"
-mkdir -p "$WORK_DIR/res_flat" "$WORK_DIR/apk_stage/lib/arm64-v8a"
+mkdir -p "$WORK_DIR/res_flat" "$WORK_DIR/apk_stage/lib/arm64-v8a" "$WORK_DIR/java_classes"
+
+# === START: [2026-12-01] Компиляция MainActivity.java -> classes.dex (javac + d8) ===
+javac --release 11 -classpath "$ANDROID_JAR" -d "$WORK_DIR/java_classes" \
+    android/src/com/urazov/sshclient/MainActivity.java
+"$BUILD_TOOLS_DIR/d8" --min-api 26 --lib "$ANDROID_JAR" \
+    --output "$WORK_DIR/apk_stage" \
+    $(find "$WORK_DIR/java_classes" -name '*.class')
+# === END: [2026-12-01] Компиляция MainActivity.java -> classes.dex (javac + d8) ===
 
 "$BUILD_TOOLS_DIR/aapt2" compile --dir android/res -o "$WORK_DIR/res_flat.zip"
 "$BUILD_TOOLS_DIR/aapt2" link \
@@ -78,7 +86,7 @@ mkdir -p "$WORK_DIR/res_flat" "$WORK_DIR/apk_stage/lib/arm64-v8a"
     --auto-add-overlay
 
 cp "$SO_PATH" "$WORK_DIR/apk_stage/lib/arm64-v8a/libssh_client.so"
-(cd "$WORK_DIR/apk_stage" && zip -q -r "$ROOT_DIR/$WORK_DIR/unsigned.apk" lib)
+(cd "$WORK_DIR/apk_stage" && zip -q -r "$ROOT_DIR/$WORK_DIR/unsigned.apk" lib classes.dex)
 
 "$BUILD_TOOLS_DIR/zipalign" -f -p 4 "$WORK_DIR/unsigned.apk" "$WORK_DIR/aligned.apk"
 

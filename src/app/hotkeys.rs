@@ -1,6 +1,6 @@
 // === START: [2026-11-30] Модуль горячих клавиш (без клонирования InputState и с изоляцией модалок) ===
 use super::{BroadcastMode, SshApp};
-use crate::profile::HotkeyBinding;
+use crate::profile::{HotkeyBinding, PrimaryHotkeyModifier};
 use eframe::egui::{self, Key};
 
 enum ShortcutAction {
@@ -34,8 +34,10 @@ impl SshApp {
         }
 
         let hk = &self.profile_store.hotkeys;
+        let primary = hk.primary_modifier;
         let num_tabs = self.tabs.len();
         let rdp_fs_active = self.rdp_fullscreen;
+        let has_selection = self.selection_start.is_some() && self.selection_end.is_some();
 // === START: [2026-11-30] Не перехватывать Cmd+C/Event::Copy в активной RDP-сессии ===
         let active_is_rdp = self
             .tabs
@@ -48,23 +50,21 @@ impl SshApp {
         let actions: Vec<ShortcutAction> = ctx.input(|input| {
             let mut list = Vec::new();
             if modal_open || wants_kb_elsewhere {
-                if rdp_fs_active && hotkey_matches(input, &hk.rdp_fullscreen) {
+                if rdp_fs_active && hotkey_matches(input, &hk.rdp_fullscreen, primary) {
                     list.push(ShortcutAction::ToggleRdpFullscreen);
                 }
                 return list;
             }
 
             let mods = effective_modifiers(input);
-            let cmd_key = if cfg!(any(target_os = "macos", target_os = "android")) {
-                mods.mac_cmd || mods.command
-            } else {
-                mods.ctrl
+// === START: [2026-12-01] Использование выбранного основного модификатора (Command / Ctrl / Alt) ===
+            let cmd_key = primary_mod_held(mods, primary);
+            let other_clear = match primary {
+                PrimaryHotkeyModifier::Command => !mods.ctrl && !mods.alt,
+                PrimaryHotkeyModifier::Ctrl => !mods.mac_cmd && !mods.alt,
+                PrimaryHotkeyModifier::Alt => !mods.mac_cmd && !mods.ctrl,
             };
-
-// === START: [2026-12-01] Переключение вкладок по Ctrl+1..9 и Ctrl+Shift+1..9 на Android ===
-            let tab_switch_mods = (cmd_key && !mods.shift && !mods.alt)
-                || (cfg!(target_os = "android") && mods.ctrl && !mods.alt && !mods.mac_cmd);
-            if tab_switch_mods {
+            if cmd_key && !mods.shift && other_clear {
                 const DIGIT_KEYS: [Key; 9] = [
                     Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5,
                     Key::Num6, Key::Num7, Key::Num8, Key::Num9,
@@ -75,42 +75,55 @@ impl SshApp {
                     }
                 }
             }
-// === END: [2026-12-01] Переключение вкладок по Ctrl+1..9 и Ctrl+Shift+1..9 на Android ===
 
-            if hotkey_matches(input, &hk.new_local_tab) {
+            if hotkey_matches(input, &hk.new_local_tab, primary) {
                 list.push(ShortcutAction::NewLocalTab);
             }
-            if hotkey_matches(input, &hk.quick_connect) {
+            if hotkey_matches(input, &hk.quick_connect, primary) {
                 list.push(ShortcutAction::QuickConnect);
             }
-            if hotkey_matches(input, &hk.split_right) {
+            if hotkey_matches(input, &hk.split_right, primary) {
                 list.push(ShortcutAction::SplitRight);
             }
-            if hotkey_matches(input, &hk.split_down) {
+            if hotkey_matches(input, &hk.split_down, primary) {
                 list.push(ShortcutAction::SplitDown);
             }
-            if hotkey_matches(input, &hk.next_pane) {
+            if hotkey_matches(input, &hk.next_pane, primary) {
                 list.push(ShortcutAction::NextPane);
             }
-            if hotkey_matches(input, &hk.prev_pane) {
+            if hotkey_matches(input, &hk.prev_pane, primary) {
                 list.push(ShortcutAction::PrevPane);
             }
-            if hotkey_matches(input, &hk.close_pane_or_tab) && num_tabs > 0 {
+            if hotkey_matches(input, &hk.close_pane_or_tab, primary) && num_tabs > 0 {
                 list.push(ShortcutAction::ClosePaneOrTab);
             }
+
+            // В режиме Ctrl клавиша Ctrl+C без выделения обязана уходить в терминал как SIGINT (^C);
+            // копирование по Ctrl+C срабатывает только при выделении (или по Ctrl+Shift+C).
+            let copy_is_plain_ctrl_c = primary == PrimaryHotkeyModifier::Ctrl
+                && hk.copy_selection.cmd
+                && !hk.copy_selection.shift
+                && !hk.copy_selection.alt
+                && hk.copy_selection.key.eq_ignore_ascii_case("C");
+            let copy_hotkey_ok = if copy_is_plain_ctrl_c {
+                (has_selection && hotkey_matches(input, &hk.copy_selection, primary))
+                    || hotkey_matches(input, &HotkeyBinding::new(true, true, false, "C"), primary)
+            } else {
+                hotkey_matches(input, &hk.copy_selection, primary)
+            };
             if !active_is_rdp
-                && (hotkey_matches(input, &hk.copy_selection)
+                && (copy_hotkey_ok
                     || input.events.iter().any(|e| matches!(e, egui::Event::Copy)))
             {
                 list.push(ShortcutAction::CopySelection);
             }
-            if hotkey_matches(input, &hk.move_tab_left) {
+            if hotkey_matches(input, &hk.move_tab_left, primary) {
                 list.push(ShortcutAction::MoveTabLeft);
             }
-            if hotkey_matches(input, &hk.move_tab_right) {
+            if hotkey_matches(input, &hk.move_tab_right, primary) {
                 list.push(ShortcutAction::MoveTabRight);
             }
-            if hotkey_matches(input, &hk.font_increase)
+            if hotkey_matches(input, &hk.font_increase, primary)
                 || (hk.font_increase.key == "="
                     && hotkey_matches(
                         input,
@@ -120,25 +133,31 @@ impl SshApp {
                             hk.font_increase.alt,
                             "+",
                         ),
+                        primary,
                     ))
             {
                 list.push(ShortcutAction::FontIncrease);
             }
-            if hotkey_matches(input, &hk.font_decrease) {
+            if hotkey_matches(input, &hk.font_decrease, primary) {
                 list.push(ShortcutAction::FontDecrease);
             }
-            if hotkey_matches(input, &hk.reconnect_pane) {
+            if hotkey_matches(input, &hk.reconnect_pane, primary) {
                 list.push(ShortcutAction::ReconnectPane);
             }
-            if hotkey_matches(input, &hk.rdp_fullscreen) {
+            if hotkey_matches(input, &hk.rdp_fullscreen, primary) {
                 list.push(ShortcutAction::ToggleRdpFullscreen);
             }
-            if hotkey_matches(input, &hk.toggle_broadcast) {
+            if hotkey_matches(input, &hk.toggle_broadcast, primary) {
                 list.push(ShortcutAction::ToggleBroadcast);
             }
+// === END: [2026-12-01] Использование выбранного основного модификатора (Command / Ctrl / Alt) ===
 
             list
         });
+
+        if !actions.is_empty() {
+            self.suppress_terminal_input_frames = self.suppress_terminal_input_frames.max(1);
+        }
 
         for action in actions {
             match action {
@@ -469,12 +488,47 @@ pub(super) fn is_escape_key(key: Key) -> bool {
 }
 
 pub(super) fn escape_pressed(input: &egui::InputState) -> bool {
-    input.key_pressed(Key::Escape)
-        || (cfg!(target_os = "android") && input.key_pressed(Key::BrowserBack))
+    #[cfg(target_os = "android")]
+    {
+        input.key_pressed(Key::Escape)
+            || input.key_pressed(Key::BrowserBack)
+            || crate::android_escape_this_frame()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        input.key_pressed(Key::Escape)
+    }
 }
 // === END: [2026-12-01] Восстановление модификаторов клавиатуры на Android (winit 0.30.13 не шлёт ModifiersChanged) ===
 
-fn hotkey_matches(input: &egui::InputState, hb: &HotkeyBinding) -> bool {
+// === START: [2026-12-01] Матчинг хоткеев с настраиваемым PrimaryHotkeyModifier (Command / Ctrl / Alt) ===
+pub(super) fn primary_mod_held(mods: egui::Modifiers, primary: PrimaryHotkeyModifier) -> bool {
+    match primary {
+        PrimaryHotkeyModifier::Command => mods.mac_cmd || mods.command,
+        PrimaryHotkeyModifier::Ctrl => mods.ctrl,
+        PrimaryHotkeyModifier::Alt => mods.alt,
+    }
+}
+
+fn binding_matches_mods(
+    mods: egui::Modifiers,
+    hb: &HotkeyBinding,
+    primary: PrimaryHotkeyModifier,
+) -> bool {
+    let primary_held = primary_mod_held(mods, primary);
+    let other_ok = match primary {
+        PrimaryHotkeyModifier::Command => !mods.ctrl && (mods.alt == hb.alt),
+        PrimaryHotkeyModifier::Ctrl => !mods.mac_cmd && (mods.alt == hb.alt),
+        PrimaryHotkeyModifier::Alt => !mods.mac_cmd && (mods.ctrl == hb.alt),
+    };
+    primary_held == hb.cmd && mods.shift == hb.shift && other_ok
+}
+
+fn hotkey_matches(
+    input: &egui::InputState,
+    hb: &HotkeyBinding,
+    primary: PrimaryHotkeyModifier,
+) -> bool {
     let Some(k) = str_to_key(&hb.key) else {
         return false;
     };
@@ -482,21 +536,7 @@ fn hotkey_matches(input: &egui::InputState, hb: &HotkeyBinding) -> bool {
         return false;
     }
     let mods = effective_modifiers(input);
-    let cmd_held = if cfg!(any(target_os = "macos", target_os = "android")) {
-        mods.mac_cmd || mods.command
-    } else {
-        mods.ctrl
-    };
-    let primary = cmd_held == hb.cmd && mods.shift == hb.shift && mods.alt == hb.alt;
-    let android_fallback = cfg!(target_os = "android")
-        && hb.cmd
-        && !hb.shift
-        && !hb.alt
-        && mods.ctrl
-        && mods.shift
-        && !mods.alt
-        && !mods.mac_cmd;
-    primary || android_fallback
+    binding_matches_mods(mods, hb, primary)
 }
 
 // === START: [2026-11-30] Динамическая проверка настроенных хоткеев Urazov SSH (исключая copy_selection) для RDP ===
@@ -507,15 +547,15 @@ pub(super) fn is_rdp_reserved_app_hotkey(
     modifiers: egui::Modifiers,
     num_tabs: usize,
 ) -> bool {
-    let cmd_held = if cfg!(any(target_os = "macos", target_os = "android")) {
-        modifiers.mac_cmd || modifiers.command
-    } else {
-        modifiers.ctrl
+    let primary = hk.primary_modifier;
+    let cmd_held = primary_mod_held(modifiers, primary);
+    let other_clear = match primary {
+        PrimaryHotkeyModifier::Command => !modifiers.ctrl && !modifiers.alt,
+        PrimaryHotkeyModifier::Ctrl => !modifiers.mac_cmd && !modifiers.alt,
+        PrimaryHotkeyModifier::Alt => !modifiers.mac_cmd && !modifiers.ctrl,
     };
 
-    let android_tab_switch =
-        cfg!(target_os = "android") && modifiers.ctrl && !modifiers.alt && !modifiers.mac_cmd;
-    if (cmd_held && !modifiers.shift && !modifiers.alt) || android_tab_switch {
+    if cmd_held && !modifiers.shift && other_clear {
         const DIGIT_KEYS: [Key; 9] = [
             Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5,
             Key::Num6, Key::Num7, Key::Num8, Key::Num9,
@@ -534,19 +574,9 @@ pub(super) fn is_rdp_reserved_app_hotkey(
         if key != k && physical_key != Some(k) {
             return false;
         }
-        let primary = cmd_held == hb.cmd
-            && modifiers.shift == hb.shift
-            && modifiers.alt == hb.alt;
-        let android_fallback = cfg!(target_os = "android")
-            && hb.cmd
-            && !hb.shift
-            && !hb.alt
-            && modifiers.ctrl
-            && modifiers.shift
-            && !modifiers.alt
-            && !modifiers.mac_cmd;
-        primary || android_fallback
+        binding_matches_mods(modifiers, hb, primary)
     };
+// === END: [2026-12-01] Матчинг хоткеев с настраиваемым PrimaryHotkeyModifier (Command / Ctrl / Alt) ===
 
     let font_inc_plus = hk.font_increase.key == "="
         && matches_binding(&HotkeyBinding::new(
@@ -612,7 +642,11 @@ mod tests {
 
     #[test]
     fn rdp_reserved_hotkey_respects_custom_settings() {
-        let mut hk = HotkeySettings::default();
+        use crate::profile::PrimaryHotkeyModifier;
+        let mut hk = HotkeySettings {
+            primary_modifier: PrimaryHotkeyModifier::Command,
+            ..HotkeySettings::default()
+        };
         let cmd_mods = Modifiers {
             mac_cmd: true,
             command: true,
@@ -640,6 +674,20 @@ mod tests {
         hk.new_local_tab = HotkeyBinding::new(true, true, false, "T");
         assert!(!is_rdp_reserved_app_hotkey(&hk, Key::T, Some(Key::T), cmd_mods, 2));
         assert!(is_rdp_reserved_app_hotkey(&hk, Key::T, Some(Key::T), cmd_shift_mods, 2));
+
+        // В режиме Alt: Alt+E и Alt+1 зарезервированы, а Cmd+E / Ctrl+E свободны
+        hk.primary_modifier = PrimaryHotkeyModifier::Alt;
+        let alt_mods = Modifiers {
+            alt: true,
+            ..Modifiers::NONE
+        };
+        let ctrl_mods = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        assert!(is_rdp_reserved_app_hotkey(&hk, Key::E, Some(Key::E), alt_mods, 2));
+        assert!(is_rdp_reserved_app_hotkey(&hk, Key::Num1, Some(Key::Num1), alt_mods, 2));
+        assert!(!is_rdp_reserved_app_hotkey(&hk, Key::E, Some(Key::E), ctrl_mods, 2));
     }
 }
 // === END: [2026-11-30] Динамическая проверка настроенных хоткеев Urazov SSH (исключая copy_selection) для RDP ===

@@ -541,6 +541,47 @@ impl Default for HotkeyBinding {
     }
 }
 
+// === START: [2026-12-01] Выбор основного модификатора горячих клавиш (Command / Ctrl / Alt) ===
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum PrimaryHotkeyModifier {
+    Command,
+    Ctrl,
+    Alt,
+}
+
+impl Default for PrimaryHotkeyModifier {
+    fn default() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::Command
+        } else {
+            Self::Ctrl
+        }
+    }
+}
+
+impl PrimaryHotkeyModifier {
+    pub fn all() -> &'static [Self] {
+        &[Self::Command, Self::Ctrl, Self::Alt]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Command => "⌘ Command",
+            Self::Ctrl => "Ctrl",
+            Self::Alt => "Alt",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Command => "Cmd",
+            Self::Ctrl => "Ctrl",
+            Self::Alt => "Alt",
+        }
+    }
+}
+// === END: [2026-12-01] Выбор основного модификатора горячих клавиш (Command / Ctrl / Alt) ===
+
 impl HotkeyBinding {
     pub fn new(cmd: bool, shift: bool, alt: bool, key: &str) -> Self {
         Self {
@@ -551,22 +592,18 @@ impl HotkeyBinding {
         }
     }
 
-    pub fn display_label(&self) -> String {
-// === START: [2026-12-01] Подсказка Ctrl+Shift+<key> на Android вместо Win/Cmd ===
-        if cfg!(target_os = "android") && self.cmd && !self.shift && !self.alt {
-            return if self.key.is_empty() {
-                "Ctrl+Shift".to_string()
-            } else {
-                format!("Ctrl+Shift+{}", self.key)
-            };
-        }
-// === END: [2026-12-01] Подсказка Ctrl+Shift+<key> на Android вместо Win/Cmd ===
+// === START: [2026-12-01] Форматирование подписи хоткея с учётом выбранного основного модификатора ===
+    pub fn display_label_for(&self, primary: PrimaryHotkeyModifier) -> String {
         let mut parts = Vec::new();
         if self.cmd {
-            parts.push(if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" });
+            parts.push(primary.short_label());
         }
         if self.alt {
-            parts.push(if cfg!(target_os = "macos") { "Opt" } else { "Alt" });
+            if primary == PrimaryHotkeyModifier::Alt {
+                parts.push("Ctrl");
+            } else {
+                parts.push(if cfg!(target_os = "macos") { "Opt" } else { "Alt" });
+            }
         }
         if self.shift {
             parts.push("Shift");
@@ -576,11 +613,20 @@ impl HotkeyBinding {
         }
         parts.join("+")
     }
+
+    pub fn display_label(&self) -> String {
+        self.display_label_for(PrimaryHotkeyModifier::default())
+    }
+// === END: [2026-12-01] Форматирование подписи хоткея с учётом выбранного основного модификатора ===
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HotkeySettings {
+// === START: [2026-12-01] Поле primary_modifier в HotkeySettings ===
+    #[serde(default)]
+    pub primary_modifier: PrimaryHotkeyModifier,
+// === END: [2026-12-01] Поле primary_modifier в HotkeySettings ===
     pub new_local_tab: HotkeyBinding,
     pub quick_connect: HotkeyBinding,
     pub split_right: HotkeyBinding,
@@ -606,6 +652,7 @@ fn default_rdp_fullscreen() -> HotkeyBinding {
 impl Default for HotkeySettings {
     fn default() -> Self {
         Self {
+            primary_modifier: PrimaryHotkeyModifier::default(),
             new_local_tab: HotkeyBinding::new(true, false, false, "T"),
             quick_connect: HotkeyBinding::new(true, false, false, "E"),
             split_right: HotkeyBinding::new(true, false, false, "D"),
@@ -1263,6 +1310,23 @@ mod tests {
         let mode_back: super::DefaultSshKeyMode = serde_json::from_str(&mode_json).unwrap();
         assert_eq!(mode_back, super::DefaultSshKeyMode::KeyFile);
     }
+
+// === START: [2026-12-01] Unit-тесты PrimaryHotkeyModifier и display_label_for ===
+    #[test]
+    fn primary_hotkey_modifier_labels_and_compat() {
+        use super::{HotkeyBinding, HotkeySettings, PrimaryHotkeyModifier};
+        let b = HotkeyBinding::new(true, false, false, "E");
+        assert_eq!(b.display_label_for(PrimaryHotkeyModifier::Command), "Cmd+E");
+        assert_eq!(b.display_label_for(PrimaryHotkeyModifier::Ctrl), "Ctrl+E");
+        assert_eq!(b.display_label_for(PrimaryHotkeyModifier::Alt), "Alt+E");
+
+        let b_alt = HotkeyBinding::new(true, false, true, "1");
+        assert_eq!(b_alt.display_label_for(PrimaryHotkeyModifier::Alt), "Alt+Ctrl+1");
+
+        let legacy: HotkeySettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.primary_modifier, PrimaryHotkeyModifier::default());
+    }
+// === END: [2026-12-01] Unit-тесты PrimaryHotkeyModifier и display_label_for ===
 // === END: [2026-12-01] Unit-тесты для expand_tilde_path, import_ssh_key_content и AuthType::Default ===
 }
 // === END: [2026-11-30] Unit-тест совместимости формата vault.dat (sha2 0.11 + aes-gcm 0.11) ===

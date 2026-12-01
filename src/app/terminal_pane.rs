@@ -519,6 +519,9 @@ fn render_single_pane(
             let text = session.terminal.get_selected_text(s, e);
             if !text.is_empty() {
                 rcx.ctx.copy_text(text.clone());
+// === START: [2026-12-01] Системный буфер обмена Android при копировании/вставке в терминале ===
+                #[cfg(target_os = "android")]
+                crate::android_clipboard_set(&text);
                 #[cfg(not(target_os = "android"))]
                 if let Ok(mut cb) = arboard::Clipboard::new() {
                     let _ = cb.set_text(text);
@@ -528,12 +531,17 @@ fn render_single_pane(
     }
     if ctx_paste {
         *rcx.focus_pane = Some(pane_idx);
+        #[cfg(target_os = "android")]
+        if let Some(text) = crate::android_clipboard_get() {
+            *rcx.pending_paste = Some(text);
+        }
         #[cfg(not(target_os = "android"))]
         if let Ok(mut cb) = arboard::Clipboard::new() {
             if let Ok(text) = cb.get_text() {
                 *rcx.pending_paste = Some(text);
             }
         }
+// === END: [2026-12-01] Системный буфер обмена Android при копировании/вставке в терминале ===
     }
     if ctx_reconnect {
         *rcx.reconnect_pane_idx = Some(pane_idx);
@@ -572,6 +580,16 @@ fn render_single_pane(
             .map(|p| p.screen().application_cursor())
             .unwrap_or(false);
 
+// === START: [2026-12-01] Обработка Esc, Alt-модификатора и вставки из буфера в терминале ===
+        #[cfg(target_os = "android")]
+        if crate::android_escape_this_frame() {
+            crate::consume_android_escape_frame();
+            rcx.pending_input.push(0x1b);
+        }
+
+        let primary_mod = rcx.hotkeys.primary_modifier;
+        let alt_is_primary = primary_mod == crate::profile::PrimaryHotkeyModifier::Alt;
+
         rcx.ctx.input(|i| {
 // === START: [2026-12-01] Учёт восстановленных модификаторов (Ctrl/Alt/Shift/⌘) при вводе в терминал на Android ===
             let eff_mods = super::hotkeys::effective_modifiers(i);
@@ -586,11 +604,12 @@ fn render_single_pane(
                         ..
                     } if {
                         let em = super::hotkeys::merge_modifiers(*modifiers, eff_mods);
-                        em.alt
-                            && !em.ctrl
-                            && !em.mac_cmd
-                            && !em.command
-                            && super::hotkeys::alt_key_to_fkey(*key).is_some()
+                        let fn_mods_ok = if alt_is_primary {
+                            em.alt && em.ctrl && !em.mac_cmd && !em.command
+                        } else {
+                            em.alt && !em.ctrl && !em.mac_cmd && !em.command
+                        };
+                        fn_mods_ok && super::hotkeys::alt_key_to_fkey(*key).is_some()
                     }
                 )
             });
@@ -605,10 +624,12 @@ fn render_single_pane(
                         if android_alt_fn_active && eff_mods.alt {
                             continue;
                         }
+                        let skip_alt_text = alt_is_primary && eff_mods.alt;
                         if !is_ssh_disconnected
                             && !eff_mods.command
                             && !eff_mods.ctrl
                             && !eff_mods.mac_cmd
+                            && !skip_alt_text
                         {
                             rcx.pending_input.extend_from_slice(text.as_bytes());
                         }
@@ -631,9 +652,34 @@ fn render_single_pane(
                             }
                             continue;
                         }
+
+                        // Вставка из системного буфера обмена по Alt+V (в режиме Alt) или Ctrl+Shift+V (в режиме Ctrl)
+                        let kb_paste = *key == Key::V
+                            && ((alt_is_primary && ev_mods.alt && !ev_mods.ctrl && !ev_mods.mac_cmd)
+                                || (cfg!(target_os = "android")
+                                    && primary_mod == crate::profile::PrimaryHotkeyModifier::Ctrl
+                                    && ev_mods.ctrl
+                                    && ev_mods.shift
+                                    && !ev_mods.alt
+                                    && !ev_mods.mac_cmd));
+                        if kb_paste {
+                            #[cfg(target_os = "android")]
+                            if let Some(text) = crate::android_clipboard_get() {
+                                *rcx.pending_paste = Some(text);
+                            }
+                            #[cfg(not(target_os = "android"))]
+                            if let Ok(mut cb) = arboard::Clipboard::new() {
+                                if let Ok(text) = cb.get_text() {
+                                    *rcx.pending_paste = Some(text);
+                                }
+                            }
+                            continue;
+                        }
+
                         if ev_mods.ctrl
                             && !ev_mods.mac_cmd
                             && !(cfg!(target_os = "android") && ev_mods.shift)
+                            && !(alt_is_primary && ev_mods.alt)
                         {
                             if let Some(ctrl_byte) = key_to_ctrl_byte(*key) {
                                 rcx.pending_input.push(ctrl_byte);
@@ -645,7 +691,13 @@ fn render_single_pane(
                         }
 
                         #[cfg(target_os = "android")]
-                        if ev_mods.alt && !ev_mods.ctrl {
+                        let fn_mods_ok = if alt_is_primary {
+                            ev_mods.alt && ev_mods.ctrl
+                        } else {
+                            ev_mods.alt && !ev_mods.ctrl
+                        };
+                        #[cfg(target_os = "android")]
+                        if fn_mods_ok {
                             if let Some(fk) = super::hotkeys::alt_key_to_fkey(*key) {
                                 let seq: &[u8] = match fk {
                                     Key::F1 => b"\x1bOP",
@@ -678,6 +730,7 @@ fn render_single_pane(
                                 continue;
                             }
                         }
+// === END: [2026-12-01] Обработка Esc, Alt-модификатора и вставки из буфера в терминале ===
 
                         let is_alt = ev_mods.alt;
 // === END: [2026-12-01] Учёт восстановленных модификаторов (Ctrl/Alt/Shift/⌘) при вводе в терминал на Android ===

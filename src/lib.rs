@@ -239,65 +239,211 @@ pub fn run_desktop() -> Result<(), eframe::Error> {
     )
 }
 
-// === START: [2026-12-01] Управление статус-баром и верхним отступом Android (NativeActivity) ===
-// === START: [2026-12-01] Управление статус-баром без self-deadlock на RwLock AndroidApp ===
+// === START: [2026-12-01] JNI-мост с MainActivity (статус-бар, SAF пикер ключей, буфер обмена, Esc) ===
 #[cfg(target_os = "android")]
 static ANDROID_APP: std::sync::OnceLock<winit::platform::android::activity::AndroidApp> =
     std::sync::OnceLock::new();
 
 #[cfg(target_os = "android")]
-fn set_android_window_flags_direct(
-    app: &winit::platform::android::activity::AndroidApp,
-    hide: bool,
-) {
-    use winit::platform::android::activity::WindowManagerFlags;
-    if hide {
-        app.set_window_flags(
-            WindowManagerFlags::FULLSCREEN,
-            WindowManagerFlags::FORCE_NOT_FULLSCREEN,
-        );
-    } else {
-        app.set_window_flags(
-            WindowManagerFlags::FORCE_NOT_FULLSCREEN,
-            WindowManagerFlags::FULLSCREEN,
-        );
+static ANDROID_PENDING_KEY_PATH: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+#[cfg(target_os = "android")]
+static ANDROID_ESCAPE_QUEUED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "android")]
+static ANDROID_ESCAPE_FRAME: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "android")]
+fn wake_android_ui() {
+    if let Some(app) = ANDROID_APP.get() {
+        app.create_waker().wake();
     }
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_urazov_sshclient_MainActivity_nativeOnKeyFilePicked<'caller>(
+    mut unowned_env: jni::EnvUnowned<'caller>,
+    _class: jni::objects::JClass<'caller>,
+    path: jni::objects::JString<'caller>,
+) {
+    let outcome = unowned_env.with_env(|env| -> jni::errors::Result<()> {
+        let s = path.try_to_string(env)?;
+        if !s.is_empty() {
+            if let Ok(mut guard) = ANDROID_PENDING_KEY_PATH.lock() {
+                *guard = Some(s);
+            }
+            wake_android_ui();
+        }
+        Ok(())
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_urazov_sshclient_MainActivity_nativeOnEscapeKey<'caller>(
+    _unowned_env: jni::EnvUnowned<'caller>,
+    _class: jni::objects::JClass<'caller>,
+) {
+    ANDROID_ESCAPE_QUEUED.store(true, std::sync::atomic::Ordering::SeqCst);
+    wake_android_ui();
+}
+
+#[cfg(target_os = "android")]
+fn with_android_activity<T>(
+    f: impl FnOnce(&mut jni::Env<'_>, &jni::objects::JObject<'_>) -> jni::errors::Result<T>,
+) -> Option<T> {
+    let app = ANDROID_APP.get()?;
+    let vm = unsafe { jni::JavaVM::from_raw(app.vm_as_ptr().cast()) };
+    let raw_activity = app.activity_as_ptr() as jni::sys::jobject;
+    vm.attach_current_thread(|env| -> jni::errors::Result<Option<T>> {
+        let activity = unsafe {
+            env.as_cast_raw::<jni::refs::Global<jni::objects::JObject>>(&raw_activity)?
+        };
+        match f(env, activity.as_ref()) {
+            Ok(val) => Ok(Some(val)),
+            Err(_) => {
+                let _ = env.exception_clear();
+                Ok(None)
+            }
+        }
+    })
+    .ok()
+    .flatten()
 }
 
 #[cfg(target_os = "android")]
 pub fn apply_android_status_bar(hide: bool) {
-    if let Some(app) = ANDROID_APP.get().cloned() {
-        let waker = app.create_waker();
-        let waker_after = app.create_waker();
-        std::thread::spawn(move || {
-            set_android_window_flags_direct(&app, hide);
-            waker_after.wake();
-        });
-        waker.wake();
-    }
+    use jni::{jni_sig, jni_str, objects::JValue};
+    let _ = with_android_activity(|env, activity| {
+        env.call_method(
+            activity,
+            jni_str!("setHideStatusBar"),
+            jni_sig!((hide: bool) -> ()),
+            &[JValue::Bool(hide)],
+        )?;
+        Ok(())
+    });
+    wake_android_ui();
 }
-// === END: [2026-12-01] Управление статус-баром без self-deadlock на RwLock AndroidApp ===
 
 #[cfg(target_os = "android")]
 pub fn android_top_inset_px() -> i32 {
-    ANDROID_APP
-        .get()
-        .map(|a| a.content_rect().top.max(0))
-        .unwrap_or(0)
+    use jni::{jni_sig, jni_str};
+    if let Some(h) = with_android_activity(|env, activity| {
+        env.call_method(
+            activity,
+            jni_str!("getStatusBarHeightPx"),
+            jni_sig!(() -> i32),
+            &[],
+        )?
+        .i()
+    }) {
+        if h > 0 {
+            return h;
+        }
+    }
+    0
 }
-// === END: [2026-12-01] Управление статус-баром и верхним отступом Android (NativeActivity) ===
+
+#[cfg(target_os = "android")]
+pub fn android_open_key_file_picker() {
+    use jni::{jni_sig, jni_str};
+    let _ = with_android_activity(|env, activity| {
+        env.call_method(
+            activity,
+            jni_str!("openKeyFilePicker"),
+            jni_sig!(() -> ()),
+            &[],
+        )?;
+        Ok(())
+    });
+}
+
+#[cfg(target_os = "android")]
+pub fn take_android_picked_key_path() -> Option<String> {
+    ANDROID_PENDING_KEY_PATH
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take())
+}
+
+#[cfg(target_os = "android")]
+pub fn android_clipboard_get() -> Option<String> {
+    use jni::{jni_sig, jni_str, objects::JString};
+    with_android_activity(|env, activity| {
+        let obj = env
+            .call_method(
+                activity,
+                jni_str!("getClipboardText"),
+                jni_sig!(() -> JString),
+                &[],
+            )?
+            .l()?;
+        if obj.is_null() {
+            return Ok(None);
+        }
+        let jstr = env.cast_local::<JString>(obj)?;
+        let s = jstr.try_to_string(env)?;
+        if s.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(s))
+        }
+    })
+    .flatten()
+}
+
+#[cfg(target_os = "android")]
+pub fn android_clipboard_set(text: &str) {
+    use jni::{
+        jni_sig, jni_str,
+        objects::{JString, JValue},
+    };
+    let _ = with_android_activity(|env, activity| {
+        let jtext = JString::from_str(env, text)?;
+        env.call_method(
+            activity,
+            jni_str!("setClipboardText"),
+            jni_sig!((text: JString) -> ()),
+            &[JValue::Object(&jtext)],
+        )?;
+        Ok(())
+    });
+}
+
+#[cfg(target_os = "android")]
+pub fn latch_android_escape_frame() {
+    if ANDROID_ESCAPE_QUEUED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        ANDROID_ESCAPE_FRAME.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(target_os = "android")]
+pub fn android_escape_this_frame() -> bool {
+    ANDROID_ESCAPE_FRAME.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(target_os = "android")]
+pub fn consume_android_escape_frame() {
+    ANDROID_ESCAPE_FRAME.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+// === END: [2026-12-01] JNI-мост с MainActivity (статус-бар, SAF пикер ключей, буфер обмена, Esc) ===
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub fn android_main(app: winit::platform::android::activity::AndroidApp) {
-// === START: [2026-12-01] Сохранение AndroidApp и установка флагов окна до запуска poll_events ===
+// === START: [2026-12-01] Сохранение AndroidApp и установка статус-бара через MainActivity ===
     let _ = ANDROID_APP.set(app.clone());
     if let Some(dir) = app.internal_data_path() {
         profile::set_app_data_dir(dir);
     }
     let hide_status_bar = profile::ProfileStore::load().android_hide_status_bar;
-    set_android_window_flags_direct(&app, hide_status_bar);
-// === END: [2026-12-01] Сохранение AndroidApp и установка флагов окна до запуска poll_events ===
+    apply_android_status_bar(hide_status_bar);
+// === END: [2026-12-01] Сохранение AndroidApp и установка статус-бара через MainActivity ===
     let mut create_new = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
     create_new.instance_descriptor.backends =
         eframe::wgpu::Backends::VULKAN | eframe::wgpu::Backends::GL;

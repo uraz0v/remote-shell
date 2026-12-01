@@ -576,6 +576,15 @@ pub(super) fn render_rdp_pane(
                         } if !modifiers.mac_cmd && !cur_mods.mac_cmd
                     )
                 });
+// === START: [2026-12-01] Доставка клавиши Esc с Android в RDP-сессию ===
+                #[cfg(target_os = "android")]
+                if crate::android_escape_this_frame() {
+                    crate::consume_android_escape_frame();
+                    let esc_sc = ironrdp_input::Scancode::from_u16(0x01);
+                    rdp.send_key_scancode(esc_sc, true);
+                    rdp.send_key_scancode(esc_sc, false);
+                }
+// === END: [2026-12-01] Доставка клавиши Esc с Android в RDP-сессию ===
                 for ev in events {
                     match ev {
 // === START: [2026-11-30] Обработка Cmd+C/X/V (Copy/Cut/Paste) и трансляция Cmd+<клавиша> -> Ctrl+<клавиша> в RDP ===

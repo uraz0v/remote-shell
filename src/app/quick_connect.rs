@@ -149,7 +149,14 @@ impl SshApp {
     }
 
     pub(super) fn render_quick_connect_modal(&mut self, ctx: &egui::Context) {
-        egui::Window::new("🚀 Быстрое подключение (Cmd+E)")
+// === START: [2026-12-01] Динамический заголовок окна Quick Connect с текущим модификатором ===
+        let qc_hotkey = self
+            .profile_store
+            .hotkeys
+            .quick_connect
+            .display_label_for(self.profile_store.hotkeys.primary_modifier);
+        egui::Window::new(format!("🚀 Быстрое подключение ({qc_hotkey})"))
+// === END: [2026-12-01] Динамический заголовок окна Quick Connect с текущим модификатором ===
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::new(0.0, -80.0))
@@ -488,6 +495,10 @@ impl SshApp {
                     }
 
                     if ui.button("Отмена (Esc)").clicked() || esc_pressed {
+                        #[cfg(target_os = "android")]
+                        if esc_pressed {
+                            crate::consume_android_escape_frame();
+                        }
                         self.show_quick_connect = false;
                         self.pending_split = None;
                         self.suppress_terminal_input_frames = 2;

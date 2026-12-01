@@ -590,6 +590,10 @@ impl SshApp {
                     let text = session.terminal.get_selected_text(start, end);
                     if !text.is_empty() {
                         ctx.copy_text(text.clone());
+// === START: [2026-12-01] Запись выделения в системный буфер обмена Android ===
+                        #[cfg(target_os = "android")]
+                        crate::android_clipboard_set(&text);
+// === END: [2026-12-01] Запись выделения в системный буфер обмена Android ===
                         #[cfg(not(target_os = "android"))]
                         if let Ok(mut cb) = arboard::Clipboard::new() {
                             let _ = cb.set_text(text);
@@ -718,6 +722,17 @@ impl eframe::App for SshApp {
 // === START: [2026-11-30] Адаптация eframe::App::ui под egui/eframe 0.37 ===
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = &ui.ctx().clone();
+// === START: [2026-12-01] Приём Esc и результата системного выбора ключа Android в начале кадра ===
+        #[cfg(target_os = "android")]
+        {
+            crate::latch_android_escape_frame();
+            if let Some(path) = crate::take_android_picked_key_path() {
+                if let Some(target) = self.key_picker_target.take() {
+                    self.apply_picked_key_path(target, path);
+                }
+            }
+        }
+// === END: [2026-12-01] Приём Esc и результата системного выбора ключа Android в начале кадра ===
         self.apply_ui_visuals(ctx);
 
 // === START: [2026-11-30] Детект пробуждения после сна и внеочередная проверка SSH-сессий ===
@@ -781,7 +796,7 @@ impl eframe::App for SshApp {
             || self.editing_profile.is_some()
             || self.renaming_tab_index.is_some()
             || self.show_sftp_mkdir
-            || self.key_picker_target.is_some()
+            || (cfg!(not(target_os = "android")) && self.key_picker_target.is_some())
             || self.key_paste_target.is_some();
 
         let wants_kb_elsewhere = ctx.egui_wants_keyboard_input()
@@ -879,7 +894,12 @@ impl eframe::App for SshApp {
         let mut sel_end = self.selection_end;
         let mut is_selecting = self.is_selecting;
         let suppress_input = self.suppress_terminal_input_frames > 0;
-        let rdp_fs_hotkey_label = self.profile_store.hotkeys.rdp_fullscreen.display_label();
+        let primary_mod = self.profile_store.hotkeys.primary_modifier;
+        let rdp_fs_hotkey_label = self
+            .profile_store
+            .hotkeys
+            .rdp_fullscreen
+            .display_label_for(primary_mod);
 
         let mut close_tab_after = false;
         let mut save_tabs_after = false;
@@ -1025,10 +1045,17 @@ impl eframe::App for SshApp {
                     ui.vertical_centered(|ui| {
                         ui.add_space(120.0);
                         ui.heading(RichText::new("Нет активных сессий").color(Color32::WHITE));
+                        let primary_mod = self.profile_store.hotkeys.primary_modifier;
                         ui.label(format!(
                             "{} — новая вкладка | {} — быстрое подключение к серверу",
-                            self.profile_store.hotkeys.new_local_tab.display_label(),
-                            self.profile_store.hotkeys.quick_connect.display_label()
+                            self.profile_store
+                                .hotkeys
+                                .new_local_tab
+                                .display_label_for(primary_mod),
+                            self.profile_store
+                                .hotkeys
+                                .quick_connect
+                                .display_label_for(primary_mod)
                         ));
                     });
                 });

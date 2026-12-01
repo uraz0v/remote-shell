@@ -67,6 +67,7 @@ ironrdp-rdpeusb-native = "0.1"
 [target.'cfg(target_os = "android")'.dependencies]
 ssh2 = { version = "0.9", features = ["vendored-openssl"] }
 ironrdp-egfx = "0.5"
+jni = "0.22"
 winit = { version = "0.30", default-features = false, features = ["android-native-activity"] }
 eframe = { version = "0.37", default-features = false, features = ["default_fonts", "wgpu", "android-native-activity"] }
 # === END: [2026-12-01] Десктопные зависимости (arboard, rfd, ssh2, openh264-bundled, rdpdr-native, USB-проброс RDPEUSB) ===
