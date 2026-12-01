@@ -480,6 +480,9 @@ impl SshApp {
                         let primary_mod = self.profile_store.hotkeys.primary_modifier;
                         if let Some(target_id) = self.capturing_hotkey {
                             let captured = ctx.input(|i| {
+                                if escape_pressed(i) {
+                                    return Some(None);
+                                }
                                 let eff = super::hotkeys::effective_modifiers(i);
                                 for ev in &i.events {
                                     if let egui::Event::Key {
@@ -512,6 +515,10 @@ impl SshApp {
                                 None
                             });
                             if let Some(res) = captured {
+                                if res.is_none() {
+                                    #[cfg(target_os = "android")]
+                                    crate::consume_android_escape_frame();
+                                }
                                 if let Some(new_hb) = res {
                                     let hk = &mut self.profile_store.hotkeys;
                                     match target_id {

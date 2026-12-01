@@ -417,9 +417,8 @@ pub fn android_clipboard_set(text: &str) {
 
 #[cfg(target_os = "android")]
 pub fn latch_android_escape_frame() {
-    if ANDROID_ESCAPE_QUEUED.swap(false, std::sync::atomic::Ordering::SeqCst) {
-        ANDROID_ESCAPE_FRAME.store(true, std::sync::atomic::Ordering::SeqCst);
-    }
+    let queued = ANDROID_ESCAPE_QUEUED.swap(false, std::sync::atomic::Ordering::SeqCst);
+    ANDROID_ESCAPE_FRAME.store(queued, std::sync::atomic::Ordering::SeqCst);
 }
 
 #[cfg(target_os = "android")]
