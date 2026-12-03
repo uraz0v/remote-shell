@@ -218,11 +218,14 @@ public class MainActivity extends NativeActivity {
 
         @Override
         public boolean onCheckIsTextEditor() {
-            return true;
+            return !isHardwareKeyboardAttached();
         }
 
         @Override
         public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
+            if (isHardwareKeyboardAttached()) {
+                return null;
+            }
             outAttrs.inputType = InputType.TYPE_CLASS_TEXT
                     | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
                     | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
@@ -238,6 +241,7 @@ public class MainActivity extends NativeActivity {
         super.onCreate(savedInstanceState);
         imeBridgeView = new ImeBridgeView(this);
         addContentView(imeBridgeView, new ViewGroup.LayoutParams(1, 1));
+        updateImeBridgeForHardwareKeyboard();
         ensureNotificationChannel();
         // === START: [2026-12-04] Подписка на InputDeviceListener для синхронизации раскладки EN/RU ===
         inputManager = (InputManager) getSystemService(Context.INPUT_SERVICE);
@@ -444,24 +448,49 @@ public class MainActivity extends NativeActivity {
         });
     }
 
+    // === START: [2026-12-04] Полное отключение ImeBridgeView при подключённом чехле-клавиатуре ===
+    private void updateImeBridgeForHardwareKeyboard() {
+        if (imeBridgeView == null) {
+            return;
+        }
+        InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (isHardwareKeyboardAttached()) {
+            imeBridgeView.setFocusable(false);
+            imeBridgeView.setFocusableInTouchMode(false);
+            imeBridgeView.clearFocus();
+            if (imm != null) {
+                View decor = getWindow() != null ? getWindow().getDecorView() : null;
+                if (decor != null) {
+                    imm.hideSoftInputFromWindow(decor.getWindowToken(), 0);
+                }
+            }
+            if (Build.VERSION.SDK_INT >= 30 && getWindow() != null) {
+                WindowInsetsController c = getWindow().getInsetsController();
+                if (c != null) {
+                    c.hide(WindowInsets.Type.ime());
+                }
+            }
+            softKeyboardShown = false;
+            notifyImeState(0, false);
+        } else {
+            imeBridgeView.setFocusable(true);
+            imeBridgeView.setFocusableInTouchMode(true);
+            if (!imeBridgeView.hasFocus()) {
+                imeBridgeView.requestFocus();
+            }
+        }
+    }
+    // === END: [2026-12-04] Полное отключение ImeBridgeView при подключённом чехле-клавиатуре ===
+
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
         syncHardwareKeyboardLayout();
-        if (newConfig != null && newConfig.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO) {
+        updateImeBridgeForHardwareKeyboard();
+        if (newConfig == null || newConfig.hardKeyboardHidden != Configuration.HARDKEYBOARDHIDDEN_NO) {
             InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
             if (imm != null && imeBridgeView != null) {
-                imm.hideSoftInputFromWindow(imeBridgeView.getWindowToken(), 0);
-            }
-            if (imeBridgeView != null) {
-                imeBridgeView.clearFocus();
-            }
-            softKeyboardShown = false;
-            notifyImeState(cachedImeBottomPx, false);
-            refreshImeStateDelayed();
-        } else {
-            if (imeBridgeView != null && !imeBridgeView.hasFocus()) {
-                imeBridgeView.requestFocus();
+                imm.restartInput(imeBridgeView);
             }
             refreshImeStateDelayed();
         }
@@ -472,9 +501,7 @@ public class MainActivity extends NativeActivity {
     protected void onResume() {
         super.onResume();
         syncHardwareKeyboardLayout();
-        if (imeBridgeView != null && isHardwareKeyboardAttached()) {
-            imeBridgeView.clearFocus();
-        }
+        updateImeBridgeForHardwareKeyboard();
         refreshImeState();
     }
 
@@ -496,13 +523,7 @@ public class MainActivity extends NativeActivity {
             syncHardwareKeyboardLayout();
             refreshImeState();
             // === START: [2026-12-04] Фокус на imeBridgeView только без чехла-клавиатуры (чтобы не перекрывать нижнюю строку) ===
-            if (imeBridgeView != null) {
-                if (isHardwareKeyboardAttached()) {
-                    imeBridgeView.clearFocus();
-                } else if (!imeBridgeView.hasFocus()) {
-                    imeBridgeView.requestFocus();
-                }
-            }
+            updateImeBridgeForHardwareKeyboard();
             // === END: [2026-12-04] Фокус на imeBridgeView только без чехла-клавиатуры (чтобы не перекрывать нижнюю строку) ===
         }
     }
@@ -624,6 +645,8 @@ public class MainActivity extends NativeActivity {
                             imm.showInputMethodPicker();
                             return;
                         }
+                        imeBridgeView.setFocusable(true);
+                        imeBridgeView.setFocusableInTouchMode(true);
                         imeBridgeView.requestFocus();
                         imeBridgeView.post(new Runnable() {
                             @Override
