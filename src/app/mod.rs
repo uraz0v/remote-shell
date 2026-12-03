@@ -803,6 +803,12 @@ impl eframe::App for SshApp {
         use crate::profile::{AndroidFKeyModifier, PrimaryHotkeyModifier};
         use eframe::egui::{Event, Key, Modifiers};
 
+        // === START: [2026-12-04] Синхронизация системной раскладки EN/RU из JNI ===
+        if let Some(is_ru) = crate::take_android_layout_change() {
+            self.android_ru_layout = is_ru;
+        }
+        // === END: [2026-12-04] Синхронизация системной раскладки EN/RU из JNI ===
+
         if !raw_input.focused {
             self.android_super_down = false;
             self.android_ctrl_left_down = false;
@@ -924,7 +930,7 @@ impl eframe::App for SshApp {
                         }
                     }
 
-                    // 3b. Command + стрелки -> PageUp/PageDown/Home/End и пропуск уже переназначенных навигационных клавиш
+                    // 3b. Command + стрелки и Alt + стрелки (без Shift) -> PageUp/PageDown/Home/End (+ Alt+Backspace -> Delete)
                     if super_now && !ctrl_now && !alt_now {
                         let mapped_nav = match phys {
                             Key::ArrowUp => Some(Key::PageUp),
@@ -949,6 +955,29 @@ impl eframe::App for SshApp {
                             continue;
                         }
                     }
+                    // === START: [2026-12-04] Alt+стрелки и Alt+Backspace работают даже при primary_modifier = Alt ===
+                    if alt_now && !ctrl_now && !super_now && !shift_now {
+                        let mapped_nav = match phys {
+                            Key::ArrowUp => Some(Key::PageUp),
+                            Key::ArrowDown => Some(Key::PageDown),
+                            Key::ArrowLeft => Some(Key::Home),
+                            Key::ArrowRight => Some(Key::End),
+                            Key::Backspace => Some(Key::Delete),
+                            _ => None,
+                        };
+                        if let Some(nav_key) = mapped_nav {
+                            suppress_next_text = pressed;
+                            out.push(Event::Key {
+                                key: nav_key,
+                                physical_key: Some(nav_key),
+                                pressed,
+                                repeat,
+                                modifiers: Modifiers::NONE,
+                            });
+                            continue;
+                        }
+                    }
+                    // === END: [2026-12-04] Alt+стрелки и Alt+Backspace работают даже при primary_modifier = Alt ===
 
                     // 4. Подавляем паразитный Text от Ctrl/Alt/Command-сочетаний, иначе перекодируем EN/RU по physical_key
                     if super_now || ctrl_now || alt_now {

@@ -316,6 +316,32 @@ pub fn take_android_special_keys() -> Vec<AndroidSpecialKeyEvent> {
 }
 // === END: [2026-12-04] Очередь спецклавиш Android (Home/End/PageUp/PageDown и др. из JNI) ===
 
+// === START: [2026-12-04] Синхронизация системной раскладки Android (EN/RU) через JNI ===
+#[cfg(target_os = "android")]
+static ANDROID_PENDING_LAYOUT: std::sync::atomic::AtomicI8 =
+    std::sync::atomic::AtomicI8::new(-1);
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_urazov_sshclient_MainActivity_nativeOnLayoutChanged<'caller>(
+    _unowned_env: jni::EnvUnowned<'caller>,
+    _class: jni::objects::JClass<'caller>,
+    is_ru: jni::sys::jboolean,
+) {
+    ANDROID_PENDING_LAYOUT.store(if is_ru { 1 } else { 0 }, std::sync::atomic::Ordering::Release);
+    wake_android_ui();
+}
+
+#[cfg(target_os = "android")]
+pub fn take_android_layout_change() -> Option<bool> {
+    match ANDROID_PENDING_LAYOUT.swap(-1, std::sync::atomic::Ordering::AcqRel) {
+        1 => Some(true),
+        0 => Some(false),
+        _ => None,
+    }
+}
+// === END: [2026-12-04] Синхронизация системной раскладки Android (EN/RU) через JNI ===
+
 #[cfg(target_os = "android")]
 fn wake_android_ui() {
     if let Some(app) = ANDROID_APP.get() {

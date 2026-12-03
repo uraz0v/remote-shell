@@ -12,6 +12,8 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
+// === START: [2026-12-04] Импорты InputManager/InputDevice/InputMethodSubtype для синхронизации раскладки EN/RU ===
+import android.hardware.input.InputManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -21,6 +23,8 @@ import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.text.InputType;
 import android.util.Log;
+import android.view.InputDevice;
+import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
@@ -32,6 +36,8 @@ import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
+import android.view.inputmethod.InputMethodSubtype;
+// === END: [2026-12-04] Импорты InputManager/InputDevice/InputMethodSubtype для синхронизации раскладки EN/RU ===
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
 
@@ -58,6 +64,10 @@ public class MainActivity extends NativeActivity {
     private volatile boolean softKeyboardShown = false;
     private final AtomicInteger notifIdCounter = new AtomicInteger(100);
     private ImeBridgeView imeBridgeView;
+    // === START: [2026-12-04] Слушатель изменения системной раскладки аппаратной клавиатуры ===
+    private InputManager inputManager;
+    private InputManager.InputDeviceListener inputDeviceListener;
+    // === END: [2026-12-04] Слушатель изменения системной раскладки аппаратной клавиатуры ===
 
     static {
         System.loadLibrary("ssh_client");
@@ -68,9 +78,10 @@ public class MainActivity extends NativeActivity {
     private static native void nativeOnEscapeKey();
     private static native void nativeOnImeCommitText(String text);
     private static native void nativeOnImeBackspace(int count);
-    // === START: [2026-12-04] JNI-мост для навигационных и функциональных клавиш (Home/End/PageUp/PageDown и др.) ===
+    // === START: [2026-12-04] JNI-мост для навигационных и функциональных клавиш (Home/End/PageUp/PageDown и др.) и раскладки ===
     private static native void nativeOnSpecialKey(int keyCode, boolean shift);
-    // === END: [2026-12-04] JNI-мост для навигационных и функциональных клавиш (Home/End/PageUp/PageDown и др.) ===
+    private static native void nativeOnLayoutChanged(boolean isRu);
+    // === END: [2026-12-04] JNI-мост для навигационных и функциональных клавиш (Home/End/PageUp/PageDown и др.) и раскладки ===
 
     private class TerminalInputConnection extends BaseInputConnection {
         private String lastComposing = "";
@@ -223,6 +234,28 @@ public class MainActivity extends NativeActivity {
         imeBridgeView = new ImeBridgeView(this);
         addContentView(imeBridgeView, new ViewGroup.LayoutParams(1, 1));
         ensureNotificationChannel();
+        // === START: [2026-12-04] Подписка на InputDeviceListener для синхронизации раскладки EN/RU ===
+        inputManager = (InputManager) getSystemService(Context.INPUT_SERVICE);
+        if (inputManager != null) {
+            inputDeviceListener = new InputManager.InputDeviceListener() {
+                @Override
+                public void onInputDeviceAdded(int deviceId) {
+                    syncHardwareKeyboardLayout();
+                }
+
+                @Override
+                public void onInputDeviceRemoved(int deviceId) {
+                }
+
+                @Override
+                public void onInputDeviceChanged(int deviceId) {
+                    syncHardwareKeyboardLayout();
+                }
+            };
+            inputManager.registerInputDeviceListener(inputDeviceListener, null);
+        }
+        syncHardwareKeyboardLayout();
+        // === END: [2026-12-04] Подписка на InputDeviceListener для синхронизации раскладки EN/RU ===
         if (Build.VERSION.SDK_INT >= 33) {
             if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
                     != PackageManager.PERMISSION_GRANTED) {
@@ -281,11 +314,80 @@ public class MainActivity extends NativeActivity {
     }
     // === END: [2026-12-04] Маппинг Meta+стрелки и навигационных клавиш (Home/End/PageUp/PageDown) ===
 
+    // === START: [2026-12-04] Синхронизация системной раскладки аппаратной клавиатуры (EN/RU) ===
+    private void notifyLayoutChanged(boolean isRu) {
+        try {
+            nativeOnLayoutChanged(isRu);
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
+
+    private void syncHardwareKeyboardLayout() {
+        try {
+            for (int id : InputDevice.getDeviceIds()) {
+                InputDevice dev = InputDevice.getDevice(id);
+                if (dev != null
+                        && !dev.isVirtual()
+                        && (dev.getSources() & InputDevice.SOURCE_KEYBOARD) == InputDevice.SOURCE_KEYBOARD
+                        && dev.getKeyboardType() == InputDevice.KEYBOARD_TYPE_ALPHABETIC) {
+                    KeyCharacterMap kcm = dev.getKeyCharacterMap();
+                    if (kcm != null) {
+                        int ch = kcm.get(KeyEvent.KEYCODE_Q, 0);
+                        if (ch >= 0x0400 && ch <= 0x04FF) {
+                            notifyLayoutChanged(true);
+                            return;
+                        }
+                        if (ch == 'q' || ch == 'Q') {
+                            notifyLayoutChanged(false);
+                            return;
+                        }
+                    }
+                }
+            }
+            InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (imm != null) {
+                InputMethodSubtype sub = imm.getCurrentInputMethodSubtype();
+                if (sub != null) {
+                    String tag = Build.VERSION.SDK_INT >= 24 ? sub.getLanguageTag() : sub.getLocale();
+                    if (tag == null || tag.isEmpty()) {
+                        tag = sub.getLocale();
+                    }
+                    if (tag != null) {
+                        String low = tag.toLowerCase();
+                        if (low.startsWith("ru")) {
+                            notifyLayoutChanged(true);
+                        } else if (low.startsWith("en")) {
+                            notifyLayoutChanged(false);
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        syncHardwareKeyboardLayout();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (inputManager != null && inputDeviceListener != null) {
+            inputManager.unregisterInputDeviceListener(inputDeviceListener);
+            inputDeviceListener = null;
+        }
+        super.onDestroy();
+    }
+    // === END: [2026-12-04] Синхронизация системной раскладки аппаратной клавиатуры (EN/RU) ===
+
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) {
             applyStatusBarVisibility(this.hideStatusBar);
+            syncHardwareKeyboardLayout();
             // === START: [2026-12-04] Фокус на imeBridgeView для активного InputConnection (KeyMapper) без показа клавиатуры ===
             if (imeBridgeView != null && !imeBridgeView.hasFocus()) {
                 imeBridgeView.requestFocus();
@@ -322,6 +424,16 @@ public class MainActivity extends NativeActivity {
             return true;
         }
         // === END: [2026-12-04] Перехват Command+стрелки и Home/End/PageUp/PageDown до системной обработки ===
+        // === START: [2026-12-04] Определение текущей системной раскладки по Unicode-символу аппаратной клавиши ===
+        if (isDown && code >= KeyEvent.KEYCODE_A && code <= KeyEvent.KEYCODE_Z) {
+            int u = event.getUnicodeChar(0);
+            if (u >= 0x0400 && u <= 0x04FF) {
+                notifyLayoutChanged(true);
+            } else if ((u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z')) {
+                notifyLayoutChanged(false);
+            }
+        }
+        // === END: [2026-12-04] Определение текущей системной раскладки по Unicode-символу аппаратной клавиши ===
         return super.dispatchKeyEvent(event);
     }
 

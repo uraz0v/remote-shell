@@ -693,8 +693,9 @@ fn render_single_pane(
                             continue;
                         }
 
+// === START: [2026-12-04] Alt+стрелки (Home/End/PageUp/PageDown) и Alt+Backspace работают и при primary_modifier = Alt ===
                         #[cfg(target_os = "android")]
-                        if !alt_is_primary && ev_mods.alt && !ev_mods.ctrl {
+                        if ev_mods.alt && !ev_mods.ctrl && !ev_mods.shift {
                             if *key == Key::Backspace {
                                 rcx.pending_input.extend_from_slice(b"\x1b[3~");
                                 continue;
@@ -707,7 +708,24 @@ fn render_single_pane(
                                 rcx.pending_input.extend_from_slice(b"\x1b[6~");
                                 continue;
                             }
+                            if *key == Key::ArrowLeft {
+                                rcx.pending_input.extend_from_slice(if app_cursor {
+                                    b"\x1bOH"
+                                } else {
+                                    b"\x1b[H"
+                                });
+                                continue;
+                            }
+                            if *key == Key::ArrowRight {
+                                rcx.pending_input.extend_from_slice(if app_cursor {
+                                    b"\x1bOF"
+                                } else {
+                                    b"\x1b[F"
+                                });
+                                continue;
+                            }
                         }
+// === END: [2026-12-04] Alt+стрелки (Home/End/PageUp/PageDown) и Alt+Backspace работают и при primary_modifier = Alt ===
 // === END: [2026-12-01] Обработка Esc, Alt-модификатора и вставки из буфера в терминале ===
 
                         let is_alt = ev_mods.alt;
