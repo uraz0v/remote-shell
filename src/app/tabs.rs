@@ -857,13 +857,21 @@ impl SshApp {
     ) {
         let ctx = ui.ctx().clone();
         let ime_px = crate::android_ime_bottom_inset_px();
+        let show_extra = crate::android_show_extra_keys();
         let ime_pt = (ime_px as f32 / ctx.pixels_per_point()).clamp(0.0, 600.0);
-        if ime_pt <= 20.0 {
+        if !show_extra {
             self.vmod_ctrl = false;
             self.vmod_alt = false;
             self.vmod_cmd = false;
             self.vmod_shift = false;
             self.android_extra_fn_row = false;
+            if ime_pt > 1.0 {
+                egui::Panel::bottom("android_ime_bottom_spacer")
+                    .frame(egui::Frame::NONE.fill(palette.bg))
+                    .show(ui, |ui| {
+                        ui.add_space(ime_pt);
+                    });
+            }
             return;
         }
 

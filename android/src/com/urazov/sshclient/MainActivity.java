@@ -65,6 +65,7 @@ public class MainActivity extends NativeActivity {
     private volatile boolean hideStatusBar = true;
     private volatile boolean softKeyboardShown = false;
     private volatile int cachedImeBottomPx = 0;
+    private volatile boolean cachedShowExtraKeys = false;
     private final AtomicInteger notifIdCounter = new AtomicInteger(100);
     private ImeBridgeView imeBridgeView;
     // === START: [2026-12-04] Слушатель изменения системной раскладки аппаратной клавиатуры ===
@@ -84,7 +85,7 @@ public class MainActivity extends NativeActivity {
     // === START: [2026-12-04] JNI-мост для навигационных и функциональных клавиш (Home/End/PageUp/PageDown и др.) и раскладки ===
     private static native void nativeOnSpecialKey(int keyCode, boolean shift);
     private static native void nativeOnLayoutChanged(boolean isRu);
-    private static native void nativeOnImeInsetsChanged(int bottomPx);
+    private static native void nativeOnImeInsetsChanged(int bottomPx, boolean showExtraKeys);
     // === END: [2026-12-04] JNI-мост для навигационных и функциональных клавиш (Home/End/PageUp/PageDown и др.) и раскладки ===
 
     private class TerminalInputConnection extends BaseInputConnection {
@@ -271,10 +272,11 @@ public class MainActivity extends NativeActivity {
                 decor.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
                     @Override
                     public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
-                        int imeBottom = (!isHardwareKeyboardAttached() && insets.isVisible(WindowInsets.Type.ime()))
+                        int imeBottom = insets.isVisible(WindowInsets.Type.ime())
                                 ? insets.getInsets(WindowInsets.Type.ime()).bottom
                                 : 0;
-                        notifyImeBottomPx(imeBottom);
+                        boolean showExtra = !isHardwareKeyboardAttached() && imeBottom > 260;
+                        notifyImeState(imeBottom, showExtra);
                         return v.onApplyWindowInsets(insets);
                     }
                 });
@@ -397,24 +399,21 @@ public class MainActivity extends NativeActivity {
         return cfg != null && cfg.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO;
     }
 
-    private void notifyImeBottomPx(int imeBottom) {
+    private void notifyImeState(int imeBottom, boolean showExtra) {
         if (imeBottom < 0) {
             imeBottom = 0;
         }
-        if (imeBottom != cachedImeBottomPx) {
+        if (imeBottom != cachedImeBottomPx || showExtra != cachedShowExtraKeys) {
             cachedImeBottomPx = imeBottom;
+            cachedShowExtraKeys = showExtra;
             try {
-                nativeOnImeInsetsChanged(imeBottom);
+                nativeOnImeInsetsChanged(imeBottom, showExtra);
             } catch (UnsatisfiedLinkError ignored) {
             }
         }
     }
 
     private void refreshImeState() {
-        if (isHardwareKeyboardAttached()) {
-            notifyImeBottomPx(0);
-            return;
-        }
         if (Build.VERSION.SDK_INT >= 30 && getWindow() != null) {
             View decor = getWindow().getDecorView();
             if (decor != null) {
@@ -422,7 +421,8 @@ public class MainActivity extends NativeActivity {
                 int imeBottom = (root != null && root.isVisible(WindowInsets.Type.ime()))
                         ? root.getInsets(WindowInsets.Type.ime()).bottom
                         : 0;
-                notifyImeBottomPx(imeBottom);
+                boolean showExtra = !isHardwareKeyboardAttached() && imeBottom > 260;
+                notifyImeState(imeBottom, showExtra);
             }
         }
     }
@@ -457,7 +457,8 @@ public class MainActivity extends NativeActivity {
                 imeBridgeView.clearFocus();
             }
             softKeyboardShown = false;
-            notifyImeBottomPx(0);
+            notifyImeState(cachedImeBottomPx, false);
+            refreshImeStateDelayed();
         } else {
             if (imeBridgeView != null && !imeBridgeView.hasFocus()) {
                 imeBridgeView.requestFocus();
@@ -616,7 +617,8 @@ public class MainActivity extends NativeActivity {
                     if (isImeVisible()) {
                         imm.hideSoftInputFromWindow(imeBridgeView.getWindowToken(), 0);
                         softKeyboardShown = false;
-                        notifyImeBottomPx(0);
+                        notifyImeState(0, false);
+                        refreshImeStateDelayed();
                     } else {
                         if (isNonVisualImeActive()) {
                             imm.showInputMethodPicker();
