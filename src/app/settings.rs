@@ -3,13 +3,15 @@ use super::hotkeys::{escape_pressed, is_escape_key, key_to_str};
 use super::{KeyPickerTarget, ProfileFilter, SettingsTab, SshApp};
 use crate::profile::{
     delete_vault_password, import_ssh_key_content, load_vault_password, save_vault_password,
-    uuid_simple, vault_key_for_credential, vault_key_for_profile, AndroidFKeyModifier, AuthType,
-    DefaultSshKeyMode, HighlightSettings, HotkeyBinding, HotkeySettings, PrimaryHotkeyModifier,
-    Profile, ProtocolKind, RdpQuality, SavedCredential,
+    uuid_simple, vault_key_for_credential, vault_key_for_profile, AuthType, DefaultSshKeyMode,
+    HighlightSettings, HotkeyBinding, HotkeySettings, PrimaryHotkeyModifier, Profile,
+    ProtocolKind, RdpQuality, SavedCredential,
 // === START: [2026-11-30] Импорт TimestampMode для настройки меток времени ===
     TerminalTheme, TimestampMode,
 // === END: [2026-11-30] Импорт TimestampMode для настройки меток времени ===
 };
+#[cfg(target_os = "android")]
+use crate::profile::AndroidFKeyModifier;
 #[cfg(not(target_os = "android"))]
 use crate::profile::{discover_ssh_key_files, RdpSharedFolder};
 use crate::terminal::set_global_scrollback;
@@ -52,15 +54,36 @@ impl SshApp {
         let mut save_now = false;
         let mut save_dirty = false;
 
-        let max_scroll_h = (ctx.content_rect().height() - 180.0).max(240.0);
+// === START: [2026-12-04] Позиционирование окна настроек строго ниже верхней панели и адаптация ширины/скролла ===
+        let screen = ctx.content_rect();
+        let top_y = (self.top_bar_bottom_y + 4.0).max(screen.min.y + 40.0);
+        let avail_h = (screen.max.y - top_y - 8.0).max(200.0);
+        let avail_w = (screen.width() - 16.0).max(320.0);
+        let win_w = avail_w.min(700.0);
+        let win_h = avail_h.min(580.0);
+        let safe_rect = egui::Rect::from_min_max(
+            egui::Pos2::new(screen.min.x + 6.0, top_y),
+            egui::Pos2::new(screen.max.x - 6.0, screen.max.y - 6.0),
+        );
+        let max_scroll_h = (avail_h - 150.0).max(140.0);
+        let appearance_scroll_h = (avail_h - 95.0).max(160.0);
+        let hotkeys_scroll_h = (avail_h - 210.0).max(140.0);
+
         egui::Window::new("⚙ Настройки и профили")
             .open(&mut open_flag)
             .resizable(true)
-            .default_size([660.0, 560.0])
-            .min_width(500.0)
-            .max_width(820.0)
+            .constrain_to(safe_rect)
+            .default_pos([
+                screen.min.x + ((screen.width() - win_w) * 0.5).max(6.0),
+                top_y + 2.0,
+            ])
+            .default_size([win_w, win_h])
+            .min_width(320.0_f32.min(avail_w))
+            .max_width(avail_w.min(820.0))
+            .max_height(avail_h)
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+// === END: [2026-12-04] Позиционирование окна настроек строго ниже верхней панели и адаптация ширины/скролла ===
                     if ui
                         .selectable_label(
                             self.settings_tab == SettingsTab::Appearance,
@@ -111,6 +134,12 @@ impl SshApp {
 
                 match self.settings_tab {
                     SettingsTab::Appearance => {
+                        // === START: [2026-12-04] Вертикальный скролл для вкладки Внешний вид при нехватке высоты ===
+                        egui::ScrollArea::vertical()
+                            .id_salt("settings_appearance_scroll")
+                            .max_height(appearance_scroll_h)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
                         egui::Grid::new("appearance_grid")
                             .num_columns(2)
                             .spacing([12.0, 10.0])
@@ -379,6 +408,8 @@ impl SshApp {
                                 }
                                 ui.end_row();
                             });
+                            });
+                        // === END: [2026-12-04] Вертикальный скролл для вкладки Внешний вид при нехватке высоты ===
                     }
                     SettingsTab::Highlight => {
                         let hs = &mut self.profile_store.highlight_settings;
@@ -546,7 +577,7 @@ impl SshApp {
                         }
 
 // === START: [2026-12-01] Выбор основного модификатора сочетаний (Command / Ctrl / Alt) в настройках ===
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label("Основной модификатор сочетаний:");
                             for &pm in PrimaryHotkeyModifier::all() {
                                 if ui
@@ -576,32 +607,35 @@ impl SshApp {
                         ui.add_space(4.0);
 // === END: [2026-12-01] Выбор основного модификатора сочетаний (Command / Ctrl / Alt) в настройках ===
 
-// === START: [2026-12-01] Выбор модификатора для F1-F12 на планшете (⌘ Command / Alt / Ctrl+Alt / Правый Ctrl) ===
-                        ui.horizontal(|ui| {
-                            ui.label("Клавиши F1–F12 (Android):");
-                            for &fm in AndroidFKeyModifier::all() {
-                                if ui
-                                    .selectable_label(
-                                        self.profile_store.hotkeys.android_fkey_modifier == fm,
-                                        fm.label(),
-                                    )
-                                    .clicked()
-                                {
-                                    self.profile_store.hotkeys.android_fkey_modifier = fm;
-                                    save_now = true;
+// === START: [2026-12-04] Выбор модификатора F1-F12 только на Android ===
+                        #[cfg(target_os = "android")]
+                        {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Клавиши F1–F12 (Android):");
+                                for &fm in AndroidFKeyModifier::all() {
+                                    if ui
+                                        .selectable_label(
+                                            self.profile_store.hotkeys.android_fkey_modifier == fm,
+                                            fm.label(),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.profile_store.hotkeys.android_fkey_modifier = fm;
+                                        save_now = true;
+                                    }
                                 }
-                            }
-                        });
-                        ui.label(
-                            RichText::new("Используется с цифрами 1..0, -, = для отправки F1–F12 (например, ⌘ Command + 1 = F1). Вариант с выбранным основным модификатором пропускает вкладки.")
-                                .small()
-                                .weak(),
-                        );
-                        ui.add_space(4.0);
-// === END: [2026-12-01] Выбор модификатора для F1-F12 на планшете (⌘ Command / Alt / Ctrl+Alt / Правый Ctrl) ===
+                            });
+                            ui.label(
+                                RichText::new("Используется с цифрами 1..0, -, = для отправки F1–F12 (например, Правый Ctrl + 1 = F1). Вариант с выбранным основным модификатором пропускает вкладки.")
+                                    .small()
+                                    .weak(),
+                            );
+                            ui.add_space(4.0);
+                        }
+// === END: [2026-12-04] Выбор модификатора F1-F12 только на Android ===
 
                         let primary_mod = self.profile_store.hotkeys.primary_modifier;
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(format!(
                                 "Нажмите на комбинацию, затем нажмите новое сочетание клавиш ({}+1..9 всегда переключают вкладки):",
                                 primary_mod.short_label()
@@ -614,7 +648,7 @@ impl SshApp {
                         });
                         ui.separator();
 
-                        egui::ScrollArea::vertical().auto_shrink([true, true]).max_height(max_scroll_h).show(ui, |ui| {
+                        egui::ScrollArea::vertical().auto_shrink([true, true]).max_height(hotkeys_scroll_h).show(ui, |ui| {
                             let hk = &self.profile_store.hotkeys;
                             let items: [(&'static str, &str, String); 15] = [
                                 ("new_local_tab", "Новая локальная вкладка", hk.new_local_tab.display_label_for(primary_mod)),

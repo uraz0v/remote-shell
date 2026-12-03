@@ -152,6 +152,7 @@ pub struct SshApp {
     pub is_selecting: bool,
     pub startup_time: Instant,
     pub restored_initial_window: bool,
+    pub top_bar_bottom_y: f32,
 // === END: [2026-12-04] Абсолютные координаты выделения (abs_row: i64, col) и поля восстановления окна ===
 
 // === START: [2026-11-30] Отслеживание пробуждения macOS и нажатых клавиш RDP ===
@@ -269,6 +270,7 @@ impl SshApp {
             is_selecting: false,
             startup_time: Instant::now(),
             restored_initial_window: false,
+            top_bar_bottom_y: 42.0,
             last_wake_count: macos_wake_count(),
             last_wall_time: SystemTime::now(),
             last_mono_time: Instant::now(),

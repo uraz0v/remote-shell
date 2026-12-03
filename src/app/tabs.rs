@@ -360,7 +360,8 @@ impl SshApp {
         #[cfg(not(target_os = "android"))]
         let top_bar_margin = egui::Margin::symmetric(8, 5);
 // === END: [2026-12-01] Безопасный верхний отступ панели под статус-баром Android (реальная высота) ===
-        egui::Panel::top("top_unified_bar")
+        // === START: [2026-12-04] Сохранение нижней границы верхней панели для позиционирования модалок ===
+        let top_resp = egui::Panel::top("top_unified_bar")
             .frame(
                 egui::Frame::NONE
                     .fill(palette.ui_bar_bg)
@@ -806,6 +807,8 @@ impl SshApp {
                     });
                 });
             });
+        self.top_bar_bottom_y = top_resp.response.rect.max.y;
+        // === END: [2026-12-04] Сохранение нижней границы верхней панели для позиционирования модалок ===
     }
 }
 
