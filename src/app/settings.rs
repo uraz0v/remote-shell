@@ -59,15 +59,15 @@ impl SshApp {
         let top_y = (self.top_bar_bottom_y + 4.0).max(screen.min.y + 40.0);
         let avail_h = (screen.max.y - top_y - 8.0).max(200.0);
         let avail_w = (screen.width() - 16.0).max(320.0);
-        let win_w = avail_w.min(700.0);
+        let win_w = avail_w.min(840.0);
+        let min_w = avail_w.min(780.0);
         let win_h = avail_h.min(580.0);
         let safe_rect = egui::Rect::from_min_max(
             egui::Pos2::new(screen.min.x + 6.0, top_y),
             egui::Pos2::new(screen.max.x - 6.0, screen.max.y - 6.0),
         );
-        let max_scroll_h = (avail_h - 150.0).max(140.0);
-        let appearance_scroll_h = (avail_h - 95.0).max(160.0);
-        let hotkeys_scroll_h = (avail_h - 210.0).max(140.0);
+        let max_scroll_h = (avail_h - 210.0).max(140.0);
+        let body_scroll_h = (avail_h - 105.0).max(150.0);
 
         egui::Window::new("⚙ Настройки и профили")
             .open(&mut open_flag)
@@ -78,8 +78,8 @@ impl SshApp {
                 top_y + 2.0,
             ])
             .default_size([win_w, win_h])
-            .min_width(320.0_f32.min(avail_w))
-            .max_width(avail_w.min(820.0))
+            .min_width(min_w)
+            .max_width(avail_w.min(960.0))
             .max_height(avail_h)
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -137,7 +137,7 @@ impl SshApp {
                         // === START: [2026-12-04] Вертикальный скролл для вкладки Внешний вид при нехватке высоты ===
                         egui::ScrollArea::vertical()
                             .id_salt("settings_appearance_scroll")
-                            .max_height(appearance_scroll_h)
+                            .max_height(body_scroll_h)
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
                         egui::Grid::new("appearance_grid")
@@ -415,6 +415,11 @@ impl SshApp {
                         let hs = &mut self.profile_store.highlight_settings;
                         let mut changed_btn = false;
                         let mut changed_text_or_col = false;
+                        egui::ScrollArea::vertical()
+                            .id_salt("settings_highlight_scroll")
+                            .max_height(body_scroll_h)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             if ui
                                 .checkbox(&mut hs.enabled, "Включить семантическую подсветку (вне mc/vim)")
@@ -497,6 +502,7 @@ impl SshApp {
                                     ui.end_row();
                                 });
                         });
+                        });
 
                         if changed_btn || changed_text_or_col {
                             self.profile_store.highlight_terminal_syntax = hs.enabled;
@@ -576,6 +582,11 @@ impl SshApp {
                             }
                         }
 
+                        egui::ScrollArea::vertical()
+                            .id_salt("settings_hotkeys_scroll")
+                            .max_height(body_scroll_h)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
 // === START: [2026-12-01] Выбор основного модификатора сочетаний (Command / Ctrl / Alt) в настройках ===
                         ui.horizontal_wrapped(|ui| {
                             ui.label("Основной модификатор сочетаний:");
@@ -648,7 +659,6 @@ impl SshApp {
                         });
                         ui.separator();
 
-                        egui::ScrollArea::vertical().auto_shrink([true, true]).max_height(hotkeys_scroll_h).show(ui, |ui| {
                             let hk = &self.profile_store.hotkeys;
                             let items: [(&'static str, &str, String); 15] = [
                                 ("new_local_tab", "Новая локальная вкладка", hk.new_local_tab.display_label_for(primary_mod)),
@@ -687,7 +697,7 @@ impl SshApp {
                                         ui.end_row();
                                     }
                                 });
-                        });
+                            });
                     }
                     SettingsTab::Profiles => {
                         ui.horizontal(|ui| {
