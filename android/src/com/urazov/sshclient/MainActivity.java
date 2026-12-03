@@ -453,9 +453,15 @@ public class MainActivity extends NativeActivity {
             if (imm != null && imeBridgeView != null) {
                 imm.hideSoftInputFromWindow(imeBridgeView.getWindowToken(), 0);
             }
+            if (imeBridgeView != null) {
+                imeBridgeView.clearFocus();
+            }
             softKeyboardShown = false;
             notifyImeBottomPx(0);
         } else {
+            if (imeBridgeView != null && !imeBridgeView.hasFocus()) {
+                imeBridgeView.requestFocus();
+            }
             refreshImeStateDelayed();
         }
     }
@@ -465,6 +471,9 @@ public class MainActivity extends NativeActivity {
     protected void onResume() {
         super.onResume();
         syncHardwareKeyboardLayout();
+        if (imeBridgeView != null && isHardwareKeyboardAttached()) {
+            imeBridgeView.clearFocus();
+        }
         refreshImeState();
     }
 
@@ -485,11 +494,15 @@ public class MainActivity extends NativeActivity {
             applyStatusBarVisibility(this.hideStatusBar);
             syncHardwareKeyboardLayout();
             refreshImeState();
-            // === START: [2026-12-04] Фокус на imeBridgeView для активного InputConnection (KeyMapper) без показа клавиатуры ===
-            if (imeBridgeView != null && !imeBridgeView.hasFocus()) {
-                imeBridgeView.requestFocus();
+            // === START: [2026-12-04] Фокус на imeBridgeView только без чехла-клавиатуры (чтобы не перекрывать нижнюю строку) ===
+            if (imeBridgeView != null) {
+                if (isHardwareKeyboardAttached()) {
+                    imeBridgeView.clearFocus();
+                } else if (!imeBridgeView.hasFocus()) {
+                    imeBridgeView.requestFocus();
+                }
             }
-            // === END: [2026-12-04] Фокус на imeBridgeView для активного InputConnection (KeyMapper) без показа клавиатуры ===
+            // === END: [2026-12-04] Фокус на imeBridgeView только без чехла-клавиатуры (чтобы не перекрывать нижнюю строку) ===
         }
     }
 
