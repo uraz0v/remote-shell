@@ -738,9 +738,66 @@ pub(crate) fn map_physical_key_char(key: Key, shift: bool, ru: bool) -> Option<c
 }
 // === END: [2026-12-01] Перекодировка аппаратной клавиатуры EN/RU по physical_key (обход кэша KeyCharacterMap Android) ===
 
+// === START: [2026-12-04] Маппинг ASCII-символа с экранной клавиатуры в Key для залипающих модификаторов ===
+#[allow(dead_code)]
+pub(crate) fn ascii_char_to_key(ch: char) -> Option<Key> {
+    Some(match ch.to_ascii_lowercase() {
+        'a' => Key::A,
+        'b' => Key::B,
+        'c' => Key::C,
+        'd' => Key::D,
+        'e' => Key::E,
+        'f' => Key::F,
+        'g' => Key::G,
+        'h' => Key::H,
+        'i' => Key::I,
+        'j' => Key::J,
+        'k' => Key::K,
+        'l' => Key::L,
+        'm' => Key::M,
+        'n' => Key::N,
+        'o' => Key::O,
+        'p' => Key::P,
+        'q' => Key::Q,
+        'r' => Key::R,
+        's' => Key::S,
+        't' => Key::T,
+        'u' => Key::U,
+        'v' => Key::V,
+        'w' => Key::W,
+        'x' => Key::X,
+        'y' => Key::Y,
+        'z' => Key::Z,
+        '0' => Key::Num0,
+        '1' => Key::Num1,
+        '2' => Key::Num2,
+        '3' => Key::Num3,
+        '4' => Key::Num4,
+        '5' => Key::Num5,
+        '6' => Key::Num6,
+        '7' => Key::Num7,
+        '8' => Key::Num8,
+        '9' => Key::Num9,
+        '-' => Key::Minus,
+        '=' | '+' => Key::Equals,
+        '[' => Key::OpenBracket,
+        ']' => Key::CloseBracket,
+        '/' => Key::Slash,
+        '\\' => Key::Backslash,
+        ',' => Key::Comma,
+        '.' => Key::Period,
+        ';' => Key::Semicolon,
+        ' ' => Key::Space,
+        _ => return None,
+    })
+}
+// === END: [2026-12-04] Маппинг ASCII-символа с экранной клавиатуры в Key для залипающих модификаторов ===
+
 #[cfg(test)]
 mod tests {
-    use super::{alt_key_to_fkey, is_rdp_reserved_app_hotkey, map_physical_key_char};
+    use super::{
+        alt_key_to_fkey, ascii_char_to_key, is_rdp_reserved_app_hotkey, map_physical_key_char,
+    };
     use crate::profile::{HotkeyBinding, HotkeySettings};
     use eframe::egui::{Key, Modifiers};
 
@@ -814,6 +871,15 @@ mod tests {
         assert!(is_rdp_reserved_app_hotkey(&hk, Key::E, Some(Key::E), alt_mods, 2));
         assert!(is_rdp_reserved_app_hotkey(&hk, Key::Num1, Some(Key::Num1), alt_mods, 2));
         assert!(!is_rdp_reserved_app_hotkey(&hk, Key::E, Some(Key::E), ctrl_mods, 2));
+    }
+    #[test]
+    fn ascii_char_to_key_maps_letters_digits_and_symbols() {
+        assert_eq!(ascii_char_to_key('c'), Some(Key::C));
+        assert_eq!(ascii_char_to_key('C'), Some(Key::C));
+        assert_eq!(ascii_char_to_key('1'), Some(Key::Num1));
+        assert_eq!(ascii_char_to_key('='), Some(Key::Equals));
+        assert_eq!(ascii_char_to_key(' '), Some(Key::Space));
+        assert_eq!(ascii_char_to_key('я'), None);
     }
 }
 // === END: [2026-11-30] Динамическая проверка настроенных хоткеев Urazov SSH (исключая copy_selection) для RDP ===

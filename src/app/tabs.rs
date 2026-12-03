@@ -628,9 +628,10 @@ impl SshApp {
                         {
                             if ui
                                 .button("⌨")
-                                .on_hover_text("Показать/скрыть экранную клавиатуру")
+                                .on_hover_text("Показать/скрыть экранную клавиатуру и панель быстрых клавиш")
                                 .clicked()
                             {
+                                self.android_extra_keys_open = true;
                                 crate::android_toggle_soft_keyboard();
                             }
                             let lang_lbl = if self.android_ru_layout { "RU" } else { "EN" };
@@ -810,6 +811,201 @@ impl SshApp {
         self.top_bar_bottom_y = top_resp.response.rect.max.y;
         // === END: [2026-12-04] Сохранение нижней границы верхней панели для позиционирования модалок ===
     }
+
+// === START: [2026-12-04] Нижняя панель быстрых клавиш (Extra Keys Bar) для Android ===
+    #[cfg(target_os = "android")]
+    fn push_virtual_key(&mut self, key: egui::Key, ctx: &egui::Context) {
+        let mods = egui::Modifiers {
+            ctrl: self.vmod_ctrl,
+            alt: self.vmod_alt,
+            mac_cmd: self.vmod_cmd,
+            command: self.vmod_cmd,
+            shift: self.vmod_shift,
+        };
+        self.pending_virtual_events.push(egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers: mods,
+        });
+        self.pending_virtual_events.push(egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: false,
+            repeat: false,
+            modifiers: mods,
+        });
+        self.vmod_ctrl = false;
+        self.vmod_alt = false;
+        self.vmod_cmd = false;
+        self.vmod_shift = false;
+        ctx.request_repaint();
+    }
+
+    #[cfg(target_os = "android")]
+    fn push_virtual_text(&mut self, s: &str, ctx: &egui::Context) {
+        self.pending_virtual_events
+            .push(egui::Event::Text(s.to_string()));
+        ctx.request_repaint();
+    }
+
+    #[cfg(target_os = "android")]
+    pub(super) fn render_android_extra_keys_bar(
+        &mut self,
+        ui: &mut egui::Ui,
+        palette: &crate::terminal::ThemePalette,
+    ) {
+        let ctx = ui.ctx().clone();
+        let ime_px = crate::android_ime_bottom_inset_px();
+        let ime_pt = (ime_px as f32 / ctx.pixels_per_point()).clamp(0.0, 600.0);
+        if ime_pt <= 20.0 && !self.android_extra_keys_open {
+            return;
+        }
+
+        let primary_mod = self.profile_store.hotkeys.primary_modifier;
+        egui::Panel::bottom("android_extra_keys_bar")
+            .frame(
+                egui::Frame::NONE
+                    .fill(palette.ui_bar_bg)
+                    .inner_margin(egui::Margin::symmetric(6, 4))
+                    .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(38, 44, 58))),
+            )
+            .show(ui, |ui| {
+                if self.android_extra_fn_row {
+                    ui.horizontal_wrapped(|ui| {
+                        let fkeys = [
+                            ("F1", egui::Key::F1),
+                            ("F2", egui::Key::F2),
+                            ("F3", egui::Key::F3),
+                            ("F4", egui::Key::F4),
+                            ("F5", egui::Key::F5),
+                            ("F6", egui::Key::F6),
+                            ("F7", egui::Key::F7),
+                            ("F8", egui::Key::F8),
+                            ("F9", egui::Key::F9),
+                            ("F10", egui::Key::F10),
+                            ("F11", egui::Key::F11),
+                            ("F12", egui::Key::F12),
+                        ];
+                        for (lbl, k) in fkeys {
+                            if ui.button(lbl).clicked() {
+                                self.push_virtual_key(k, &ctx);
+                            }
+                        }
+                    });
+                }
+
+                egui::ScrollArea::horizontal()
+                    .id_salt("android_extra_keys_scroll")
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.button("Esc").clicked() {
+                                self.push_virtual_key(egui::Key::Escape, &ctx);
+                            }
+                            if ui.button("Tab").clicked() {
+                                self.push_virtual_key(egui::Key::Tab, &ctx);
+                            }
+
+                            if ui.selectable_label(self.vmod_ctrl, "Ctrl").clicked() {
+                                self.vmod_ctrl = !self.vmod_ctrl;
+                            }
+                            match primary_mod {
+                                crate::profile::PrimaryHotkeyModifier::Alt => {
+                                    if ui.selectable_label(self.vmod_alt, "Alt").clicked() {
+                                        self.vmod_alt = !self.vmod_alt;
+                                    }
+                                }
+                                crate::profile::PrimaryHotkeyModifier::Command => {
+                                    if ui.selectable_label(self.vmod_cmd, "⌘").clicked() {
+                                        self.vmod_cmd = !self.vmod_cmd;
+                                    }
+                                    if ui.selectable_label(self.vmod_alt, "Alt").clicked() {
+                                        self.vmod_alt = !self.vmod_alt;
+                                    }
+                                }
+                                crate::profile::PrimaryHotkeyModifier::Ctrl => {
+                                    if ui.selectable_label(self.vmod_alt, "Alt").clicked() {
+                                        self.vmod_alt = !self.vmod_alt;
+                                    }
+                                }
+                            }
+                            if ui.selectable_label(self.vmod_shift, "Shift").clicked() {
+                                self.vmod_shift = !self.vmod_shift;
+                            }
+
+                            if ui.button("←").clicked() {
+                                self.push_virtual_key(egui::Key::ArrowLeft, &ctx);
+                            }
+                            if ui.button("↓").clicked() {
+                                self.push_virtual_key(egui::Key::ArrowDown, &ctx);
+                            }
+                            if ui.button("↑").clicked() {
+                                self.push_virtual_key(egui::Key::ArrowUp, &ctx);
+                            }
+                            if ui.button("→").clicked() {
+                                self.push_virtual_key(egui::Key::ArrowRight, &ctx);
+                            }
+                            if ui.button("Home").clicked() {
+                                self.push_virtual_key(egui::Key::Home, &ctx);
+                            }
+                            if ui.button("End").clicked() {
+                                self.push_virtual_key(egui::Key::End, &ctx);
+                            }
+                            if ui.button("PgUp").clicked() {
+                                self.push_virtual_key(egui::Key::PageUp, &ctx);
+                            }
+                            if ui.button("PgDn").clicked() {
+                                self.push_virtual_key(egui::Key::PageDown, &ctx);
+                            }
+                            if ui.button("Del").clicked() {
+                                self.push_virtual_key(egui::Key::Delete, &ctx);
+                            }
+
+                            if self.tabs.len() > 1 {
+                                if ui.button("◀Вкл").clicked() {
+                                    self.active_tab_index = if self.active_tab_index == 0 {
+                                        self.tabs.len() - 1
+                                    } else {
+                                        self.active_tab_index - 1
+                                    };
+                                    self.clear_selection();
+                                }
+                                if ui.button("Вкл▶").clicked() {
+                                    self.active_tab_index =
+                                        (self.active_tab_index + 1) % self.tabs.len();
+                                    self.clear_selection();
+                                }
+                            }
+
+                            for ch in ["/", "-", "|", "~"] {
+                                if ui.button(ch).clicked() {
+                                    self.push_virtual_text(ch, &ctx);
+                                }
+                            }
+
+                            if ui.selectable_label(self.android_extra_fn_row, "Fn").clicked() {
+                                self.android_extra_fn_row = !self.android_extra_fn_row;
+                            }
+                            if ui.button("⌨").clicked() {
+                                crate::android_toggle_soft_keyboard();
+                            }
+                            if ui.button("✕").clicked() {
+                                self.android_extra_keys_open = false;
+                                self.vmod_ctrl = false;
+                                self.vmod_alt = false;
+                                self.vmod_cmd = false;
+                                self.vmod_shift = false;
+                            }
+                        });
+                    });
+
+                if ime_pt > 1.0 {
+                    ui.add_space(ime_pt);
+                }
+            });
+    }
+// === END: [2026-12-04] Нижняя панель быстрых клавиш (Extra Keys Bar) для Android ===
 }
 
 // === START: [2026-11-30] Unit-тесты SplitNode (split_leaf и remove_leaf с переиндексацией) ===

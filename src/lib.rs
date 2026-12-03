@@ -501,6 +501,25 @@ pub fn android_toggle_soft_keyboard() {
     });
 }
 
+// === START: [2026-12-04] Получение высоты экранной клавиатуры Android (IME bottom inset) ===
+#[cfg(target_os = "android")]
+pub fn android_ime_bottom_inset_px() -> i32 {
+    use jni::{jni_sig, jni_str};
+    with_android_activity(|env, activity| {
+        let v = env
+            .call_method(
+                activity,
+                jni_str!("getImeBottomInsetPx"),
+                jni_sig!(() -> jint),
+                &[],
+            )?
+            .i()?;
+        Ok(v)
+    })
+    .unwrap_or(0)
+}
+// === END: [2026-12-04] Получение высоты экранной клавиатуры Android (IME bottom inset) ===
+
 #[cfg(target_os = "android")]
 pub fn android_show_notification(title: &str, body: &str) {
     use jni::{

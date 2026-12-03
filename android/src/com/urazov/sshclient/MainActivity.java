@@ -21,6 +21,7 @@ import android.os.Environment;
 import android.os.Looper;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
+import android.provider.Settings;
 import android.text.InputType;
 import android.util.Log;
 import android.view.InputDevice;
@@ -452,23 +453,86 @@ public class MainActivity extends NativeActivity {
         });
     }
 
+    // === START: [2026-12-04] Надёжное переключение экранной клавиатуры, проверка KeyMapper и высоты IME ===
+    private boolean isImeVisible() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            Window window = getWindow();
+            if (window != null) {
+                View decor = window.getDecorView();
+                if (decor != null) {
+                    WindowInsets root = decor.getRootWindowInsets();
+                    if (root != null) {
+                        return root.isVisible(WindowInsets.Type.ime());
+                    }
+                }
+            }
+        }
+        return softKeyboardShown;
+    }
+
+    public int getImeBottomInsetPx() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            Window window = getWindow();
+            if (window != null) {
+                View decor = window.getDecorView();
+                if (decor != null) {
+                    WindowInsets root = decor.getRootWindowInsets();
+                    if (root != null) {
+                        return root.getInsets(WindowInsets.Type.ime()).bottom;
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+
+    private boolean isNonVisualImeActive() {
+        try {
+            String ime = Settings.Secure.getString(getContentResolver(), Settings.Secure.DEFAULT_INPUT_METHOD);
+            return ime != null && ime.toLowerCase().contains("keymapper");
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
     public void toggleSoftKeyboard() {
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
                 try {
-                    InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+                    final InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
                     if (imm == null || imeBridgeView == null) {
                         return;
                     }
-                    if (!softKeyboardShown) {
-                        imeBridgeView.requestFocus();
-                        imm.restartInput(imeBridgeView);
-                        imm.showSoftInput(imeBridgeView, InputMethodManager.SHOW_FORCED);
-                        softKeyboardShown = true;
-                    } else {
+                    if (isImeVisible()) {
+                        if (Build.VERSION.SDK_INT >= 30) {
+                            WindowInsetsController c = getWindow().getInsetsController();
+                            if (c != null) {
+                                c.hide(WindowInsets.Type.ime());
+                            }
+                        }
                         imm.hideSoftInputFromWindow(imeBridgeView.getWindowToken(), 0);
                         softKeyboardShown = false;
+                    } else {
+                        if (isNonVisualImeActive()) {
+                            imm.showInputMethodPicker();
+                            return;
+                        }
+                        imeBridgeView.requestFocus();
+                        imeBridgeView.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                imm.restartInput(imeBridgeView);
+                                imm.showSoftInput(imeBridgeView, InputMethodManager.SHOW_IMPLICIT);
+                                if (Build.VERSION.SDK_INT >= 30) {
+                                    WindowInsetsController c = getWindow().getInsetsController();
+                                    if (c != null) {
+                                        c.show(WindowInsets.Type.ime());
+                                    }
+                                }
+                            }
+                        });
+                        softKeyboardShown = true;
                     }
                 } catch (Exception e) {
                     Log.e(TAG, "toggleSoftKeyboard failed", e);
@@ -476,6 +540,7 @@ public class MainActivity extends NativeActivity {
             }
         });
     }
+    // === END: [2026-12-04] Надёжное переключение экранной клавиатуры, проверка KeyMapper и высоты IME ===
 
     private void ensureNotificationChannel() {
         if (Build.VERSION.SDK_INT >= 26) {

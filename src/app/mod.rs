@@ -158,6 +158,22 @@ pub struct SshApp {
     pub touch_scroll_accum_y: f32,
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub touch_scroll_vel_y: f32,
+// === START: [2026-12-04] Состояние панели быстрых клавиш (Extra Keys) и залипающих модификаторов Android ===
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_extra_keys_open: bool,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub android_extra_fn_row: bool,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub vmod_ctrl: bool,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub vmod_alt: bool,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub vmod_cmd: bool,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub vmod_shift: bool,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub pending_virtual_events: Vec<egui::Event>,
+// === END: [2026-12-04] Состояние панели быстрых клавиш (Extra Keys) и залипающих модификаторов Android ===
 // === END: [2026-12-04] Аккумулятор и скорость тач-скролла для Android ===
 // === END: [2026-12-04] Абсолютные координаты выделения (abs_row: i64, col) и поля восстановления окна ===
 
@@ -279,6 +295,13 @@ impl SshApp {
             top_bar_bottom_y: 42.0,
             touch_scroll_accum_y: 0.0,
             touch_scroll_vel_y: 0.0,
+            android_extra_keys_open: false,
+            android_extra_fn_row: false,
+            vmod_ctrl: false,
+            vmod_alt: false,
+            vmod_cmd: false,
+            vmod_shift: false,
+            pending_virtual_events: Vec::new(),
             last_wake_count: macos_wake_count(),
             last_wall_time: SystemTime::now(),
             last_mono_time: Instant::now(),
@@ -1066,6 +1089,40 @@ impl eframe::App for SshApp {
                             modifiers: Modifiers::NONE,
                         });
                     } else {
+                        if (self.vmod_ctrl || self.vmod_alt || self.vmod_cmd)
+                            && txt.chars().count() == 1
+                        {
+                            if let Some(ch) = txt.chars().next() {
+                                if let Some(k) = hotkeys::ascii_char_to_key(ch) {
+                                    let mods = Modifiers {
+                                        ctrl: self.vmod_ctrl,
+                                        alt: self.vmod_alt,
+                                        mac_cmd: self.vmod_cmd,
+                                        command: self.vmod_cmd,
+                                        shift: self.vmod_shift || ch.is_ascii_uppercase(),
+                                    };
+                                    out.push(Event::Key {
+                                        key: k,
+                                        physical_key: Some(k),
+                                        pressed: true,
+                                        repeat: false,
+                                        modifiers: mods,
+                                    });
+                                    out.push(Event::Key {
+                                        key: k,
+                                        physical_key: Some(k),
+                                        pressed: false,
+                                        repeat: false,
+                                        modifiers: mods,
+                                    });
+                                    self.vmod_ctrl = false;
+                                    self.vmod_alt = false;
+                                    self.vmod_cmd = false;
+                                    self.vmod_shift = false;
+                                    continue;
+                                }
+                            }
+                        }
                         out.push(Event::Text(txt));
                     }
                 }
@@ -1139,6 +1196,11 @@ impl eframe::App for SshApp {
                     modifiers: mods,
                 });
             }
+        }
+
+        // 7. Виртуальные события от экранной панели быстрых клавиш (Extra Keys Bar)
+        if !self.pending_virtual_events.is_empty() {
+            out.append(&mut self.pending_virtual_events);
         }
 
         raw_input.events = out;
@@ -1347,6 +1409,9 @@ impl eframe::App for SshApp {
         }
 
         self.render_sftp_panel(ui);
+
+        #[cfg(target_os = "android")]
+        self.render_android_extra_keys_bar(ui, &palette);
 
         let font_size = self.profile_store.font_size;
         let mut sel_start = self.selection_start;
