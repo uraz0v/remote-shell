@@ -54,7 +54,47 @@ pub(super) struct PaneRenderCtx<'a> {
     pub rdp_prev_mods: &'a mut egui::Modifiers,
     pub rdp_pressed_keys: &'a mut HashSet<Key>,
 // === END: [2026-11-30] Поля отмены авто-реконнекта и нажатых клавиш RDP в PaneRenderCtx ===
+// === START: [2026-12-04] Поля аккумулятора и скорости тач-скролла в PaneRenderCtx ===
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub touch_scroll_accum_y: &'a mut f32,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub touch_scroll_vel_y: &'a mut f32,
+// === END: [2026-12-04] Поля аккумулятора и скорости тач-скролла в PaneRenderCtx ===
 }
+
+// === START: [2026-12-04] Адаптивное ускорение и пошаговый аккумулятор тач-скролла ===
+fn touch_scroll_gain(speed_pt_per_sec: f32) -> f32 {
+    let s = speed_pt_per_sec.abs();
+    if s <= 350.0 {
+        1.0
+    } else {
+        let extra = ((s - 350.0) / 700.0).clamp(0.0, 2.2);
+        1.0 + extra
+    }
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn apply_scrollback_accum(accum: &mut f32, line_h: f32, session: &mut Session) -> bool {
+    let lines = (*accum / line_h).trunc() as i32;
+    if lines == 0 {
+        return false;
+    }
+    *accum -= (lines as f32) * line_h;
+    if let Ok(mut parser) = session.terminal.parser.lock() {
+        if !parser.screen().alternate_screen() {
+            let cur_sb = parser.screen().scrollback();
+            let new_sb = if lines > 0 {
+                cur_sb.saturating_add(lines as usize)
+            } else {
+                cur_sb.saturating_sub((-lines) as usize)
+            };
+            parser.screen_mut().set_scrollback(new_sb);
+            return parser.screen().scrollback() == cur_sb;
+        }
+    }
+    false
+}
+// === END: [2026-12-04] Адаптивное ускорение и пошаговый аккумулятор тач-скролла ===
 
 pub(super) fn render_split_node(
     ui: &mut egui::Ui,
@@ -414,21 +454,17 @@ fn render_single_pane(
                     *rcx.sel_end = None;
                 }
                 *rcx.is_selecting = false;
+            } else if cfg!(target_os = "android") && response.drag_started_by(egui::PointerButton::Primary) {
+                *rcx.touch_scroll_vel_y = 0.0;
+                *rcx.touch_scroll_accum_y = 0.0;
             } else if cfg!(target_os = "android") && response.dragged_by(egui::PointerButton::Primary) {
-                let delta_y = ui.input(|i| i.pointer.delta().y);
-                if delta_y.abs() > 0.5 {
-                    if let Ok(mut parser) = session.terminal.parser.lock() {
-                        if !parser.screen().alternate_screen() {
-                            let cur_sb = parser.screen().scrollback();
-                            let lines_delta = ((delta_y.abs() / line_h).round() as usize).max(1);
-                            let new_sb = if delta_y > 0.0 {
-                                cur_sb.saturating_add(lines_delta)
-                            } else {
-                                cur_sb.saturating_sub(lines_delta)
-                            };
-                            parser.screen_mut().set_scrollback(new_sb);
-                        }
-                    }
+                let (delta_y, dt) = ui.input(|i| (i.pointer.delta().y, i.stable_dt.clamp(0.004, 0.05)));
+                if delta_y.abs() > 0.0 {
+                    let inst_vel = delta_y / dt;
+                    *rcx.touch_scroll_vel_y = *rcx.touch_scroll_vel_y * 0.55 + inst_vel * 0.45;
+                    let gain = touch_scroll_gain(*rcx.touch_scroll_vel_y);
+                    *rcx.touch_scroll_accum_y += delta_y * gain;
+                    apply_scrollback_accum(rcx.touch_scroll_accum_y, line_h, session);
                 }
             } else if response.drag_started_by(egui::PointerButton::Primary) {
                 let abs_r = session.terminal.viewport_row_to_abs(r);
@@ -446,7 +482,36 @@ fn render_single_pane(
         }
         if response.drag_stopped() {
             *rcx.is_selecting = false;
+            if cfg!(target_os = "android") {
+                if rcx.touch_scroll_vel_y.abs() < 260.0 {
+                    *rcx.touch_scroll_vel_y = 0.0;
+                } else {
+                    *rcx.touch_scroll_vel_y = rcx.touch_scroll_vel_y.clamp(-6500.0, 6500.0);
+                }
+            }
         }
+        // === START: [2026-12-04] Плавное инерционное докручивание (fling) после быстрого взмаха на Android ===
+        if cfg!(target_os = "android") && !rcx.modal_open {
+            if ui.input(|i| i.pointer.any_pressed()) && !response.dragged_by(egui::PointerButton::Primary) {
+                *rcx.touch_scroll_vel_y = 0.0;
+                *rcx.touch_scroll_accum_y = 0.0;
+            } else if !response.dragged_by(egui::PointerButton::Primary) && rcx.touch_scroll_vel_y.abs() >= 20.0 {
+                let dt = ui.input(|i| i.stable_dt.clamp(0.004, 0.05));
+                let step = *rcx.touch_scroll_vel_y * dt * touch_scroll_gain(*rcx.touch_scroll_vel_y).min(2.2);
+                *rcx.touch_scroll_accum_y += step;
+                if apply_scrollback_accum(rcx.touch_scroll_accum_y, line_h, session) {
+                    *rcx.touch_scroll_vel_y = 0.0;
+                } else {
+                    *rcx.touch_scroll_vel_y *= (-dt * 4.2).exp();
+                }
+                if rcx.touch_scroll_vel_y.abs() < 20.0 {
+                    *rcx.touch_scroll_vel_y = 0.0;
+                } else {
+                    rcx.ctx.request_repaint();
+                }
+            }
+        }
+        // === END: [2026-12-04] Плавное инерционное докручивание (fling) после быстрого взмаха на Android ===
     }
 // === END: [2026-11-30] Выделение слова по двойному клику и логической строки по тройному клику ===
 
@@ -1214,4 +1279,19 @@ fn render_single_pane(
         painter.rect_filled(thumb_rect, 3.0, thumb_col);
     }
 }
+
+// === START: [2026-12-04] Unit-тест адаптивного ускорения тач-скролла ===
+#[cfg(test)]
+mod tests {
+    use super::touch_scroll_gain;
+
+    #[test]
+    fn touch_scroll_gain_is_exact_when_slow_and_accelerates_when_fast() {
+        assert!((touch_scroll_gain(0.0) - 1.0).abs() < f32::EPSILON);
+        assert!((touch_scroll_gain(300.0) - 1.0).abs() < f32::EPSILON);
+        assert!((touch_scroll_gain(1050.0) - 2.0).abs() < 0.01);
+        assert!(touch_scroll_gain(5000.0) <= 3.21);
+    }
+}
+// === END: [2026-12-04] Unit-тест адаптивного ускорения тач-скролла ===
 // === END: [2026-11-30] Модуль рендера SplitNode и терминальных панелей (выделен из app.rs) ===

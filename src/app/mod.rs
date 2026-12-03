@@ -153,6 +153,12 @@ pub struct SshApp {
     pub startup_time: Instant,
     pub restored_initial_window: bool,
     pub top_bar_bottom_y: f32,
+// === START: [2026-12-04] Аккумулятор и скорость тач-скролла для Android ===
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub touch_scroll_accum_y: f32,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub touch_scroll_vel_y: f32,
+// === END: [2026-12-04] Аккумулятор и скорость тач-скролла для Android ===
 // === END: [2026-12-04] Абсолютные координаты выделения (abs_row: i64, col) и поля восстановления окна ===
 
 // === START: [2026-11-30] Отслеживание пробуждения macOS и нажатых клавиш RDP ===
@@ -271,6 +277,8 @@ impl SshApp {
             startup_time: Instant::now(),
             restored_initial_window: false,
             top_bar_bottom_y: 42.0,
+            touch_scroll_accum_y: 0.0,
+            touch_scroll_vel_y: 0.0,
             last_wake_count: macos_wake_count(),
             last_wall_time: SystemTime::now(),
             last_mono_time: Instant::now(),
@@ -675,6 +683,8 @@ impl SshApp {
         self.selection_start = None;
         self.selection_end = None;
         self.is_selecting = false;
+        self.touch_scroll_accum_y = 0.0;
+        self.touch_scroll_vel_y = 0.0;
     }
 
     pub(super) fn copy_selection_to_clipboard(&self, ctx: &egui::Context) {
@@ -1411,6 +1421,8 @@ impl eframe::App for SshApp {
                     rdp_fullscreen: &mut self.rdp_fullscreen,
                     rdp_prev_mods: &mut self.rdp_prev_mods,
                     rdp_pressed_keys: &mut self.rdp_pressed_keys,
+                    touch_scroll_accum_y: &mut self.touch_scroll_accum_y,
+                    touch_scroll_vel_y: &mut self.touch_scroll_vel_y,
                 };
 
                 render_split_node(
