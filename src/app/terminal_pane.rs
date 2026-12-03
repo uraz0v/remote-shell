@@ -31,8 +31,10 @@ pub(super) struct PaneRenderCtx<'a> {
     pub hotkeys: &'a HotkeySettings,
     pub total_tabs: usize,
 // === END: [2026-11-30] Передача настроенных хоткеев и числа вкладок в RDP-панель ===
-    pub sel_start: &'a mut Option<(usize, usize)>,
-    pub sel_end: &'a mut Option<(usize, usize)>,
+// === START: [2026-12-04] Абсолютные координаты выделения в PaneRenderCtx ===
+    pub sel_start: &'a mut Option<(i64, usize)>,
+    pub sel_end: &'a mut Option<(i64, usize)>,
+// === END: [2026-12-04] Абсолютные координаты выделения в PaneRenderCtx ===
     pub is_selecting: &'a mut bool,
     pub focus_pane: &'a mut Option<usize>,
     pub close_pane_idx: &'a mut Option<usize>,
@@ -429,11 +431,13 @@ fn render_single_pane(
                     }
                 }
             } else if response.drag_started_by(egui::PointerButton::Primary) {
-                *rcx.sel_start = Some((r, c));
-                *rcx.sel_end = Some((r, c));
+                let abs_r = session.terminal.viewport_row_to_abs(r);
+                *rcx.sel_start = Some((abs_r, c));
+                *rcx.sel_end = Some((abs_r, c));
                 *rcx.is_selecting = true;
             } else if response.dragged_by(egui::PointerButton::Primary) && *rcx.is_selecting {
-                *rcx.sel_end = Some((r, c));
+                let abs_r = session.terminal.viewport_row_to_abs(r);
+                *rcx.sel_end = Some((abs_r, c));
             } else if response.clicked() {
                 *rcx.sel_start = None;
                 *rcx.sel_end = None;
@@ -805,6 +809,9 @@ fn render_single_pane(
     let palette = rcx.palette;
     let painter = ui.painter_at(term_rect);
     let mut sb_info: Option<(usize, usize)> = None;
+// === START: [2026-12-04] Расчёт абсолютного номера строки при отрисовке выделения ===
+    let total_scrolled = session.terminal.total_scrolled() as i64;
+// === END: [2026-12-04] Расчёт абсолютного номера строки при отрисовке выделения ===
     if let Ok(mut parser) = session.terminal.parser.lock() {
         let is_alt_screen = parser.screen().alternate_screen();
         let scrollback_offset = parser.screen().scrollback();
@@ -871,6 +878,7 @@ fn render_single_pane(
 // === END: [2026-11-30] Подготовка меток времени и отслеживание наведённой строки ===
 
         for r in 0..rows as usize {
+            let abs_r = total_scrolled + (r as i64) - (scrollback_offset as i64);
             let y = term_rect.min.y + (r as f32) * line_h;
             let y_min = y.floor();
             let y_max = (y + line_h).ceil();
@@ -883,7 +891,7 @@ fn render_single_pane(
                     let is_cursor =
                         is_active && !hide_cursor && r == cur_row as usize && c == cur_col as usize;
                     let is_selected = if let Some((s, e)) = sel_range {
-                        (r, c) >= s && (r, c) <= e
+                        (abs_r, c) >= s && (abs_r, c) <= e
                     } else {
                         false
                     };

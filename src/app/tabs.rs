@@ -642,18 +642,8 @@ impl SshApp {
                             }
                         }
 
-                        if ui.button("A+").on_hover_text("Увеличить шрифт").clicked() {
-                            self.profile_store.font_size = (self.profile_store.font_size + 1.0).min(28.0);
-                            self.save_config_now();
-                        }
-                        ui.label(
-                            RichText::new(format!("{:.0}px", self.profile_store.font_size))
-                                .color(Color32::from_rgb(180, 190, 205)),
-                        );
-                        if ui.button("A-").on_hover_text("Уменьшить шрифт").clicked() {
-                            self.profile_store.font_size = (self.profile_store.font_size - 1.0).max(10.0);
-                            self.save_config_now();
-                        }
+                        // === START: [2026-12-04] Настройка размера шрифта убрана с верхней панели (остаётся в Настройках) ===
+                        // === END: [2026-12-04] Настройка размера шрифта убрана с верхней панели (остаётся в Настройках) ===
 
                         ui.separator();
 

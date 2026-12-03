@@ -68,6 +68,9 @@ public class MainActivity extends NativeActivity {
     private static native void nativeOnEscapeKey();
     private static native void nativeOnImeCommitText(String text);
     private static native void nativeOnImeBackspace(int count);
+    // === START: [2026-12-04] JNI-мост для навигационных и функциональных клавиш (Home/End/PageUp/PageDown и др.) ===
+    private static native void nativeOnSpecialKey(int keyCode, boolean shift);
+    // === END: [2026-12-04] JNI-мост для навигационных и функциональных клавиш (Home/End/PageUp/PageDown и др.) ===
 
     private class TerminalInputConnection extends BaseInputConnection {
         private String lastComposing = "";
@@ -148,28 +151,42 @@ public class MainActivity extends NativeActivity {
 
         @Override
         public boolean sendKeyEvent(KeyEvent event) {
-            if (event != null && event.getAction() == KeyEvent.ACTION_DOWN) {
+            if (event != null) {
                 int code = event.getKeyCode();
-                if (code == KeyEvent.KEYCODE_DEL) {
-                    lastComposing = "";
-                    try {
-                        nativeOnImeBackspace(1);
-                    } catch (UnsatisfiedLinkError ignored) {
+                // === START: [2026-12-04] Перехват Home/End/PageUp/PageDown и спецклавиш от KeyMapper/IME ===
+                int mapped = mapSpecialKeyCode(event);
+                if (mapped != 0 || isImeSpecialKey(code)) {
+                    if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                        lastComposing = "";
+                        try {
+                            nativeOnSpecialKey(mapped != 0 ? mapped : code, event.isShiftPressed());
+                        } catch (UnsatisfiedLinkError ignored) {
+                        }
                     }
                     return true;
                 }
-                if (code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_NUMPAD_ENTER) {
-                    lastComposing = "";
-                    try {
-                        nativeOnImeCommitText("\n");
-                    } catch (UnsatisfiedLinkError ignored) {
+                // === END: [2026-12-04] Перехват Home/End/PageUp/PageDown и спецклавиш от KeyMapper/IME ===
+                if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                    if (code == KeyEvent.KEYCODE_DEL) {
+                        lastComposing = "";
+                        try {
+                            nativeOnImeBackspace(1);
+                        } catch (UnsatisfiedLinkError ignored) {
+                        }
+                        return true;
                     }
-                    return true;
-                }
-            } else if (event != null && event.getAction() == KeyEvent.ACTION_UP) {
-                int code = event.getKeyCode();
-                if (code == KeyEvent.KEYCODE_DEL || code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_NUMPAD_ENTER) {
-                    return true;
+                    if (code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_NUMPAD_ENTER) {
+                        lastComposing = "";
+                        try {
+                            nativeOnImeCommitText("\n");
+                        } catch (UnsatisfiedLinkError ignored) {
+                        }
+                        return true;
+                    }
+                } else if (event.getAction() == KeyEvent.ACTION_UP) {
+                    if (code == KeyEvent.KEYCODE_DEL || code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_NUMPAD_ENTER) {
+                        return true;
+                    }
                 }
             }
             return super.sendKeyEvent(event);
@@ -226,11 +243,54 @@ public class MainActivity extends NativeActivity {
         }
     }
 
+    // === START: [2026-12-04] Маппинг Meta+стрелки и навигационных клавиш (Home/End/PageUp/PageDown) ===
+    private int mapSpecialKeyCode(KeyEvent event) {
+        if (event == null) {
+            return 0;
+        }
+        int code = event.getKeyCode();
+        if (event.isMetaPressed() && !event.isCtrlPressed() && !event.isAltPressed()) {
+            if (code == KeyEvent.KEYCODE_DPAD_UP) return KeyEvent.KEYCODE_PAGE_UP;
+            if (code == KeyEvent.KEYCODE_DPAD_DOWN) return KeyEvent.KEYCODE_PAGE_DOWN;
+            if (code == KeyEvent.KEYCODE_DPAD_LEFT) return KeyEvent.KEYCODE_MOVE_HOME;
+            if (code == KeyEvent.KEYCODE_DPAD_RIGHT) return KeyEvent.KEYCODE_MOVE_END;
+        }
+        if (code == KeyEvent.KEYCODE_MOVE_HOME
+                || code == KeyEvent.KEYCODE_MOVE_END
+                || code == KeyEvent.KEYCODE_PAGE_UP
+                || code == KeyEvent.KEYCODE_PAGE_DOWN) {
+            return code;
+        }
+        return 0;
+    }
+
+    private boolean isImeSpecialKey(int code) {
+        return code == KeyEvent.KEYCODE_MOVE_HOME
+                || code == KeyEvent.KEYCODE_MOVE_END
+                || code == KeyEvent.KEYCODE_PAGE_UP
+                || code == KeyEvent.KEYCODE_PAGE_DOWN
+                || code == KeyEvent.KEYCODE_FORWARD_DEL
+                || code == KeyEvent.KEYCODE_INSERT
+                || code == KeyEvent.KEYCODE_TAB
+                || code == KeyEvent.KEYCODE_ESCAPE
+                || code == KeyEvent.KEYCODE_DPAD_UP
+                || code == KeyEvent.KEYCODE_DPAD_DOWN
+                || code == KeyEvent.KEYCODE_DPAD_LEFT
+                || code == KeyEvent.KEYCODE_DPAD_RIGHT
+                || (code >= KeyEvent.KEYCODE_F1 && code <= KeyEvent.KEYCODE_F12);
+    }
+    // === END: [2026-12-04] Маппинг Meta+стрелки и навигационных клавиш (Home/End/PageUp/PageDown) ===
+
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) {
             applyStatusBarVisibility(this.hideStatusBar);
+            // === START: [2026-12-04] Фокус на imeBridgeView для активного InputConnection (KeyMapper) без показа клавиатуры ===
+            if (imeBridgeView != null && !imeBridgeView.hasFocus()) {
+                imeBridgeView.requestFocus();
+            }
+            // === END: [2026-12-04] Фокус на imeBridgeView для активного InputConnection (KeyMapper) без показа клавиатуры ===
         }
     }
 
@@ -250,6 +310,18 @@ public class MainActivity extends NativeActivity {
             }
             return true;
         }
+        // === START: [2026-12-04] Перехват Command+стрелки и Home/End/PageUp/PageDown до системной обработки ===
+        int navCode = mapSpecialKeyCode(event);
+        if (navCode != 0) {
+            if (isDown) {
+                try {
+                    nativeOnSpecialKey(navCode, event.isShiftPressed());
+                } catch (UnsatisfiedLinkError ignored) {
+                }
+            }
+            return true;
+        }
+        // === END: [2026-12-04] Перехват Command+стрелки и Home/End/PageUp/PageDown до системной обработки ===
         return super.dispatchKeyEvent(event);
     }
 

@@ -187,13 +187,18 @@ pub fn run_desktop() -> Result<(), eframe::Error> {
         urazov_register_wake_observer();
     }
 
-    let viewport = eframe::egui::ViewportBuilder::default()
+// === START: [2026-12-04] Восстановление fullscreen/maximized/размера и отключение встроенного persist_window ===
+    let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_position(Pos2::new(ws.x, ws.y))
         .with_inner_size(Vec2::new(ws.width, ws.height))
         .with_min_inner_size(Vec2::new(600.0, 400.0))
-        .with_maximized(ws.maximized)
         .with_icon(Arc::new(icon))
         .with_title("Urazov SSH");
+    if ws.fullscreen {
+        viewport = viewport.with_fullscreen(true);
+    } else {
+        viewport = viewport.with_maximized(ws.maximized);
+    }
 
     #[cfg(target_os = "macos")]
     let native_options = {
@@ -215,6 +220,7 @@ pub fn run_desktop() -> Result<(), eframe::Error> {
 
         eframe::NativeOptions {
             viewport,
+            persist_window: false,
             wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
                 surface: eframe::egui_wgpu::SurfaceConfig {
                     present_mode: eframe::wgpu::PresentMode::AutoVsync,
@@ -230,8 +236,10 @@ pub fn run_desktop() -> Result<(), eframe::Error> {
     #[cfg(not(target_os = "macos"))]
     let native_options = eframe::NativeOptions {
         viewport,
+        persist_window: false,
         ..Default::default()
     };
+// === END: [2026-12-04] Восстановление fullscreen/maximized/размера и отключение встроенного persist_window ===
 
     eframe::run_native(
         "Urazov SSH",
@@ -272,6 +280,41 @@ pub enum AndroidImeEvent {
 static ANDROID_IME_EVENTS: std::sync::Mutex<Vec<AndroidImeEvent>> =
     std::sync::Mutex::new(Vec::new());
 // === END: [2026-12-01] Очередь SFTP-загрузок и событий IME экранной клавиатуры Android ===
+
+// === START: [2026-12-04] Очередь спецклавиш Android (Home/End/PageUp/PageDown и др. из JNI) ===
+#[cfg(target_os = "android")]
+#[derive(Debug, Clone, Copy)]
+pub struct AndroidSpecialKeyEvent {
+    pub key_code: i32,
+    pub shift: bool,
+}
+
+#[cfg(target_os = "android")]
+static ANDROID_SPECIAL_KEYS: std::sync::Mutex<Vec<AndroidSpecialKeyEvent>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_urazov_sshclient_MainActivity_nativeOnSpecialKey<'caller>(
+    _unowned_env: jni::EnvUnowned<'caller>,
+    _class: jni::objects::JClass<'caller>,
+    key_code: jni::sys::jint,
+    shift: jni::sys::jboolean,
+) {
+    if let Ok(mut guard) = ANDROID_SPECIAL_KEYS.lock() {
+        guard.push(AndroidSpecialKeyEvent { key_code, shift });
+    }
+    wake_android_ui();
+}
+
+#[cfg(target_os = "android")]
+pub fn take_android_special_keys() -> Vec<AndroidSpecialKeyEvent> {
+    ANDROID_SPECIAL_KEYS
+        .lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default()
+}
+// === END: [2026-12-04] Очередь спецклавиш Android (Home/End/PageUp/PageDown и др. из JNI) ===
 
 #[cfg(target_os = "android")]
 fn wake_android_ui() {

@@ -26,7 +26,7 @@
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode"
             android:exported="true"
             android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"
-            android:windowSoftInputMode="adjustResize">
+            android:windowSoftInputMode="stateAlwaysHidden|adjustResize">
     <!-- === END: [2026-12-01] targetSdkVersion 34 без принудительного edge-to-edge, hardwareAccelerated и тема Fullscreen === -->
             <meta-data
                 android:name="android.app.lib_name"

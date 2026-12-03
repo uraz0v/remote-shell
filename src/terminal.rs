@@ -1295,12 +1295,30 @@ impl SharedTerminal {
 // === END: [2026-11-27] Склейка перенесённых строк (row_wrapped) в get_recent_lines ===
 // === END: [2026-11-27] Реализация Reflow при изменении ширины и сохранения истории экрана ===
 
+// === START: [2026-12-04] Привязка выделения к абсолютным строкам (total_scrolled) ===
+    pub fn total_scrolled(&self) -> u64 {
+        self.timestamps.lock().map(|t| t.total_scrolled).unwrap_or(0)
+    }
+
+    pub fn viewport_row_to_abs(&self, row: usize) -> i64 {
+        let total = self.total_scrolled() as i64;
+        let sb = self
+            .parser
+            .lock()
+            .map(|p| p.screen().scrollback())
+            .unwrap_or(0) as i64;
+        total + (row as i64) - sb
+    }
+// === END: [2026-12-04] Привязка выделения к абсолютным строкам (total_scrolled) ===
+
 // === START: [2026-11-30] Выделение слова по двойному клику, логической строки по тройному и склейка row_wrapped при копировании ===
-    pub fn word_range_at(&self, row: usize, col: usize) -> Option<((usize, usize), (usize, usize))> {
+    pub fn word_range_at(&self, row: usize, col: usize) -> Option<((i64, usize), (i64, usize))> {
+        let total_scrolled = self.total_scrolled() as i64;
         let Ok(parser) = self.parser.lock() else {
             return None;
         };
         let screen = parser.screen();
+        let base_abs = total_scrolled - (screen.scrollback() as i64);
         let (rows_nz, cols_nz) = screen.size();
         let (rows, cols) = (rows_nz.get() as usize, cols_nz.get() as usize);
         if row >= rows || col >= cols {
@@ -1370,14 +1388,19 @@ impl SharedTerminal {
                 end.1 += 1;
             }
         }
-        Some((start, end))
+        Some((
+            (base_abs + start.0 as i64, start.1),
+            (base_abs + end.0 as i64, end.1),
+        ))
     }
 
-    pub fn logical_line_range_at(&self, row: usize) -> Option<((usize, usize), (usize, usize))> {
+    pub fn logical_line_range_at(&self, row: usize) -> Option<((i64, usize), (i64, usize))> {
+        let total_scrolled = self.total_scrolled() as i64;
         let Ok(parser) = self.parser.lock() else {
             return None;
         };
         let screen = parser.screen();
+        let base_abs = total_scrolled - (screen.scrollback() as i64);
         let (rows_nz, cols_nz) = screen.size();
         let (rows, cols) = (rows_nz.get() as usize, cols_nz.get() as usize);
         if row >= rows || cols == 0 {
@@ -1403,7 +1426,10 @@ impl SharedTerminal {
                         } else {
                             c
                         };
-                        return Some(((start_r, 0), (r, end_c)));
+                        return Some((
+                            (base_abs + start_r as i64, 0),
+                            (base_abs + r as i64, end_c),
+                        ));
                     }
                 }
             }
@@ -1411,53 +1437,93 @@ impl SharedTerminal {
         None
     }
 
-    pub fn get_selected_text(&self, start: (usize, usize), end: (usize, usize)) -> String {
-        let Ok(parser) = self.parser.lock() else {
+// === START: [2026-12-04] Копирование выделения по абсолютным номерам строк (с учётом scrollback) ===
+    pub fn get_selected_text(&self, start: (i64, usize), end: (i64, usize)) -> String {
+        let total_scrolled = self.total_scrolled() as i64;
+        let Ok(mut parser) = self.parser.lock() else {
             return String::new();
         };
-        let screen = parser.screen();
-        let (rows_nz, cols_nz) = screen.size();
-        let (rows, cols) = (rows_nz.get(), cols_nz.get());
+        let saved_sb = parser.screen().scrollback();
+        let is_alt = parser.screen().alternate_screen();
+        let (rows_nz, cols_nz) = parser.screen().size();
+        let (rows, cols) = (rows_nz.get() as usize, cols_nz.get() as usize);
+        if rows == 0 || cols == 0 {
+            return String::new();
+        }
+
+        let max_sb = if is_alt {
+            0
+        } else {
+            parser.screen_mut().set_scrollback(usize::MAX);
+            let m = parser.screen().scrollback();
+            parser.screen_mut().set_scrollback(saved_sb);
+            m
+        };
+        let min_abs = total_scrolled - (max_sb as i64);
+        let max_abs = total_scrolled + (rows as i64) - 1;
 
         let (s_pos, e_pos) = if start <= end { (start, end) } else { (end, start) };
+        let from_abs = s_pos.0.max(min_abs);
+        let to_abs = e_pos.0.min(max_abs);
+        if from_abs > to_abs {
+            return String::new();
+        }
+
+        let mut cur_sb = saved_sb;
         let mut out = String::new();
 
-        for r in s_pos.0..=e_pos.0.min(rows as usize - 1) {
-            let col_start = if r == s_pos.0 { s_pos.1 } else { 0 };
-            let col_end = if r == e_pos.0 {
-                e_pos.1.min(cols as usize - 1)
+        for abs_r in from_abs..=to_abs {
+            let (needed_sb, vis_r) = if abs_r >= total_scrolled {
+                (0usize, (abs_r - total_scrolled) as usize)
             } else {
-                cols as usize - 1
+                ((total_scrolled - abs_r) as usize, 0usize)
+            };
+            if cur_sb != needed_sb {
+                parser.screen_mut().set_scrollback(needed_sb);
+                cur_sb = needed_sb;
+            }
+            let screen = parser.screen();
+            let col_start = if abs_r == s_pos.0 {
+                s_pos.1.min(cols - 1)
+            } else {
+                0
+            };
+            let col_end = if abs_r == e_pos.0 {
+                e_pos.1.min(cols - 1)
+            } else {
+                cols - 1
             };
 
             let mut line_str = String::new();
             for c in col_start..=col_end {
-                if let Some(cell) = screen.cell(r as u16, c as u16) {
+                if let Some(cell) = screen.cell(vis_r as u16, c as u16) {
                     if cell.is_wide_continuation() {
                         continue;
                     }
-// === START: [2026-11-30] Zero-alloc на пустых ячейках в get_selected_text ===
                     if cell.has_contents() {
                         line_str.push_str(cell.contents());
                     } else {
                         line_str.push(' ');
                     }
-// === END: [2026-11-30] Zero-alloc на пустых ячейках в get_selected_text ===
                 }
             }
             let is_wrapped =
-                screen.row_wrapped(r as u16) && r < e_pos.0 && col_end == cols as usize - 1;
+                screen.row_wrapped(vis_r as u16) && abs_r < e_pos.0 && col_end == cols - 1;
             if is_wrapped {
                 out.push_str(&line_str);
             } else {
                 out.push_str(line_str.trim_end());
-                if r < e_pos.0 {
+                if abs_r < e_pos.0 {
                     out.push('\n');
                 }
             }
         }
+        if cur_sb != saved_sb {
+            parser.screen_mut().set_scrollback(saved_sb);
+        }
         out
     }
+// === END: [2026-12-04] Копирование выделения по абсолютным номерам строк (с учётом scrollback) ===
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2386,6 +2452,20 @@ mod tests {
         assert_eq!(select_at_substr("Complete!"), "Complete");
     }
 // === END: [2026-11-30] Unit-тест обрезки хвостовых '.' и ':' при сохранении IP, IPv6, '..' и '.env' ===
+// === START: [2026-12-04] Тест привязки выделения к абсолютным строкам при скролле и новом выводе ===
+    #[test]
+    fn selection_stays_anchored_across_scrollback_and_new_output() {
+        let term = SharedTerminal::new(40, 5);
+        term.write_bytes(b"first_target_token\r\nline2\r\nline3\r\n");
+
+        let (s, e) = term.word_range_at(0, 2).expect("word must exist");
+        assert_eq!(term.get_selected_text(s, e), "first_target_token");
+
+        // Добавляем новые строки, чтобы первая строка ушла в scrollback
+        term.write_bytes(b"line4\r\nline5\r\nline6\r\nline7\r\n");
+        assert_eq!(term.get_selected_text(s, e), "first_target_token");
+    }
+// === END: [2026-12-04] Тест привязки выделения к абсолютным строкам при скролле и новом выводе ===
 // === END: [2026-11-30] Unit-тесты выделения слова по двойному клику, строки по тройному и склейки row_wrapped ===
 }
 // === END: [2026-11-30] Unit-тесты подсветки, прогресса и безопасной обрезки raw_history ===

@@ -254,6 +254,10 @@ pub struct WindowState {
     pub width: f32,
     pub height: f32,
     pub maximized: bool,
+// === START: [2026-12-04] Сохранение нативного полноэкранного режима (fullscreen) ===
+    #[serde(default)]
+    pub fullscreen: bool,
+// === END: [2026-12-04] Сохранение нативного полноэкранного режима (fullscreen) ===
 }
 
 impl Default for WindowState {
@@ -264,6 +268,7 @@ impl Default for WindowState {
             width: 1180.0,
             height: 760.0,
             maximized: false,
+            fullscreen: false,
         }
     }
 }

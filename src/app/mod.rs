@@ -145,10 +145,14 @@ pub struct SshApp {
     pub sftp_panel_gen: u64,
     pub sftp_last_sig: (String, usize),
 
-    // Выделение текста мышью в терминале: (row, col)
-    pub selection_start: Option<(usize, usize)>,
-    pub selection_end: Option<(usize, usize)>,
+// === START: [2026-12-04] Абсолютные координаты выделения (abs_row: i64, col) и поля восстановления окна ===
+    // Выделение текста мышью в терминале: (abs_row, col)
+    pub selection_start: Option<(i64, usize)>,
+    pub selection_end: Option<(i64, usize)>,
     pub is_selecting: bool,
+    pub startup_time: Instant,
+    pub restored_initial_window: bool,
+// === END: [2026-12-04] Абсолютные координаты выделения (abs_row: i64, col) и поля восстановления окна ===
 
 // === START: [2026-11-30] Отслеживание пробуждения macOS и нажатых клавиш RDP ===
     pub last_wake_count: u64,
@@ -263,6 +267,8 @@ impl SshApp {
             selection_start: None,
             selection_end: None,
             is_selecting: false,
+            startup_time: Instant::now(),
+            restored_initial_window: false,
             last_wake_count: macos_wake_count(),
             last_wall_time: SystemTime::now(),
             last_mono_time: Instant::now(),
@@ -491,11 +497,51 @@ impl SshApp {
         ctx.set_global_style(style);
     }
 
+// === START: [2026-12-04] Точное восстановление и сохранение размера, позиции, maximized и fullscreen окна macOS ===
     fn sync_window_state(&mut self, ctx: &egui::Context) {
-        let (outer_rect, inner_rect, maximized, monitor_size) = ctx.input(|i| {
-            let vp = i.viewport();
-            (vp.outer_rect, vp.inner_rect, vp.maximized.unwrap_or(false), vp.monitor_size)
-        });
+        #[cfg(not(target_os = "android"))]
+        {
+            if !self.restored_initial_window {
+                self.restored_initial_window = true;
+                let ws = self.profile_store.window_state.sanitized();
+                let zoom = ctx.zoom_factor().max(0.5);
+                if ws.fullscreen {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+                } else if ws.maximized {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+                } else {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
+                        ws.width / zoom,
+                        ws.height / zoom,
+                    )));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(Pos2::new(
+                        ws.x / zoom,
+                        ws.y / zoom,
+                    )));
+                }
+                return;
+            }
+            let grace_ms = if self.profile_store.window_state.fullscreen {
+                1500
+            } else {
+                700
+            };
+            if self.startup_time.elapsed() < Duration::from_millis(grace_ms) {
+                return;
+            }
+        }
+
+        let (outer_rect, inner_rect, maximized_opt, fullscreen_opt, monitor_size) =
+            ctx.input(|i| {
+                let vp = i.viewport();
+                (
+                    vp.outer_rect,
+                    vp.inner_rect,
+                    vp.maximized,
+                    vp.fullscreen,
+                    vp.monitor_size,
+                )
+            });
 
         if !self.checked_monitor_bounds {
             if let (Some(mon), Some(rect)) = (monitor_size, outer_rect) {
@@ -517,26 +563,50 @@ impl SshApp {
         }
 
         let mut changed = false;
-        if self.profile_store.window_state.maximized != maximized {
-            self.profile_store.window_state.maximized = maximized;
-            changed = true;
+        if !self.rdp_fullscreen {
+            if let Some(fs) = fullscreen_opt {
+                if self.profile_store.window_state.fullscreen != fs {
+                    self.profile_store.window_state.fullscreen = fs;
+                    changed = true;
+                }
+            }
         }
-        if !maximized {
+        let is_fullscreen = self.profile_store.window_state.fullscreen || self.rdp_fullscreen;
+        if !is_fullscreen {
+            if let Some(max) = maximized_opt {
+                if self.profile_store.window_state.maximized != max {
+                    self.profile_store.window_state.maximized = max;
+                    changed = true;
+                }
+            }
+        }
+        let is_maximized = self.profile_store.window_state.maximized;
+
+        if !is_fullscreen && !is_maximized {
+            let zoom = ctx.zoom_factor().max(0.5);
             if let Some(rect) = outer_rect {
-                if (self.profile_store.window_state.x - rect.min.x).abs() > 2.0
-                    || (self.profile_store.window_state.y - rect.min.y).abs() > 2.0
+                let x = rect.min.x * zoom;
+                let y = rect.min.y * zoom;
+                if x.is_finite()
+                    && y.is_finite()
+                    && ((self.profile_store.window_state.x - x).abs() > 2.0
+                        || (self.profile_store.window_state.y - y).abs() > 2.0)
                 {
-                    self.profile_store.window_state.x = rect.min.x;
-                    self.profile_store.window_state.y = rect.min.y;
+                    self.profile_store.window_state.x = x;
+                    self.profile_store.window_state.y = y;
                     changed = true;
                 }
             }
             if let Some(rect) = inner_rect {
-                if (self.profile_store.window_state.width - rect.width()).abs() > 2.0
-                    || (self.profile_store.window_state.height - rect.height()).abs() > 2.0
+                let w = rect.width() * zoom;
+                let h = rect.height() * zoom;
+                if w >= 300.0
+                    && h >= 300.0
+                    && ((self.profile_store.window_state.width - w).abs() > 2.0
+                        || (self.profile_store.window_state.height - h).abs() > 2.0)
                 {
-                    self.profile_store.window_state.width = rect.width();
-                    self.profile_store.window_state.height = rect.height();
+                    self.profile_store.window_state.width = w;
+                    self.profile_store.window_state.height = h;
                     changed = true;
                 }
             }
@@ -546,6 +616,7 @@ impl SshApp {
             self.mark_config_dirty();
         }
     }
+// === END: [2026-12-04] Точное восстановление и сохранение размера, позиции, maximized и fullscreen окна macOS ===
 
     pub(super) fn open_local_tab(&mut self) {
         if let Ok(mut s) = Session::new_local(120, 36) {
@@ -975,6 +1046,57 @@ impl eframe::App for SshApp {
                         });
                     }
                 }
+            }
+        }
+
+        // 6. Спецклавиши из JNI (Home/End/PageUp/PageDown от KeyMapper/dispatchKeyEvent)
+        for sk in crate::take_android_special_keys() {
+            let mapped = match sk.key_code {
+                122 => Some(Key::Home),
+                123 => Some(Key::End),
+                92 => Some(Key::PageUp),
+                93 => Some(Key::PageDown),
+                112 => Some(Key::Delete),
+                124 => Some(Key::Insert),
+                61 => Some(Key::Tab),
+                111 => Some(Key::Escape),
+                19 => Some(Key::ArrowUp),
+                20 => Some(Key::ArrowDown),
+                21 => Some(Key::ArrowLeft),
+                22 => Some(Key::ArrowRight),
+                131 => Some(Key::F1),
+                132 => Some(Key::F2),
+                133 => Some(Key::F3),
+                134 => Some(Key::F4),
+                135 => Some(Key::F5),
+                136 => Some(Key::F6),
+                137 => Some(Key::F7),
+                138 => Some(Key::F8),
+                139 => Some(Key::F9),
+                140 => Some(Key::F10),
+                141 => Some(Key::F11),
+                142 => Some(Key::F12),
+                _ => None,
+            };
+            if let Some(k) = mapped {
+                let mods = Modifiers {
+                    shift: sk.shift,
+                    ..Modifiers::NONE
+                };
+                out.push(Event::Key {
+                    key: k,
+                    physical_key: Some(k),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: mods,
+                });
+                out.push(Event::Key {
+                    key: k,
+                    physical_key: Some(k),
+                    pressed: false,
+                    repeat: false,
+                    modifiers: mods,
+                });
             }
         }
 
