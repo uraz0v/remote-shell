@@ -66,6 +66,7 @@ public class MainActivity extends NativeActivity {
     private volatile boolean softKeyboardShown = false;
     private volatile int cachedImeBottomPx = 0;
     private volatile boolean cachedShowExtraKeys = false;
+    private volatile boolean wasHardwareKeyboardAttached = false;
     private final AtomicInteger notifIdCounter = new AtomicInteger(100);
     private ImeBridgeView imeBridgeView;
     // === START: [2026-12-04] Слушатель изменения системной раскладки аппаратной клавиатуры ===
@@ -241,6 +242,7 @@ public class MainActivity extends NativeActivity {
         super.onCreate(savedInstanceState);
         imeBridgeView = new ImeBridgeView(this);
         addContentView(imeBridgeView, new ViewGroup.LayoutParams(1, 1));
+        wasHardwareKeyboardAttached = isHardwareKeyboardAttached();
         updateImeBridgeForHardwareKeyboard();
         ensureNotificationChannel();
         // === START: [2026-12-04] Подписка на InputDeviceListener для синхронизации раскладки EN/RU ===
@@ -482,16 +484,49 @@ public class MainActivity extends NativeActivity {
     }
     // === END: [2026-12-04] Полное отключение ImeBridgeView при подключённом чехле-клавиатуре ===
 
+    // === START: [2026-12-04] Явный показ экранной клавиатуры при отключении чехла или нажатии ⌨ ===
+    private void showSoftKeyboardNow() {
+        if (imeBridgeView == null || isNonVisualImeActive()) {
+            return;
+        }
+        final InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (imm == null) {
+            return;
+        }
+        imeBridgeView.setFocusable(true);
+        imeBridgeView.setFocusableInTouchMode(true);
+        imeBridgeView.requestFocus();
+        imeBridgeView.post(new Runnable() {
+            @Override
+            public void run() {
+                imm.restartInput(imeBridgeView);
+                imm.showSoftInput(imeBridgeView, InputMethodManager.SHOW_IMPLICIT);
+                if (Build.VERSION.SDK_INT >= 30 && getWindow() != null) {
+                    WindowInsetsController c = getWindow().getInsetsController();
+                    if (c != null) {
+                        c.show(WindowInsets.Type.ime());
+                    }
+                }
+            }
+        });
+        softKeyboardShown = true;
+    }
+    // === END: [2026-12-04] Явный показ экранной клавиатуры при отключении чехла или нажатии ⌨ ===
+
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
+        boolean nowAttached = newConfig != null
+                ? (newConfig.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO)
+                : isHardwareKeyboardAttached();
+        boolean justDetached = wasHardwareKeyboardAttached && !nowAttached;
+        wasHardwareKeyboardAttached = nowAttached;
         syncHardwareKeyboardLayout();
         updateImeBridgeForHardwareKeyboard();
-        if (newConfig == null || newConfig.hardKeyboardHidden != Configuration.HARDKEYBOARDHIDDEN_NO) {
-            InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
-            if (imm != null && imeBridgeView != null) {
-                imm.restartInput(imeBridgeView);
-            }
+        if (justDetached) {
+            showSoftKeyboardNow();
+            refreshImeStateDelayed();
+        } else if (!nowAttached) {
             refreshImeStateDelayed();
         }
     }
@@ -500,6 +535,7 @@ public class MainActivity extends NativeActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        wasHardwareKeyboardAttached = isHardwareKeyboardAttached();
         syncHardwareKeyboardLayout();
         updateImeBridgeForHardwareKeyboard();
         refreshImeState();
@@ -645,23 +681,7 @@ public class MainActivity extends NativeActivity {
                             imm.showInputMethodPicker();
                             return;
                         }
-                        imeBridgeView.setFocusable(true);
-                        imeBridgeView.setFocusableInTouchMode(true);
-                        imeBridgeView.requestFocus();
-                        imeBridgeView.post(new Runnable() {
-                            @Override
-                            public void run() {
-                                imm.restartInput(imeBridgeView);
-                                imm.showSoftInput(imeBridgeView, InputMethodManager.SHOW_IMPLICIT);
-                                if (Build.VERSION.SDK_INT >= 30) {
-                                    WindowInsetsController c = getWindow().getInsetsController();
-                                    if (c != null) {
-                                        c.show(WindowInsets.Type.ime());
-                                    }
-                                }
-                            }
-                        });
-                        softKeyboardShown = true;
+                        showSoftKeyboardNow();
                     }
                 } catch (Exception e) {
                     Log.e(TAG, "toggleSoftKeyboard failed", e);
