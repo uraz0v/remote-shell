@@ -290,7 +290,7 @@ public class MainActivity extends NativeActivity {
                             int imeBottom = insets.isVisible(WindowInsets.Type.ime())
                                     ? insets.getInsets(WindowInsets.Type.ime()).bottom
                                     : 0;
-                            boolean showExtra = imeBottom > 260;
+                            boolean showExtra = imeBottom > 20;
                             notifyImeState(imeBottom, showExtra);
                         }
                         return v.onApplyWindowInsets(insets);
@@ -444,6 +444,10 @@ public class MainActivity extends NativeActivity {
     }
 
     private void refreshImeState() {
+        if (isHardwareKeyboardAttached() && !forceSoftKeyboard) {
+            notifyImeState(0, false);
+            return;
+        }
         if (Build.VERSION.SDK_INT >= 30 && getWindow() != null) {
             View decor = getWindow().getDecorView();
             if (decor != null) {
@@ -451,7 +455,7 @@ public class MainActivity extends NativeActivity {
                 int imeBottom = (root != null && root.isVisible(WindowInsets.Type.ime()))
                         ? root.getInsets(WindowInsets.Type.ime()).bottom
                         : 0;
-                boolean showExtra = !isHardwareKeyboardAttached() && imeBottom > 260;
+                boolean showExtra = (!isHardwareKeyboardAttached() || forceSoftKeyboard) && imeBottom > 20;
                 notifyImeState(imeBottom, showExtra);
             }
         }
