@@ -11,6 +11,7 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.res.Configuration;
 import android.database.Cursor;
 // === START: [2026-12-04] Импорты InputManager/InputDevice/InputMethodSubtype для синхронизации раскладки EN/RU ===
 import android.hardware.input.InputManager;
@@ -244,15 +245,19 @@ public class MainActivity extends NativeActivity {
                 @Override
                 public void onInputDeviceAdded(int deviceId) {
                     syncHardwareKeyboardLayout();
+                    refreshImeStateDelayed();
                 }
 
                 @Override
                 public void onInputDeviceRemoved(int deviceId) {
+                    syncHardwareKeyboardLayout();
+                    refreshImeStateDelayed();
                 }
 
                 @Override
                 public void onInputDeviceChanged(int deviceId) {
                     syncHardwareKeyboardLayout();
+                    refreshImeStateDelayed();
                 }
             };
             inputManager.registerInputDeviceListener(inputDeviceListener, null);
@@ -266,16 +271,10 @@ public class MainActivity extends NativeActivity {
                 decor.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
                     @Override
                     public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
-                        int imeBottom = insets.isVisible(WindowInsets.Type.ime())
+                        int imeBottom = (!isHardwareKeyboardAttached() && insets.isVisible(WindowInsets.Type.ime()))
                                 ? insets.getInsets(WindowInsets.Type.ime()).bottom
                                 : 0;
-                        if (imeBottom != cachedImeBottomPx) {
-                            cachedImeBottomPx = imeBottom;
-                            try {
-                                nativeOnImeInsetsChanged(imeBottom);
-                            } catch (UnsatisfiedLinkError ignored) {
-                            }
-                        }
+                        notifyImeBottomPx(imeBottom);
                         return v.onApplyWindowInsets(insets);
                     }
                 });
@@ -392,10 +391,81 @@ public class MainActivity extends NativeActivity {
         }
     }
 
+    // === START: [2026-12-04] Отслеживание подключения/отключения чехла-клавиатуры и синхронизация IME ===
+    private boolean isHardwareKeyboardAttached() {
+        Configuration cfg = getResources().getConfiguration();
+        return cfg != null && cfg.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO;
+    }
+
+    private void notifyImeBottomPx(int imeBottom) {
+        if (imeBottom < 0) {
+            imeBottom = 0;
+        }
+        if (imeBottom != cachedImeBottomPx) {
+            cachedImeBottomPx = imeBottom;
+            try {
+                nativeOnImeInsetsChanged(imeBottom);
+            } catch (UnsatisfiedLinkError ignored) {
+            }
+        }
+    }
+
+    private void refreshImeState() {
+        if (isHardwareKeyboardAttached()) {
+            notifyImeBottomPx(0);
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 30 && getWindow() != null) {
+            View decor = getWindow().getDecorView();
+            if (decor != null) {
+                WindowInsets root = decor.getRootWindowInsets();
+                int imeBottom = (root != null && root.isVisible(WindowInsets.Type.ime()))
+                        ? root.getInsets(WindowInsets.Type.ime()).bottom
+                        : 0;
+                notifyImeBottomPx(imeBottom);
+            }
+        }
+    }
+
+    private void refreshImeStateDelayed() {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                refreshImeState();
+                if (imeBridgeView != null) {
+                    imeBridgeView.postDelayed(new Runnable() {
+                        @Override
+                        public void run() {
+                            refreshImeState();
+                        }
+                    }, 150);
+                }
+            }
+        });
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        syncHardwareKeyboardLayout();
+        if (newConfig != null && newConfig.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO) {
+            InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (imm != null && imeBridgeView != null) {
+                imm.hideSoftInputFromWindow(imeBridgeView.getWindowToken(), 0);
+            }
+            softKeyboardShown = false;
+            notifyImeBottomPx(0);
+        } else {
+            refreshImeStateDelayed();
+        }
+    }
+    // === END: [2026-12-04] Отслеживание подключения/отключения чехла-клавиатуры и синхронизация IME ===
+
     @Override
     protected void onResume() {
         super.onResume();
         syncHardwareKeyboardLayout();
+        refreshImeState();
     }
 
     @Override
@@ -414,6 +484,7 @@ public class MainActivity extends NativeActivity {
         if (hasFocus) {
             applyStatusBarVisibility(this.hideStatusBar);
             syncHardwareKeyboardLayout();
+            refreshImeState();
             // === START: [2026-12-04] Фокус на imeBridgeView для активного InputConnection (KeyMapper) без показа клавиатуры ===
             if (imeBridgeView != null && !imeBridgeView.hasFocus()) {
                 imeBridgeView.requestFocus();
@@ -530,14 +601,9 @@ public class MainActivity extends NativeActivity {
                         return;
                     }
                     if (isImeVisible()) {
-                        if (Build.VERSION.SDK_INT >= 30) {
-                            WindowInsetsController c = getWindow().getInsetsController();
-                            if (c != null) {
-                                c.hide(WindowInsets.Type.ime());
-                            }
-                        }
                         imm.hideSoftInputFromWindow(imeBridgeView.getWindowToken(), 0);
                         softKeyboardShown = false;
+                        notifyImeBottomPx(0);
                     } else {
                         if (isNonVisualImeActive()) {
                             imm.showInputMethodPicker();
