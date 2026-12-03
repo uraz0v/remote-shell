@@ -160,8 +160,6 @@ pub struct SshApp {
     pub touch_scroll_vel_y: f32,
 // === START: [2026-12-04] Состояние панели быстрых клавиш (Extra Keys) и залипающих модификаторов Android ===
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-    pub android_extra_keys_open: bool,
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub android_extra_fn_row: bool,
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub vmod_ctrl: bool,
@@ -295,7 +293,6 @@ impl SshApp {
             top_bar_bottom_y: 42.0,
             touch_scroll_accum_y: 0.0,
             touch_scroll_vel_y: 0.0,
-            android_extra_keys_open: false,
             android_extra_fn_row: false,
             vmod_ctrl: false,
             vmod_alt: false,

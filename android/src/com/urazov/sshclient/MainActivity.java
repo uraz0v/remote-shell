@@ -63,6 +63,7 @@ public class MainActivity extends NativeActivity {
 
     private volatile boolean hideStatusBar = true;
     private volatile boolean softKeyboardShown = false;
+    private volatile int cachedImeBottomPx = 0;
     private final AtomicInteger notifIdCounter = new AtomicInteger(100);
     private ImeBridgeView imeBridgeView;
     // === START: [2026-12-04] Слушатель изменения системной раскладки аппаратной клавиатуры ===
@@ -82,6 +83,7 @@ public class MainActivity extends NativeActivity {
     // === START: [2026-12-04] JNI-мост для навигационных и функциональных клавиш (Home/End/PageUp/PageDown и др.) и раскладки ===
     private static native void nativeOnSpecialKey(int keyCode, boolean shift);
     private static native void nativeOnLayoutChanged(boolean isRu);
+    private static native void nativeOnImeInsetsChanged(int bottomPx);
     // === END: [2026-12-04] JNI-мост для навигационных и функциональных клавиш (Home/End/PageUp/PageDown и др.) и раскладки ===
 
     private class TerminalInputConnection extends BaseInputConnection {
@@ -257,6 +259,29 @@ public class MainActivity extends NativeActivity {
         }
         syncHardwareKeyboardLayout();
         // === END: [2026-12-04] Подписка на InputDeviceListener для синхронизации раскладки EN/RU ===
+        // === START: [2026-12-04] Отслеживание появления/скрытия экранной клавиатуры через OnApplyWindowInsetsListener ===
+        if (Build.VERSION.SDK_INT >= 30 && getWindow() != null) {
+            View decor = getWindow().getDecorView();
+            if (decor != null) {
+                decor.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+                    @Override
+                    public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+                        int imeBottom = insets.isVisible(WindowInsets.Type.ime())
+                                ? insets.getInsets(WindowInsets.Type.ime()).bottom
+                                : 0;
+                        if (imeBottom != cachedImeBottomPx) {
+                            cachedImeBottomPx = imeBottom;
+                            try {
+                                nativeOnImeInsetsChanged(imeBottom);
+                            } catch (UnsatisfiedLinkError ignored) {
+                            }
+                        }
+                        return v.onApplyWindowInsets(insets);
+                    }
+                });
+            }
+        }
+        // === END: [2026-12-04] Отслеживание появления/скрытия экранной клавиатуры через OnApplyWindowInsetsListener ===
         if (Build.VERSION.SDK_INT >= 33) {
             if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
                     != PackageManager.PERMISSION_GRANTED) {

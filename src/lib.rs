@@ -503,20 +503,23 @@ pub fn android_toggle_soft_keyboard() {
 
 // === START: [2026-12-04] Получение высоты экранной клавиатуры Android (IME bottom inset) ===
 #[cfg(target_os = "android")]
+static ANDROID_IME_BOTTOM_PX: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(0);
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_urazov_sshclient_MainActivity_nativeOnImeInsetsChanged<'caller>(
+    _unowned_env: jni::EnvUnowned<'caller>,
+    _class: jni::objects::JClass<'caller>,
+    bottom_px: jni::sys::jint,
+) {
+    ANDROID_IME_BOTTOM_PX.store(bottom_px.max(0), std::sync::atomic::Ordering::Release);
+    wake_android_ui();
+}
+
+#[cfg(target_os = "android")]
 pub fn android_ime_bottom_inset_px() -> i32 {
-    use jni::{jni_sig, jni_str};
-    with_android_activity(|env, activity| {
-        let v = env
-            .call_method(
-                activity,
-                jni_str!("getImeBottomInsetPx"),
-                jni_sig!(() -> jint),
-                &[],
-            )?
-            .i()?;
-        Ok(v)
-    })
-    .unwrap_or(0)
+    ANDROID_IME_BOTTOM_PX.load(std::sync::atomic::Ordering::Acquire)
 }
 // === END: [2026-12-04] Получение высоты экранной клавиатуры Android (IME bottom inset) ===
 

@@ -628,10 +628,9 @@ impl SshApp {
                         {
                             if ui
                                 .button("⌨")
-                                .on_hover_text("Показать/скрыть экранную клавиатуру и панель быстрых клавиш")
+                                .on_hover_text("Показать/скрыть экранную клавиатуру")
                                 .clicked()
                             {
-                                self.android_extra_keys_open = true;
                                 crate::android_toggle_soft_keyboard();
                             }
                             let lang_lbl = if self.android_ru_layout { "RU" } else { "EN" };
@@ -859,7 +858,12 @@ impl SshApp {
         let ctx = ui.ctx().clone();
         let ime_px = crate::android_ime_bottom_inset_px();
         let ime_pt = (ime_px as f32 / ctx.pixels_per_point()).clamp(0.0, 600.0);
-        if ime_pt <= 20.0 && !self.android_extra_keys_open {
+        if ime_pt <= 20.0 {
+            self.vmod_ctrl = false;
+            self.vmod_alt = false;
+            self.vmod_cmd = false;
+            self.vmod_shift = false;
+            self.android_extra_fn_row = false;
             return;
         }
 
@@ -934,16 +938,16 @@ impl SshApp {
                                 self.vmod_shift = !self.vmod_shift;
                             }
 
-                            if ui.button("←").clicked() {
+                            if ui.button("<").clicked() {
                                 self.push_virtual_key(egui::Key::ArrowLeft, &ctx);
                             }
-                            if ui.button("↓").clicked() {
+                            if ui.button("v").clicked() {
                                 self.push_virtual_key(egui::Key::ArrowDown, &ctx);
                             }
-                            if ui.button("↑").clicked() {
+                            if ui.button("^").clicked() {
                                 self.push_virtual_key(egui::Key::ArrowUp, &ctx);
                             }
-                            if ui.button("→").clicked() {
+                            if ui.button(">").clicked() {
                                 self.push_virtual_key(egui::Key::ArrowRight, &ctx);
                             }
                             if ui.button("Home").clicked() {
@@ -963,7 +967,7 @@ impl SshApp {
                             }
 
                             if self.tabs.len() > 1 {
-                                if ui.button("◀Вкл").clicked() {
+                                if ui.button("< Вкл").clicked() {
                                     self.active_tab_index = if self.active_tab_index == 0 {
                                         self.tabs.len() - 1
                                     } else {
@@ -971,7 +975,7 @@ impl SshApp {
                                     };
                                     self.clear_selection();
                                 }
-                                if ui.button("Вкл▶").clicked() {
+                                if ui.button("Вкл >").clicked() {
                                     self.active_tab_index =
                                         (self.active_tab_index + 1) % self.tabs.len();
                                     self.clear_selection();
@@ -989,13 +993,6 @@ impl SshApp {
                             }
                             if ui.button("⌨").clicked() {
                                 crate::android_toggle_soft_keyboard();
-                            }
-                            if ui.button("✕").clicked() {
-                                self.android_extra_keys_open = false;
-                                self.vmod_ctrl = false;
-                                self.vmod_alt = false;
-                                self.vmod_cmd = false;
-                                self.vmod_shift = false;
                             }
                         });
                     });
