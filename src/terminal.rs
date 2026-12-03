@@ -1293,6 +1293,82 @@ impl SharedTerminal {
         }
     }
 // === END: [2026-11-27] Склейка перенесённых строк (row_wrapped) в get_recent_lines ===
+
+// === START: [2026-12-04] Чтение полной истории (включая scrollback) в пределах scrollback_lines ===
+    pub fn get_history_lines(&self, max_lines: usize) -> Vec<String> {
+        if max_lines == 0 {
+            return Vec::new();
+        }
+        let Ok(mut parser) = self.parser.lock() else {
+            return Vec::new();
+        };
+        let saved_sb = parser.screen().scrollback();
+        let is_alt = parser.screen().alternate_screen();
+        let (rows_nz, cols_nz) = parser.screen().size();
+        let (rows, cols) = (rows_nz.get(), cols_nz.get());
+        if rows == 0 || cols == 0 {
+            return Vec::new();
+        }
+
+        let max_sb = if is_alt {
+            0
+        } else {
+            parser.screen_mut().set_scrollback(usize::MAX);
+            parser.screen().scrollback()
+        };
+        let total_rows = max_sb + (rows as usize);
+        let start_phys = total_rows.saturating_sub(max_lines.saturating_mul(2).max(rows as usize));
+
+        let mut lines = Vec::new();
+        let mut current = String::new();
+        let mut phys = start_phys;
+        while phys < total_rows {
+            let (vis_start, vis_end) = if phys < max_sb {
+                let sb = max_sb - phys;
+                parser.screen_mut().set_scrollback(sb);
+                let chunk = (rows as usize).min(total_rows - phys);
+                (0usize, chunk)
+            } else {
+                parser.screen_mut().set_scrollback(0);
+                (phys - max_sb, rows as usize)
+            };
+            let screen = parser.screen();
+            for (offset, vis_r) in (vis_start..vis_end).enumerate() {
+                let cur_phys = phys + offset;
+                let mut row_str = String::with_capacity(cols as usize);
+                for c in 0..cols {
+                    if let Some(cell) = screen.cell(vis_r as u16, c) {
+                        if cell.is_wide_continuation() {
+                            continue;
+                        }
+                        if cell.has_contents() {
+                            row_str.push_str(cell.contents());
+                        } else {
+                            row_str.push(' ');
+                        }
+                    }
+                }
+                if screen.row_wrapped(vis_r as u16) && cur_phys + 1 < total_rows {
+                    current.push_str(&row_str);
+                } else {
+                    current.push_str(&row_str);
+                    let trimmed = current.trim_end().to_string();
+                    if !trimmed.is_empty() {
+                        lines.push(trimmed);
+                    }
+                    current.clear();
+                }
+            }
+            phys += vis_end - vis_start;
+        }
+        parser.screen_mut().set_scrollback(saved_sb);
+        if lines.len() > max_lines {
+            lines.split_off(lines.len() - max_lines)
+        } else {
+            lines
+        }
+    }
+// === END: [2026-12-04] Чтение полной истории (включая scrollback) в пределах scrollback_lines ===
 // === END: [2026-11-27] Реализация Reflow при изменении ширины и сохранения истории экрана ===
 
 // === START: [2026-12-04] Привязка выделения к абсолютным строкам (total_scrolled) ===
@@ -2466,6 +2542,19 @@ mod tests {
         assert_eq!(term.get_selected_text(s, e), "first_target_token");
     }
 // === END: [2026-12-04] Тест привязки выделения к абсолютным строкам при скролле и новом выводе ===
+// === START: [2026-12-04] Тест чтения полной истории из scrollback-буфера (get_history_lines) ===
+    #[test]
+    fn get_history_lines_reads_full_scrollback_up_to_limit() {
+        let term = SharedTerminal::new(30, 5);
+        for i in 1..=40 {
+            term.write_bytes(format!("line_{i:03}\r\n").as_bytes());
+        }
+        let hist = term.get_history_lines(25);
+        assert_eq!(hist.len(), 25);
+        assert_eq!(hist.first().map(String::as_str), Some("line_016"));
+        assert_eq!(hist.last().map(String::as_str), Some("line_040"));
+    }
+// === END: [2026-12-04] Тест чтения полной истории из scrollback-буфера (get_history_lines) ===
 // === END: [2026-11-30] Unit-тесты выделения слова по двойному клику, строки по тройному и склейки row_wrapped ===
 }
 // === END: [2026-11-30] Unit-тесты подсветки, прогресса и безопасной обрезки raw_history ===

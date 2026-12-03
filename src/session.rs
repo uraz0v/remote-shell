@@ -2173,7 +2173,7 @@ fn has_error_keyword(text: &str, keywords_csv: &str) -> bool {
     }
 
 // === START: [2026-11-30] Адаптация to_saved_pane/to_saved_tab под Box<RdpPaneState> ===
-    fn saved_profile(&self) -> Option<Profile> {
+    pub fn saved_profile(&self) -> Option<Profile> {
         match &self.kind {
             SessionKind::Local => None,
             SessionKind::Ssh { profile, .. } => Some((**profile).clone()),
@@ -2181,32 +2181,34 @@ fn has_error_keyword(text: &str, keywords_csv: &str) -> bool {
         }
     }
 
-    pub fn to_saved_pane(&self) -> crate::profile::SavedPane {
+// === START: [2026-12-04] Сохранение полной истории в пределах scrollback_lines ===
+    pub fn to_saved_pane(&self, max_lines: usize) -> crate::profile::SavedPane {
         crate::profile::SavedPane {
             title: self.title.clone(),
             profile: self.saved_profile(),
             history_lines: if self.is_rdp() {
                 Vec::new()
             } else {
-                self.terminal.get_recent_lines(60)
+                self.terminal.get_history_lines(max_lines)
             },
         }
     }
 
-    pub fn to_saved_tab(&self) -> SavedTab {
+    pub fn to_saved_tab(&self, max_lines: usize) -> SavedTab {
         SavedTab {
             title: self.title.clone(),
             profile: self.saved_profile(),
             history_lines: if self.is_rdp() {
                 Vec::new()
             } else {
-                self.terminal.get_recent_lines(60)
+                self.terminal.get_history_lines(max_lines)
             },
             panes: Vec::new(),
             layout: None,
             active_pane: 0,
         }
     }
+// === END: [2026-12-04] Сохранение полной истории в пределах scrollback_lines ===
 // === END: [2026-11-30] Адаптация to_saved_pane/to_saved_tab под Box<RdpPaneState> ===
 
     pub fn request_sftp_upload_items(&self, local_paths: Vec<PathBuf>, remote_dir: String) {

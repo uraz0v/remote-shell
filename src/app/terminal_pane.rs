@@ -648,7 +648,7 @@ fn render_single_pane(
         *rcx.split_local_req = Some(false);
     }
     if ctx_dup_h {
-        if let Some(p) = session.to_saved_tab().profile {
+        if let Some(p) = session.saved_profile() {
             *rcx.focus_pane = Some(pane_idx);
             *rcx.dup_ssh_req = Some((p, true));
         }

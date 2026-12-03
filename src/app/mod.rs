@@ -12,7 +12,7 @@ use self::tabs::{BroadcastMode, SplitNode, Tab};
 use self::terminal_pane::{render_split_node, PaneRenderCtx};
 use crate::profile::{
     load_vault_password, save_vault_password, vault_key_for_profile, Profile, ProfileStore,
-    ProtocolKind, RdpQuality, SavedTab, TerminalTheme,
+    ProtocolKind, RdpQuality, SavedTab, SavedTabsStore, TerminalTheme,
 };
 use crate::rdp::{compute_rdp_target_geometry, launch_external_rdp, RdpStatus};
 use crate::session::Session;
@@ -312,9 +312,10 @@ impl SshApp {
             android_shift_down: false,
         };
 
-        if app.profile_store.restore_tabs_on_startup && !app.profile_store.saved_tabs.is_empty() {
-            let saved = app.profile_store.saved_tabs.clone();
-            let saved_active = app.profile_store.saved_active_tab;
+        let tabs_store = SavedTabsStore::load_with_legacy(&mut app.profile_store);
+        if app.profile_store.restore_tabs_on_startup && !tabs_store.saved_tabs.is_empty() {
+            let saved = tabs_store.saved_tabs;
+            let saved_active = tabs_store.saved_active_tab;
             for tab in saved {
                 if !tab.panes.is_empty() {
                     let mut panes = Vec::new();
@@ -807,25 +808,27 @@ impl SshApp {
         self.save_tabs_state();
     }
 
+// === START: [2026-12-04] Сохранение вкладок и истории по scrollback_lines в saved_tabs.json ===
     pub(super) fn save_tabs_state(&mut self) {
-        self.profile_store.saved_tabs = self
-            .tabs
-            .iter()
-            .map(|t| {
-                let first_saved = t.active_session().map(|s| s.to_saved_tab());
-                SavedTab {
+        let max_lines = self.profile_store.scrollback_lines;
+        let tabs_store = SavedTabsStore {
+            saved_tabs: self
+                .tabs
+                .iter()
+                .map(|t| SavedTab {
                     title: t.title.clone(),
-                    profile: first_saved.as_ref().and_then(|s| s.profile.clone()),
-                    history_lines: first_saved.map(|s| s.history_lines).unwrap_or_default(),
-                    panes: t.panes.iter().map(|p| p.to_saved_pane()).collect(),
+                    profile: None,
+                    history_lines: Vec::new(),
+                    panes: t.panes.iter().map(|p| p.to_saved_pane(max_lines)).collect(),
                     layout: Some(t.layout.to_saved()),
                     active_pane: t.active_pane,
-                }
-            })
-            .collect();
-        self.profile_store.saved_active_tab = self.active_tab_index;
-        self.save_config_now();
+                })
+                .collect(),
+            saved_active_tab: self.active_tab_index,
+        };
+        let _ = tabs_store.save();
     }
+// === END: [2026-12-04] Сохранение вкладок и истории по scrollback_lines в saved_tabs.json ===
 }
 
 impl eframe::App for SshApp {
@@ -1224,6 +1227,10 @@ impl eframe::App for SshApp {
 // === START: [2026-12-01] Приём Esc и результата системного выбора ключа Android в начале кадра ===
         #[cfg(target_os = "android")]
         {
+            if crate::take_android_save_tabs_req() {
+                self.save_tabs_state();
+                self.flush_pending_config_save(true);
+            }
             crate::latch_android_escape_frame();
             if let Some(path) = crate::take_android_picked_key_path() {
                 if let Some(target) = self.key_picker_target.take() {

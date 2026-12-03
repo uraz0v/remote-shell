@@ -394,6 +394,56 @@ fn default_true() -> bool {
     true
 }
 
+// === START: [2026-12-04] Отдельное хранилище сохранённых вкладок и истории (saved_tabs.json) ===
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SavedTabsStore {
+    #[serde(default)]
+    pub saved_tabs: Vec<SavedTab>,
+    #[serde(default)]
+    pub saved_active_tab: usize,
+}
+
+impl SavedTabsStore {
+    pub fn path() -> PathBuf {
+        app_data_dir().join("saved_tabs.json")
+    }
+
+    pub fn load_with_legacy(store: &mut ProfileStore) -> Self {
+        let legacy_tabs = std::mem::take(&mut store.saved_tabs);
+        let legacy_active = store.saved_active_tab;
+        store.saved_active_tab = 0;
+
+        if let Ok(bytes) = fs::read(Self::path()) {
+            if let Ok(parsed) = serde_json::from_slice::<Self>(&bytes) {
+                return parsed;
+            }
+        }
+        if !legacy_tabs.is_empty() {
+            let migrated = Self {
+                saved_tabs: legacy_tabs,
+                saved_active_tab: legacy_active,
+            };
+            let _ = migrated.save();
+            let _ = store.save();
+            return migrated;
+        }
+        Self::default()
+    }
+
+    pub fn save(&self) -> Result<(), std::io::Error> {
+        let path = Self::path();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_vec(self)?;
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, json)?;
+        fs::rename(&tmp, &path)?;
+        Ok(())
+    }
+}
+// === END: [2026-12-04] Отдельное хранилище сохранённых вкладок и истории (saved_tabs.json) ===
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfileStore {
     pub profiles: Vec<Profile>,
@@ -457,10 +507,12 @@ pub struct ProfileStore {
     #[serde(default)]
     pub default_ssh_key_path: String,
 // === END: [2026-12-01] Глобальный SSH-ключ по умолчанию (режим и путь к файлу) ===
-    #[serde(default)]
+// === START: [2026-12-04] Вынос сохранённых вкладок в saved_tabs.json (обратная совместимость с profiles.json) ===
+    #[serde(default, skip_serializing)]
     pub saved_tabs: Vec<SavedTab>,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub saved_active_tab: usize,
+// === END: [2026-12-04] Вынос сохранённых вкладок в saved_tabs.json (обратная совместимость с profiles.json) ===
 }
 
 // === START: [2026-11-27] Подробные настройки семантической подсветки (HighlightSettings) ===

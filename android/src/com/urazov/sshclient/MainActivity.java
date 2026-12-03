@@ -88,6 +88,7 @@ public class MainActivity extends NativeActivity {
     private static native void nativeOnSpecialKey(int keyCode, boolean shift);
     private static native void nativeOnLayoutChanged(boolean isRu);
     private static native void nativeOnImeInsetsChanged(int bottomPx, boolean showExtraKeys);
+    private static native void nativeOnAppStopped();
     // === END: [2026-12-04] JNI-мост для навигационных и функциональных клавиш (Home/End/PageUp/PageDown и др.) и раскладки ===
 
     private class TerminalInputConnection extends BaseInputConnection {
@@ -593,6 +594,15 @@ public class MainActivity extends NativeActivity {
         syncHardwareKeyboardLayout();
         updateImeBridgeForHardwareKeyboard();
         refreshImeState();
+    }
+
+    @Override
+    protected void onStop() {
+        try {
+            nativeOnAppStopped();
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+        super.onStop();
     }
 
     @Override

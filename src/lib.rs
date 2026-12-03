@@ -534,6 +534,27 @@ pub fn android_show_extra_keys() -> bool {
 }
 // === END: [2026-12-04] Получение высоты экранной клавиатуры Android (IME bottom inset) и флага Extra Keys ===
 
+// === START: [2026-12-04] Сохранение вкладок и истории при сворачивании приложения Android (onStop) ===
+#[cfg(target_os = "android")]
+static ANDROID_SAVE_TABS_REQ: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_urazov_sshclient_MainActivity_nativeOnAppStopped<'caller>(
+    _unowned_env: jni::EnvUnowned<'caller>,
+    _class: jni::objects::JClass<'caller>,
+) {
+    ANDROID_SAVE_TABS_REQ.store(true, std::sync::atomic::Ordering::Release);
+    wake_android_ui();
+}
+
+#[cfg(target_os = "android")]
+pub fn take_android_save_tabs_req() -> bool {
+    ANDROID_SAVE_TABS_REQ.swap(false, std::sync::atomic::Ordering::AcqRel)
+}
+// === END: [2026-12-04] Сохранение вкладок и истории при сворачивании приложения Android (onStop) ===
+
 #[cfg(target_os = "android")]
 pub fn android_show_notification(title: &str, body: &str) {
     use jni::{
