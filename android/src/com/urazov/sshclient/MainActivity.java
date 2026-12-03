@@ -67,6 +67,7 @@ public class MainActivity extends NativeActivity {
     private volatile int cachedImeBottomPx = 0;
     private volatile boolean cachedShowExtraKeys = false;
     private volatile boolean wasHardwareKeyboardAttached = false;
+    private volatile boolean forceSoftKeyboard = false;
     private final AtomicInteger notifIdCounter = new AtomicInteger(100);
     private ImeBridgeView imeBridgeView;
     // === START: [2026-12-04] Слушатель изменения системной раскладки аппаратной клавиатуры ===
@@ -219,12 +220,12 @@ public class MainActivity extends NativeActivity {
 
         @Override
         public boolean onCheckIsTextEditor() {
-            return !isHardwareKeyboardAttached();
+            return !isHardwareKeyboardAttached() || forceSoftKeyboard;
         }
 
         @Override
         public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
-            if (isHardwareKeyboardAttached()) {
+            if (isHardwareKeyboardAttached() && !forceSoftKeyboard) {
                 return null;
             }
             outAttrs.inputType = InputType.TYPE_CLASS_TEXT
@@ -252,19 +253,18 @@ public class MainActivity extends NativeActivity {
                 @Override
                 public void onInputDeviceAdded(int deviceId) {
                     syncHardwareKeyboardLayout();
-                    refreshImeStateDelayed();
+                    handleHardwareKeyboardTransition();
                 }
 
                 @Override
                 public void onInputDeviceRemoved(int deviceId) {
                     syncHardwareKeyboardLayout();
-                    refreshImeStateDelayed();
+                    handleHardwareKeyboardTransition();
                 }
 
                 @Override
                 public void onInputDeviceChanged(int deviceId) {
                     syncHardwareKeyboardLayout();
-                    refreshImeStateDelayed();
                 }
             };
             inputManager.registerInputDeviceListener(inputDeviceListener, null);
@@ -278,11 +278,21 @@ public class MainActivity extends NativeActivity {
                 decor.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
                     @Override
                     public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
-                        int imeBottom = insets.isVisible(WindowInsets.Type.ime())
-                                ? insets.getInsets(WindowInsets.Type.ime()).bottom
-                                : 0;
-                        boolean showExtra = !isHardwareKeyboardAttached() && imeBottom > 260;
-                        notifyImeState(imeBottom, showExtra);
+                        if (isHardwareKeyboardAttached() && !forceSoftKeyboard) {
+                            if (insets.isVisible(WindowInsets.Type.ime()) && getWindow() != null) {
+                                WindowInsetsController c = getWindow().getInsetsController();
+                                if (c != null) {
+                                    c.hide(WindowInsets.Type.ime());
+                                }
+                            }
+                            notifyImeState(0, false);
+                        } else {
+                            int imeBottom = insets.isVisible(WindowInsets.Type.ime())
+                                    ? insets.getInsets(WindowInsets.Type.ime()).bottom
+                                    : 0;
+                            boolean showExtra = imeBottom > 260;
+                            notifyImeState(imeBottom, showExtra);
+                        }
                         return v.onApplyWindowInsets(insets);
                     }
                 });
@@ -402,7 +412,21 @@ public class MainActivity extends NativeActivity {
     // === START: [2026-12-04] Отслеживание подключения/отключения чехла-клавиатуры и синхронизация IME ===
     private boolean isHardwareKeyboardAttached() {
         Configuration cfg = getResources().getConfiguration();
-        return cfg != null && cfg.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO;
+        if (cfg != null
+                && cfg.keyboard == Configuration.KEYBOARD_QWERTY
+                && cfg.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO) {
+            return true;
+        }
+        for (int id : InputDevice.getDeviceIds()) {
+            InputDevice dev = InputDevice.getDevice(id);
+            if (dev != null
+                    && !dev.isVirtual()
+                    && (dev.getSources() & InputDevice.SOURCE_KEYBOARD) == InputDevice.SOURCE_KEYBOARD
+                    && dev.getKeyboardType() == InputDevice.KEYBOARD_TYPE_ALPHABETIC) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void notifyImeState(int imeBottom, boolean showExtra) {
@@ -450,17 +474,20 @@ public class MainActivity extends NativeActivity {
         });
     }
 
-    // === START: [2026-12-04] Полное отключение ImeBridgeView при подключённом чехле-клавиатуре ===
+    // === START: [2026-12-04] Полное отключение ImeBridgeView (View.GONE + restartInput) при подключённом чехле-клавиатуре ===
     private void updateImeBridgeForHardwareKeyboard() {
         if (imeBridgeView == null) {
             return;
         }
         InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
-        if (isHardwareKeyboardAttached()) {
+        if (isHardwareKeyboardAttached() && !forceSoftKeyboard) {
+            imeBridgeView.setVisibility(View.GONE);
+            imeBridgeView.setEnabled(false);
             imeBridgeView.setFocusable(false);
             imeBridgeView.setFocusableInTouchMode(false);
             imeBridgeView.clearFocus();
             if (imm != null) {
+                imm.restartInput(imeBridgeView);
                 View decor = getWindow() != null ? getWindow().getDecorView() : null;
                 if (decor != null) {
                     imm.hideSoftInputFromWindow(decor.getWindowToken(), 0);
@@ -475,6 +502,8 @@ public class MainActivity extends NativeActivity {
             softKeyboardShown = false;
             notifyImeState(0, false);
         } else {
+            imeBridgeView.setVisibility(View.VISIBLE);
+            imeBridgeView.setEnabled(true);
             imeBridgeView.setFocusable(true);
             imeBridgeView.setFocusableInTouchMode(true);
             if (!imeBridgeView.hasFocus()) {
@@ -482,7 +511,26 @@ public class MainActivity extends NativeActivity {
             }
         }
     }
-    // === END: [2026-12-04] Полное отключение ImeBridgeView при подключённом чехле-клавиатуре ===
+
+    private void handleHardwareKeyboardTransition() {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                forceSoftKeyboard = false;
+                boolean nowAttached = isHardwareKeyboardAttached();
+                boolean justDetached = wasHardwareKeyboardAttached && !nowAttached;
+                wasHardwareKeyboardAttached = nowAttached;
+                updateImeBridgeForHardwareKeyboard();
+                if (justDetached) {
+                    showSoftKeyboardNow();
+                    refreshImeStateDelayed();
+                } else if (!nowAttached) {
+                    refreshImeStateDelayed();
+                }
+            }
+        });
+    }
+    // === END: [2026-12-04] Полное отключение ImeBridgeView (View.GONE + restartInput) при подключённом чехле-клавиатуре ===
 
     // === START: [2026-12-04] Явный показ экранной клавиатуры при отключении чехла или нажатии ⌨ ===
     private void showSoftKeyboardNow() {
@@ -493,6 +541,8 @@ public class MainActivity extends NativeActivity {
         if (imm == null) {
             return;
         }
+        imeBridgeView.setVisibility(View.VISIBLE);
+        imeBridgeView.setEnabled(true);
         imeBridgeView.setFocusable(true);
         imeBridgeView.setFocusableInTouchMode(true);
         imeBridgeView.requestFocus();
@@ -516,9 +566,9 @@ public class MainActivity extends NativeActivity {
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
-        boolean nowAttached = newConfig != null
-                ? (newConfig.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO)
-                : isHardwareKeyboardAttached();
+        forceSoftKeyboard = false;
+        boolean nowAttached = (newConfig != null && newConfig.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO)
+                || isHardwareKeyboardAttached();
         boolean justDetached = wasHardwareKeyboardAttached && !nowAttached;
         wasHardwareKeyboardAttached = nowAttached;
         syncHardwareKeyboardLayout();
@@ -672,14 +722,22 @@ public class MainActivity extends NativeActivity {
                         return;
                     }
                     if (isImeVisible()) {
+                        forceSoftKeyboard = false;
                         imm.hideSoftInputFromWindow(imeBridgeView.getWindowToken(), 0);
                         softKeyboardShown = false;
                         notifyImeState(0, false);
-                        refreshImeStateDelayed();
+                        if (isHardwareKeyboardAttached()) {
+                            updateImeBridgeForHardwareKeyboard();
+                        } else {
+                            refreshImeStateDelayed();
+                        }
                     } else {
                         if (isNonVisualImeActive()) {
                             imm.showInputMethodPicker();
                             return;
+                        }
+                        if (isHardwareKeyboardAttached()) {
+                            forceSoftKeyboard = true;
                         }
                         showSoftKeyboardNow();
                     }
