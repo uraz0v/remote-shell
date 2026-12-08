@@ -1186,7 +1186,9 @@ impl DiskPersistentCache {
         #[cfg(not(target_os = "android"))]
         let dir = dirs::cache_dir()
             .unwrap_or_else(std::env::temp_dir)
-            .join("urazov-ssh");
+// === START: [2026-12-08] Каталог кеша Remote Shell ===
+            .join("remote-shell");
+// === END: [2026-12-08] Каталог кеша Remote Shell ===
         Self {
             path: dir.join(format!("egfx_cache_{host_hash:016x}.bin")),
             host_hash,
@@ -1612,7 +1614,7 @@ async fn run_rdp_loop(args: RdpLoopArgs) {
         relative_mouse_input: false,
         bitmap: None,
         client_build: 0,
-        client_name: "UrazovSSH".to_owned(),
+        client_name: "RemoteShell".to_owned(),
         client_dir: "C:\\Windows\\System32\\mstscax.dll".to_owned(),
         #[cfg(windows)]
         platform: MajorPlatformType::WINDOWS,
@@ -1664,7 +1666,7 @@ async fn run_rdp_loop(args: RdpLoopArgs) {
             let backend = Box::new(ironrdp_rdpdr_native::backend::NixRdpdrBackend::new(
                 first_folder.path.clone(),
             ));
-            let rdpdr = Rdpdr::new(backend, "UrazovSSH".to_string())
+            let rdpdr = Rdpdr::new(backend, "RemoteShell".to_string())
                 .with_drives(Some(vec![(1, first_folder.name.clone())]));
             connector.attach_static_channel(rdpdr);
         }
@@ -1682,7 +1684,7 @@ async fn run_rdp_loop(args: RdpLoopArgs) {
                 .map(|(idx, f)| ((idx as u32) + 1, f.name.clone()))
                 .collect();
             let initial_drives = if drives.is_empty() { None } else { Some(drives) };
-            let rdpdr = Rdpdr::new(Box::new(NoopRdpdrBackend), "UrazovSSH".to_string())
+            let rdpdr = Rdpdr::new(Box::new(NoopRdpdrBackend), "RemoteShell".to_string())
                 .with_drives(initial_drives);
             connector.attach_static_channel(rdpdr);
             connector.attach_static_channel(Rdpsnd::new(Box::new(NoopRdpsndBackend)));
@@ -1692,7 +1694,7 @@ async fn run_rdp_loop(args: RdpLoopArgs) {
     #[cfg(target_os = "android")]
     {
         if !profile.rdp_shared_folders.is_empty() || profile.rdp_redirect_devices {
-            let rdpdr = Rdpdr::new(Box::new(NoopRdpdrBackend), "UrazovSSH".to_string())
+            let rdpdr = Rdpdr::new(Box::new(NoopRdpdrBackend), "RemoteShell".to_string())
                 .with_drives(None);
             connector.attach_static_channel(rdpdr);
             connector.attach_static_channel(Rdpsnd::new(Box::new(NoopRdpsndBackend)));
@@ -2377,7 +2379,7 @@ fn write_temp_rdp_file(profile: &Profile) -> Result<PathBuf, String> {
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
         .collect();
-    let path = dir.join(format!("urazov_ssh_{safe_id}.rdp"));
+    let path = dir.join(format!("remote_shell_{safe_id}.rdp"));
 
     let full_user = if profile.rdp_domain.trim().is_empty() {
         profile.username.clone()

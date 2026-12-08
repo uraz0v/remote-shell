@@ -49,7 +49,22 @@ pub enum SettingsTab {
     Hotkeys,
     Profiles,
     Credentials,
+// === START: [2026-12-08] Вкладка синхронизации настроек между устройствами ===
+    Sync,
+// === END: [2026-12-08] Вкладка синхронизации настроек между устройствами ===
 }
+
+// === START: [2026-12-08] Фоновые события синхронизации настроек ===
+pub enum SyncBgEvent {
+    LoadedBundle {
+        bundle: Box<crate::sync::SyncBundle>,
+        write_back: bool,
+    },
+    UploadedOk(String),
+    NoRemoteFile(String),
+    Error(String),
+}
+// === END: [2026-12-08] Фоновые события синхронизации настроек ===
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ProfileFilter {
@@ -197,6 +212,18 @@ pub struct SshApp {
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub android_shift_down: bool,
 // === END: [2026-12-01] Состояние раскладки EN/RU и зажатых модификаторов для Android raw_input_hook ===
+
+// === START: [2026-12-08] Состояние автодополнения команд и синхронизации в SshApp ===
+    autocomplete_ui: terminal_pane::AutocompleteUiState,
+    pub sync_master_password: String,
+    pub sync_sftp_password: String,
+    pub sync_busy: bool,
+    pub sync_status: Option<(String, bool)>,
+    pub sync_rx: Option<std::sync::mpsc::Receiver<SyncBgEvent>>,
+    pub sync_merge_plan: Option<crate::sync::SyncMergePlan>,
+    pub sync_confirm_overwrite: bool,
+    pub sync_startup_checked: bool,
+// === END: [2026-12-08] Состояние автодополнения команд и синхронизации в SshApp ===
 }
 
 impl SshApp {
@@ -215,6 +242,10 @@ impl SshApp {
         let default_user = store.default_username.clone();
         let store_default_cred = store.default_rdp_credential_id.clone();
         let font_family = store.font_family.clone();
+// === START: [2026-12-08] Загрузка мастер-пароля синхронизации и SFTP-пароля из vault.dat ===
+        let sync_master_pw = load_vault_password("sync|master_password").unwrap_or_default();
+        let sync_sftp_pw = load_vault_password("sync|sftp_password").unwrap_or_default();
+// === END: [2026-12-08] Загрузка мастер-пароля синхронизации и SFTP-пароля из vault.dat ===
         Self::setup_fonts(&cc.egui_ctx, &font_family);
 // === START: [2026-12-01] Настройка тач-допуска клика на Android (без синхронного set_window_flags в poll_events) ===
         #[cfg(target_os = "android")]
@@ -310,6 +341,15 @@ impl SshApp {
             android_ctrl_right_down: false,
             android_alt_down: false,
             android_shift_down: false,
+            autocomplete_ui: terminal_pane::AutocompleteUiState::default(),
+            sync_master_password: sync_master_pw,
+            sync_sftp_password: sync_sftp_pw,
+            sync_busy: false,
+            sync_status: None,
+            sync_rx: None,
+            sync_merge_plan: None,
+            sync_confirm_overwrite: false,
+            sync_startup_checked: false,
         };
 
         let tabs_store = SavedTabsStore::load_with_legacy(&mut app.profile_store);
@@ -342,15 +382,24 @@ impl SshApp {
                         };
                         if let Ok(mut sess) = res {
                             sess.title = sp.title.clone();
-                            if !sp.history_lines.is_empty() {
-                                let mut preview = String::from("\x1b[90m--- [История прошлой сессии] ---\r\n");
-                                for line in &sp.history_lines {
-                                    preview.push_str(line);
-                                    preview.push_str("\r\n");
-                                }
-                                preview.push_str("--- [Новая сессия] ---\x1b[0m\r\n");
-                                sess.terminal.write_bytes(preview.as_bytes());
+// === START: [2026-12-08] Восстановление истории с точными метками времени (и миграция старого history_lines) ===
+                            if !sp.history.is_empty() {
+                                sess.terminal.load_saved_history(&sp.history);
+                                crate::autocomplete::import_from_saved_history(&sess.host_tag(), &sp.history);
+                            } else if !sp.history_lines.is_empty() {
+                                let legacy: Vec<crate::profile::SavedHistoryLine> = sp
+                                    .history_lines
+                                    .iter()
+                                    .map(|s| crate::profile::SavedHistoryLine {
+                                        text: s.clone(),
+                                        fmt: None,
+                                        ts: None,
+                                        cmd: false,
+                                    })
+                                    .collect();
+                                sess.terminal.load_saved_history(&legacy);
                             }
+// === END: [2026-12-08] Восстановление истории с точными метками времени (и миграция старого history_lines) ===
                             panes.push(sess);
                         }
                     }
@@ -392,15 +441,24 @@ impl SshApp {
                     };
                     if let Ok(mut sess) = res {
                         sess.title = tab.title;
-                        if !tab.history_lines.is_empty() {
-                            let mut preview = String::from("\x1b[90m--- [История прошлой сессии] ---\r\n");
-                            for line in &tab.history_lines {
-                                preview.push_str(line);
-                                preview.push_str("\r\n");
-                            }
-                            preview.push_str("--- [Новая сессия] ---\x1b[0m\r\n");
-                            sess.terminal.write_bytes(preview.as_bytes());
+// === START: [2026-12-08] Восстановление истории вкладки с точными метками времени ===
+                        if !tab.history.is_empty() {
+                            sess.terminal.load_saved_history(&tab.history);
+                            crate::autocomplete::import_from_saved_history(&sess.host_tag(), &tab.history);
+                        } else if !tab.history_lines.is_empty() {
+                            let legacy: Vec<crate::profile::SavedHistoryLine> = tab
+                                .history_lines
+                                .iter()
+                                .map(|s| crate::profile::SavedHistoryLine {
+                                    text: s.clone(),
+                                    fmt: None,
+                                    ts: None,
+                                    cmd: false,
+                                })
+                                .collect();
+                            sess.terminal.load_saved_history(&legacy);
                         }
+// === END: [2026-12-08] Восстановление истории вкладки с точными метками времени ===
                         app.tabs.push(Tab::from_session(sess));
                     }
                 }
@@ -819,6 +877,7 @@ impl SshApp {
                     title: t.title.clone(),
                     profile: None,
                     history_lines: Vec::new(),
+                    history: Vec::new(),
                     panes: t.panes.iter().map(|p| p.to_saved_pane(max_lines)).collect(),
                     layout: Some(t.layout.to_saved()),
                     active_pane: t.active_pane,
@@ -858,6 +917,7 @@ impl eframe::App for SshApp {
             || self.renaming_tab_index.is_some()
             || self.show_sftp_mkdir
             || self.key_paste_target.is_some()
+            || self.sync_merge_plan.is_some()
             || ctx.egui_wants_keyboard_input();
         let primary_mod = self.profile_store.hotkeys.primary_modifier;
         let fkey_mod = self.profile_store.hotkeys.android_fkey_modifier;
@@ -1322,7 +1382,8 @@ impl eframe::App for SshApp {
             || self.renaming_tab_index.is_some()
             || self.show_sftp_mkdir
             || (cfg!(not(target_os = "android")) && self.key_picker_target.is_some())
-            || self.key_paste_target.is_some();
+            || self.key_paste_target.is_some()
+            || self.sync_merge_plan.is_some();
 
         let wants_kb_elsewhere = ctx.egui_wants_keyboard_input()
             && ctx.memory(|m| m.focused()) != Some(term_id);
@@ -1385,6 +1446,65 @@ impl eframe::App for SshApp {
             self.render_key_modals(ctx);
         }
 // === END: [2026-12-01] Модальные окна выбора и импорта приватного SSH-ключа ===
+
+// === START: [2026-12-08] Обработка фоновых событий синхронизации, SAF-пикера и окна Diff & Merge ===
+        #[cfg(target_os = "android")]
+        if let Some((uri, name)) = crate::take_android_sync_uri_picked() {
+            self.profile_store.sync_config.linked_file_path = uri;
+            self.profile_store.sync_config.linked_file_label = name;
+            self.save_config_now();
+            self.sync_status = Some(("✓ Файл синхронизации привязан".to_string(), false));
+        }
+
+        if !self.sync_startup_checked && self.startup_time.elapsed() >= Duration::from_secs(2) {
+            self.sync_startup_checked = true;
+            if self.profile_store.sync_config.check_on_startup
+                && self.sync_master_password.chars().count() >= crate::sync::MIN_MASTER_PASSWORD_LEN
+            {
+                self.start_sync_pull_and_diff(true);
+            }
+        }
+
+        if let Some(rx) = &self.sync_rx {
+            if let Ok(ev) = rx.try_recv() {
+                self.sync_busy = false;
+                self.sync_rx = None;
+                match ev {
+                    SyncBgEvent::LoadedBundle { bundle, write_back } => {
+                        let plan = crate::sync::build_merge_plan(
+                            &self.profile_store,
+                            *bundle,
+                            write_back,
+                        );
+                        if plan.is_empty() {
+                            self.sync_status = Some((
+                                "✓ Все данные идентичны, изменений не требуется".to_string(),
+                                false,
+                            ));
+                        } else {
+                            self.sync_merge_plan = Some(plan);
+                        }
+                    }
+                    SyncBgEvent::UploadedOk(msg) => {
+                        self.profile_store.sync_config.last_synced_at =
+                            Some(chrono::Local::now().timestamp());
+                        self.save_config_now();
+                        self.sync_status = Some((msg, false));
+                    }
+                    SyncBgEvent::NoRemoteFile(msg) => {
+                        self.sync_status = Some((msg, false));
+                    }
+                    SyncBgEvent::Error(err) => {
+                        self.sync_status = Some((format!("⚠ {err}"), true));
+                    }
+                }
+            }
+        }
+
+        if self.sync_merge_plan.is_some() {
+            self.render_sync_merge_modal(ctx);
+        }
+// === END: [2026-12-08] Обработка фоновых событий синхронизации, SAF-пикера и окна Diff & Merge ===
 
         let dropped_files = ctx.input(|i| i.raw.dropped_files.clone());
         if !dropped_files.is_empty() {
@@ -1463,6 +1583,12 @@ impl eframe::App for SshApp {
 // === START: [2026-11-30] Передача timestamp_mode в PaneRenderCtx ===
                     timestamp_mode: self.profile_store.timestamp_mode,
 // === END: [2026-11-30] Передача timestamp_mode в PaneRenderCtx ===
+// === START: [2026-12-08] Передача параметров автодополнения в PaneRenderCtx ===
+                    autocomplete_mode: self.profile_store.autocomplete_mode,
+                    notify_prompt_exclude: &self.profile_store.notify_prompt_exclude,
+                    autocomplete_ui: &mut self.autocomplete_ui,
+                    tab_idx: self.active_tab_index,
+// === END: [2026-12-08] Передача параметров автодополнения в PaneRenderCtx ===
                     term_id,
                     active_pane: tab.active_pane,
                     total_panes,

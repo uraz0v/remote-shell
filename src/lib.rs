@@ -1,9 +1,11 @@
-// === START: [2026-12-01] Общая библиотека Urazov SSH с точками входа для Desktop и Android (NativeActivity) ===
+// === START: [2026-12-08] Общая библиотека Remote Shell (com.remoteshell.app) с модулями autocomplete и sync ===
 pub mod app;
+pub mod autocomplete;
 pub mod ppk;
 pub mod profile;
 pub mod rdp;
 pub mod session;
+pub mod sync;
 pub mod terminal;
 
 use app::SshApp;
@@ -52,20 +54,20 @@ fn sample_icon_pixel(u: f32, v: f32) -> (f32, f32, f32, f32) {
     }
     let alpha = 1.0 - smoothstep(-0.008, 0.008, d_outer);
 
-    let mut r = 12.0 + (1.0 - v) * 14.0;
-    let mut g = 18.0 + (1.0 - v) * 20.0;
-    let mut b = 30.0 + (1.0 - v) * 32.0;
+    let mut r = 9.0 + (1.0 - v) * 13.0;
+    let mut g = 15.0 + (1.0 - v) * 21.0;
+    let mut b = 28.0 + (1.0 - v) * 34.0;
 
     if v < 0.27 {
         let t_bar = 1.0 - smoothstep(0.255, 0.27, v);
-        r = r * (1.0 - t_bar) + 30.0 * t_bar;
-        g = g * (1.0 - t_bar) + 41.0 * t_bar;
-        b = b * (1.0 - t_bar) + 59.0 * t_bar;
+        r = r * (1.0 - t_bar) + 24.0 * t_bar;
+        g = g * (1.0 - t_bar) + 34.0 * t_bar;
+        b = b * (1.0 - t_bar) + 52.0 * t_bar;
     }
 
     let d_div = (v - 0.27).abs();
     if d_div < 0.008 {
-        let t_div = (1.0 - smoothstep(0.0, 0.008, d_div)) * 0.4;
+        let t_div = (1.0 - smoothstep(0.0, 0.008, d_div)) * 0.45;
         r = r * (1.0 - t_div) + 56.0 * t_div;
         g = g * (1.0 - t_div) + 189.0 * t_div;
         b = b * (1.0 - t_div) + 248.0 * t_div;
@@ -77,7 +79,7 @@ fn sample_icon_pixel(u: f32, v: f32) -> (f32, f32, f32, f32) {
         (0.37, 0.175, 34.0, 197.0, 94.0),
     ];
     for (dx, dy, dr, dg, db) in dots {
-        let dd = (u - dx).hypot(v - dy) - 0.024;
+        let dd = (u - dx).hypot(v - dy) - 0.023;
         if dd < 0.008 {
             let t_dot = 1.0 - smoothstep(-0.006, 0.006, dd);
             r = r * (1.0 - t_dot) + dr * t_dot;
@@ -93,9 +95,9 @@ fn sample_icon_pixel(u: f32, v: f32) -> (f32, f32, f32, f32) {
         b = b * (1.0 - t_rim) + 248.0 * t_rim;
     }
 
-    let d_chev = sdf_segment(u, v, 0.18, 0.46, 0.29, 0.56)
-        .min(sdf_segment(u, v, 0.29, 0.56, 0.18, 0.66))
-        - 0.030;
+    let d_chev = sdf_segment(u, v, 0.22, 0.46, 0.39, 0.59)
+        .min(sdf_segment(u, v, 0.39, 0.59, 0.22, 0.72))
+        - 0.036;
     if d_chev < 0.01 {
         let t_c = 1.0 - smoothstep(-0.006, 0.006, d_chev);
         r = r * (1.0 - t_c) + 56.0 * t_c;
@@ -103,25 +105,9 @@ fn sample_icon_pixel(u: f32, v: f32) -> (f32, f32, f32, f32) {
         b = b * (1.0 - t_c) + 248.0 * t_c;
     }
 
-    let (cx, top_y, arc_cy, radius, thickness) = (0.53f32, 0.42f32, 0.62f32, 0.125f32, 0.042f32);
-    let d_left = sdf_segment(u, v, cx - radius, top_y, cx - radius, arc_cy) - thickness;
-    let d_right = sdf_segment(u, v, cx + radius, top_y, cx + radius, arc_cy) - thickness;
-    let d_arc = if v >= arc_cy {
-        ((u - cx).hypot(v - arc_cy) - radius).abs() - thickness
-    } else {
-        1.0
-    };
-    let d_u = d_left.min(d_right).min(d_arc);
-    if d_u < 0.01 {
-        let t_u = 1.0 - smoothstep(-0.006, 0.006, d_u);
-        r = r * (1.0 - t_u) + 244.0 * t_u;
-        g = g * (1.0 - t_u) + 248.0 * t_u;
-        b = b * (1.0 - t_u) + 255.0 * t_u;
-    }
-
-    let d_cur = sdf_rounded_box(u, v, 0.79, 0.73, 0.065, 0.032, 0.012);
-    if d_cur < 0.04 {
-        let glow = (-d_cur.max(0.0) * 45.0).exp() * 0.35;
+    let d_cur = sdf_rounded_box(u, v, 0.55, 0.72, 0.095, 0.034, 0.012);
+    if d_cur < 0.045 {
+        let glow = (-d_cur.max(0.0) * 42.0).exp() * 0.35;
         r = (r + 74.0 * glow).min(255.0);
         g = (g + 222.0 * glow).min(255.0);
         b = (b + 128.0 * glow).min(255.0);
@@ -131,6 +117,36 @@ fn sample_icon_pixel(u: f32, v: f32) -> (f32, f32, f32, f32) {
         r = r * (1.0 - t_cur) + 74.0 * t_cur;
         g = g * (1.0 - t_cur) + 222.0 * t_cur;
         b = b * (1.0 - t_cur) + 128.0 * t_cur;
+    }
+
+    let (nx, ny) = (0.76f32, 0.44f32);
+    let dist_node = (u - nx).hypot(v - ny);
+    let d_node = dist_node - 0.040;
+    if d_node < 0.05 {
+        let glow_n = (-d_node.max(0.0) * 40.0).exp() * 0.40;
+        r = (r + 74.0 * glow_n).min(255.0);
+        g = (g + 222.0 * glow_n).min(255.0);
+        b = (b + 128.0 * glow_n).min(255.0);
+    }
+    if d_node < 0.01 {
+        let t_n = 1.0 - smoothstep(-0.006, 0.006, d_node);
+        r = r * (1.0 - t_n) + 74.0 * t_n;
+        g = g * (1.0 - t_n) + 222.0 * t_n;
+        b = b * (1.0 - t_n) + 128.0 * t_n;
+    }
+    if u >= nx - 0.04 && v <= ny + 0.04 {
+        for (rad, cr, cg, cb) in [
+            (0.105f32, 34.0f32, 211.0f32, 238.0f32),
+            (0.175, 56.0, 189.0, 248.0),
+        ] {
+            let d_arc = (dist_node - rad).abs() - 0.016;
+            if d_arc < 0.01 {
+                let t_a = 1.0 - smoothstep(-0.006, 0.006, d_arc);
+                r = r * (1.0 - t_a) + cr * t_a;
+                g = g * (1.0 - t_a) + cg * t_a;
+                b = b * (1.0 - t_a) + cb * t_a;
+            }
+        }
     }
 
     (r, g, b, alpha)
@@ -193,7 +209,7 @@ pub fn run_desktop() -> Result<(), eframe::Error> {
         .with_inner_size(Vec2::new(ws.width, ws.height))
         .with_min_inner_size(Vec2::new(600.0, 400.0))
         .with_icon(Arc::new(icon))
-        .with_title("Urazov SSH");
+        .with_title("Remote Shell");
     if ws.fullscreen {
         viewport = viewport.with_fullscreen(true);
     } else {
@@ -207,7 +223,7 @@ pub fn run_desktop() -> Result<(), eframe::Error> {
         create_new.instance_descriptor.backends = eframe::wgpu::Backends::METAL;
         create_new.power_preference = eframe::wgpu::PowerPreference::LowPower;
         create_new.device_descriptor = Arc::new(|_adapter| eframe::wgpu::DeviceDescriptor {
-            label: Some("urazov-ssh-metal"),
+            label: Some("remote-shell-metal"),
             required_features: eframe::wgpu::Features::default(),
             required_limits: eframe::wgpu::Limits {
                 max_texture_dimension_2d: 8192,
@@ -242,7 +258,7 @@ pub fn run_desktop() -> Result<(), eframe::Error> {
 // === END: [2026-12-04] Восстановление fullscreen/maximized/размера и отключение встроенного persist_window ===
 
     eframe::run_native(
-        "Urazov SSH",
+        "Remote Shell",
         native_options,
         Box::new(|cc| Ok(Box::new(SshApp::new(cc)))),
     )
@@ -295,7 +311,7 @@ static ANDROID_SPECIAL_KEYS: std::sync::Mutex<Vec<AndroidSpecialKeyEvent>> =
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_urazov_sshclient_MainActivity_nativeOnSpecialKey<'caller>(
+pub extern "system" fn Java_com_remoteshell_app_MainActivity_nativeOnSpecialKey<'caller>(
     _unowned_env: jni::EnvUnowned<'caller>,
     _class: jni::objects::JClass<'caller>,
     key_code: jni::sys::jint,
@@ -323,7 +339,7 @@ static ANDROID_PENDING_LAYOUT: std::sync::atomic::AtomicI8 =
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_urazov_sshclient_MainActivity_nativeOnLayoutChanged<'caller>(
+pub extern "system" fn Java_com_remoteshell_app_MainActivity_nativeOnLayoutChanged<'caller>(
     _unowned_env: jni::EnvUnowned<'caller>,
     _class: jni::objects::JClass<'caller>,
     is_ru: jni::sys::jboolean,
@@ -351,7 +367,7 @@ fn wake_android_ui() {
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_urazov_sshclient_MainActivity_nativeOnKeyFilePicked<'caller>(
+pub extern "system" fn Java_com_remoteshell_app_MainActivity_nativeOnKeyFilePicked<'caller>(
     mut unowned_env: jni::EnvUnowned<'caller>,
     _class: jni::objects::JClass<'caller>,
     path: jni::objects::JString<'caller>,
@@ -371,7 +387,7 @@ pub extern "system" fn Java_com_urazov_sshclient_MainActivity_nativeOnKeyFilePic
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_urazov_sshclient_MainActivity_nativeOnEscapeKey<'caller>(
+pub extern "system" fn Java_com_remoteshell_app_MainActivity_nativeOnEscapeKey<'caller>(
     _unowned_env: jni::EnvUnowned<'caller>,
     _class: jni::objects::JClass<'caller>,
 ) {
@@ -382,7 +398,7 @@ pub extern "system" fn Java_com_urazov_sshclient_MainActivity_nativeOnEscapeKey<
 // === START: [2026-12-01] JNI-колбэки и методы для IME экранной клавиатуры, SFTP-загрузки, уведомлений ===
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_urazov_sshclient_MainActivity_nativeOnImeCommitText<'caller>(
+pub extern "system" fn Java_com_remoteshell_app_MainActivity_nativeOnImeCommitText<'caller>(
     mut unowned_env: jni::EnvUnowned<'caller>,
     _class: jni::objects::JClass<'caller>,
     text: jni::objects::JString<'caller>,
@@ -402,7 +418,7 @@ pub extern "system" fn Java_com_urazov_sshclient_MainActivity_nativeOnImeCommitT
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_urazov_sshclient_MainActivity_nativeOnImeBackspace<'caller>(
+pub extern "system" fn Java_com_remoteshell_app_MainActivity_nativeOnImeBackspace<'caller>(
     _unowned_env: jni::EnvUnowned<'caller>,
     _class: jni::objects::JClass<'caller>,
     count: jni::sys::jint,
@@ -425,7 +441,7 @@ pub fn take_android_ime_events() -> Vec<AndroidImeEvent> {
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_urazov_sshclient_MainActivity_nativeOnSftpUploadPicked<'caller>(
+pub extern "system" fn Java_com_remoteshell_app_MainActivity_nativeOnSftpUploadPicked<'caller>(
     mut unowned_env: jni::EnvUnowned<'caller>,
     _class: jni::objects::JClass<'caller>,
     paths: jni::objects::JObjectArray<'caller, jni::objects::JString<'caller>>,
@@ -512,7 +528,7 @@ static ANDROID_SHOW_EXTRA_KEYS: std::sync::atomic::AtomicBool =
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_urazov_sshclient_MainActivity_nativeOnImeInsetsChanged<'caller>(
+pub extern "system" fn Java_com_remoteshell_app_MainActivity_nativeOnImeInsetsChanged<'caller>(
     _unowned_env: jni::EnvUnowned<'caller>,
     _class: jni::objects::JClass<'caller>,
     bottom_px: jni::sys::jint,
@@ -541,7 +557,7 @@ static ANDROID_SAVE_TABS_REQ: std::sync::atomic::AtomicBool =
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_urazov_sshclient_MainActivity_nativeOnAppStopped<'caller>(
+pub extern "system" fn Java_com_remoteshell_app_MainActivity_nativeOnAppStopped<'caller>(
     _unowned_env: jni::EnvUnowned<'caller>,
     _class: jni::objects::JClass<'caller>,
 ) {
@@ -599,7 +615,7 @@ pub fn android_downloads_dir() -> std::path::PathBuf {
     }) {
         return path;
     }
-    std::path::PathBuf::from("/sdcard/Download/UrazovSSH")
+    std::path::PathBuf::from("/sdcard/Download/RemoteShell")
 }
 // === END: [2026-12-01] JNI-колбэки и методы для SFTP-загрузки, уведомлений, клавиатуры и Alt_R/Ctrl_R ===
 
@@ -743,6 +759,140 @@ pub fn consume_android_escape_frame() {
 }
 // === END: [2026-12-01] JNI-мост с MainActivity (статус-бар, SAF пикер ключей, буфер обмена, Esc) ===
 
+// === START: [2026-12-08] JNI-мост для выбора/создания/чтения/записи/шаринга .rshell файла синхронизации ===
+#[cfg(target_os = "android")]
+static ANDROID_PENDING_SYNC_URI: std::sync::Mutex<Option<(String, String)>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_remoteshell_app_MainActivity_nativeOnSyncUriPicked<'caller>(
+    mut unowned_env: jni::EnvUnowned<'caller>,
+    _class: jni::objects::JClass<'caller>,
+    uri_str: jni::objects::JString<'caller>,
+    display_name: jni::objects::JString<'caller>,
+) {
+    let outcome = unowned_env.with_env(|env| -> jni::errors::Result<()> {
+        let u = uri_str.try_to_string(env)?;
+        let n = display_name.try_to_string(env)?;
+        if !u.is_empty() {
+            if let Ok(mut guard) = ANDROID_PENDING_SYNC_URI.lock() {
+                *guard = Some((u, n));
+            }
+            wake_android_ui();
+        }
+        Ok(())
+    });
+    outcome.resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+}
+
+#[cfg(target_os = "android")]
+pub fn take_android_sync_uri_picked() -> Option<(String, String)> {
+    ANDROID_PENDING_SYNC_URI
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take())
+}
+
+#[cfg(target_os = "android")]
+pub fn android_open_sync_file_picker() {
+    use jni::{jni_sig, jni_str};
+    let _ = with_android_activity(|env, activity| {
+        env.call_method(
+            activity,
+            jni_str!("openSyncFilePicker"),
+            jni_sig!(() -> ()),
+            &[],
+        )?;
+        Ok(())
+    });
+}
+
+#[cfg(target_os = "android")]
+pub fn android_create_sync_file_picker(suggested_name: &str) {
+    use jni::{
+        jni_sig, jni_str,
+        objects::{JString, JValue},
+    };
+    let _ = with_android_activity(|env, activity| {
+        let jname = JString::from_str(env, suggested_name)?;
+        env.call_method(
+            activity,
+            jni_str!("createSyncFilePicker"),
+            jni_sig!((name: JString) -> ()),
+            &[JValue::Object(&jname)],
+        )?;
+        Ok(())
+    });
+}
+
+#[cfg(target_os = "android")]
+pub fn android_read_sync_uri_bytes(uri: &str) -> Option<Vec<u8>> {
+    use jni::{
+        jni_sig, jni_str,
+        objects::{JByteArray, JString, JValue},
+    };
+    with_android_activity(|env, activity| {
+        let juri = JString::from_str(env, uri)?;
+        let obj = env
+            .call_method(
+                activity,
+                jni_str!("readSyncUriBytes"),
+                jni_sig!((uri: JString) -> byte[]),
+                &[JValue::Object(&juri)],
+            )?
+            .l()?;
+        if obj.is_null() {
+            return Ok(None);
+        }
+        let arr = env.cast_local::<JByteArray>(obj)?;
+        let bytes = env.convert_byte_array(&arr)?;
+        Ok(Some(bytes))
+    })
+    .flatten()
+}
+
+#[cfg(target_os = "android")]
+pub fn android_write_sync_uri_bytes(uri: &str, data: &[u8]) -> bool {
+    use jni::{
+        jni_sig, jni_str,
+        objects::{JString, JValue},
+    };
+    with_android_activity(|env, activity| {
+        let juri = JString::from_str(env, uri)?;
+        let jbytes = env.byte_array_from_slice(data)?;
+        let ok = env
+            .call_method(
+                activity,
+                jni_str!("writeSyncUriBytes"),
+                jni_sig!((uri: JString, data: byte[]) -> bool),
+                &[JValue::Object(&juri), JValue::Object(&jbytes)],
+            )?
+            .z()?;
+        Ok(ok)
+    })
+    .unwrap_or(false)
+}
+
+#[cfg(target_os = "android")]
+pub fn android_share_sync_file(path: &str) {
+    use jni::{
+        jni_sig, jni_str,
+        objects::{JString, JValue},
+    };
+    let _ = with_android_activity(|env, activity| {
+        let jpath = JString::from_str(env, path)?;
+        env.call_method(
+            activity,
+            jni_str!("shareSyncFile"),
+            jni_sig!((path: JString) -> ()),
+            &[JValue::Object(&jpath)],
+        )?;
+        Ok(())
+    });
+}
+// === END: [2026-12-08] JNI-мост для выбора/создания/чтения/записи/шаринга .rshell файла синхронизации ===
+
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub fn android_main(app: winit::platform::android::activity::AndroidApp) {
@@ -759,7 +909,7 @@ pub fn android_main(app: winit::platform::android::activity::AndroidApp) {
         eframe::wgpu::Backends::VULKAN | eframe::wgpu::Backends::GL;
     create_new.power_preference = eframe::wgpu::PowerPreference::LowPower;
     create_new.device_descriptor = Arc::new(|_adapter| eframe::wgpu::DeviceDescriptor {
-        label: Some("urazov-ssh-android"),
+        label: Some("remote-shell-android"),
         required_features: eframe::wgpu::Features::default(),
         required_limits: eframe::wgpu::Limits::downlevel_webgl2_defaults()
             .using_resolution(eframe::wgpu::Limits::default()),
@@ -780,7 +930,7 @@ pub fn android_main(app: winit::platform::android::activity::AndroidApp) {
         ..Default::default()
     };
     let _ = eframe::run_native(
-        "Urazov SSH",
+        "Remote Shell",
         native_options,
         Box::new(|cc| Ok(Box::new(SshApp::new(cc)))),
     );

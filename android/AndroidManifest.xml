@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- === START: [2026-12-01] Манифест Android NativeActivity для Urazov SSH (arm64-v8a) === -->
+<!-- === START: [2026-12-08] Манифест Android NativeActivity для Remote Shell (com.remoteshell.app, arm64-v8a) === -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="com.urazov.sshclient"
+    package="com.remoteshell.app"
     android:versionCode="1"
     android:versionName="0.1.0">
 
@@ -20,7 +20,14 @@
         android:hardwareAccelerated="true"
         android:hasCode="true"
         android:icon="@mipmap/ic_launcher"
-        android:label="Urazov SSH">
+        android:label="Remote Shell">
+        <!-- === START: [2026-12-08] ContentProvider для безопасного шаринга .rshell файла синхронизации === -->
+        <provider
+            android:name=".SyncFileProvider"
+            android:authorities="com.remoteshell.app.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+        <!-- === END: [2026-12-08] ContentProvider для безопасного шаринга .rshell файла синхронизации === -->
         <activity
             android:name=".MainActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode"

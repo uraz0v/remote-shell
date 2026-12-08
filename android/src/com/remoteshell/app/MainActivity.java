@@ -1,5 +1,6 @@
-// === START: [2026-12-01] MainActivity для Android (Heads-Up уведомления, ImeBridgeView, SAF пикер/SFTP, живой статус-бар, Esc) ===
-package com.urazov.sshclient;
+// === START: [2026-12-08] MainActivity для Remote Shell (com.remoteshell.app) ===
+package com.remoteshell.app;
+// === END: [2026-12-08] MainActivity для Remote Shell (com.remoteshell.app) ===
 
 import android.Manifest;
 import android.app.NativeActivity;
@@ -54,12 +55,16 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 public class MainActivity extends NativeActivity {
-    private static final String TAG = "UrazovSSH";
-    private static final String NOTIF_CHANNEL_ID = "urazov_ssh_commands_v2";
+    private static final String TAG = "RemoteShell";
+    private static final String NOTIF_CHANNEL_ID = "remote_shell_commands_v1";
     private static final int REQUEST_PICK_KEY_FILE = 4101;
     private static final int REQUEST_PICK_SFTP_FILES = 4102;
     private static final int REQUEST_PICK_SFTP_FOLDER = 4103;
     private static final int REQUEST_POST_NOTIF = 4104;
+    // === START: [2026-12-08] Коды запросов SAF для выбора/создания файла синхронизации ===
+    private static final int REQUEST_PICK_SYNC_FILE = 4105;
+    private static final int REQUEST_CREATE_SYNC_FILE = 4106;
+    // === END: [2026-12-08] Коды запросов SAF для выбора/создания файла синхронизации ===
     private static final int MAX_KEY_FILE_BYTES = 512 * 1024;
 
     private volatile boolean hideStatusBar = true;
@@ -89,6 +94,9 @@ public class MainActivity extends NativeActivity {
     private static native void nativeOnLayoutChanged(boolean isRu);
     private static native void nativeOnImeInsetsChanged(int bottomPx, boolean showExtraKeys);
     private static native void nativeOnAppStopped();
+    // === START: [2026-12-08] JNI-колбэк выбора/создания файла синхронизации ===
+    private static native void nativeOnSyncUriPicked(String uriString, String displayName);
+    // === END: [2026-12-08] JNI-колбэк выбора/создания файла синхронизации ===
     // === END: [2026-12-04] JNI-мост для навигационных и функциональных клавиш (Home/End/PageUp/PageDown и др.) и раскладки ===
 
     private class TerminalInputConnection extends BaseInputConnection {
@@ -769,7 +777,7 @@ public class MainActivity extends NativeActivity {
             if (nm != null && nm.getNotificationChannel(NOTIF_CHANNEL_ID) == null) {
                 NotificationChannel ch = new NotificationChannel(
                         NOTIF_CHANNEL_ID,
-                        "Urazov SSH (уведомления)",
+                        "Remote Shell (уведомления)",
                         NotificationManager.IMPORTANCE_HIGH
                 );
                 ch.setDescription("Всплывающие уведомления о завершении команд");
@@ -794,7 +802,7 @@ public class MainActivity extends NativeActivity {
                             ? new Notification.Builder(MainActivity.this, NOTIF_CHANNEL_ID)
                             : new Notification.Builder(MainActivity.this);
                     builder.setSmallIcon(android.R.drawable.stat_notify_more)
-                            .setContentTitle(title != null ? title : "Urazov SSH")
+                            .setContentTitle(title != null ? title : "Remote Shell")
                             .setContentText(body != null ? body : "")
                             .setDefaults(Notification.DEFAULT_ALL)
                             .setAutoCancel(true);
@@ -815,7 +823,7 @@ public class MainActivity extends NativeActivity {
 
     public String getDownloadsDirPath() {
         File dl = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
-        File target = new File(dl, "UrazovSSH");
+        File target = new File(dl, "RemoteShell");
         if (!target.exists()) {
             //noinspection ResultOfMethodCallIgnored
             target.mkdirs();
@@ -1000,6 +1008,28 @@ public class MainActivity extends NativeActivity {
             }
             return;
         }
+        // === START: [2026-12-08] Обработка выбора/создания .rshell файла синхронизации через SAF ===
+        if (requestCode == REQUEST_PICK_SYNC_FILE || requestCode == REQUEST_CREATE_SYNC_FILE) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                Uri uri = data.getData();
+                try {
+                    int flags = Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
+                    getContentResolver().takePersistableUriPermission(uri, flags);
+                } catch (Exception ignored) {
+                    try {
+                        getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    } catch (Exception ignored2) {
+                    }
+                }
+                String name = queryDisplayName(uri);
+                try {
+                    nativeOnSyncUriPicked(uri.toString(), name != null ? name : "sync.rshell");
+                } catch (UnsatisfiedLinkError ignored) {
+                }
+            }
+            return;
+        }
+        // === END: [2026-12-08] Обработка выбора/создания .rshell файла синхронизации через SAF ===
         super.onActivityResult(requestCode, resultCode, data);
     }
 
@@ -1203,12 +1233,129 @@ public class MainActivity extends NativeActivity {
                 try {
                     ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
                     if (cm != null) {
-                        cm.setPrimaryClip(ClipData.newPlainText("Urazov SSH", text != null ? text : ""));
+                        cm.setPrimaryClip(ClipData.newPlainText("Remote Shell", text != null ? text : ""));
                     }
                 } catch (Exception ignored) {
                 }
             }
         });
     }
+
+    // === START: [2026-12-08] Методы SAF и Share для синхронизации настроек (облака, SMB-шары, проводник) ===
+    public void openSyncFilePicker() {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                        | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+                intent.setType("*/*");
+                try {
+                    startActivityForResult(intent, REQUEST_PICK_SYNC_FILE);
+                } catch (Exception ignored) {
+                }
+            }
+        });
+    }
+
+    public void createSyncFilePicker(final String suggestedName) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                        | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+                intent.setType("application/octet-stream");
+                intent.putExtra(Intent.EXTRA_TITLE,
+                        suggestedName != null && !suggestedName.isEmpty() ? suggestedName : "remote-shell-sync.rshell");
+                try {
+                    startActivityForResult(intent, REQUEST_CREATE_SYNC_FILE);
+                } catch (Exception ignored) {
+                }
+            }
+        });
+    }
+
+    public byte[] readSyncUriBytes(String uriString) {
+        if (uriString == null || uriString.isEmpty()) {
+            return null;
+        }
+        try (InputStream in = getContentResolver().openInputStream(Uri.parse(uriString))) {
+            if (in == null) {
+                return null;
+            }
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                bos.write(buf, 0, n);
+            }
+            return bos.toByteArray();
+        } catch (Exception e) {
+            Log.e(TAG, "readSyncUriBytes failed", e);
+            return null;
+        }
+    }
+
+    public boolean writeSyncUriBytes(String uriString, byte[] data) {
+        if (uriString == null || uriString.isEmpty() || data == null) {
+            return false;
+        }
+        try (java.io.OutputStream out = getContentResolver().openOutputStream(Uri.parse(uriString), "wt")) {
+            if (out == null) {
+                return false;
+            }
+            out.write(data);
+            out.flush();
+            return true;
+        } catch (Exception e) {
+            Log.e(TAG, "writeSyncUriBytes failed", e);
+            return false;
+        }
+    }
+
+    public void shareSyncFile(final String filePath) {
+        if (filePath == null || filePath.isEmpty()) {
+            return;
+        }
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    File src = new File(filePath);
+                    if (!src.exists()) {
+                        return;
+                    }
+                    File shareDir = new File(getCacheDir(), "sync_share");
+                    if (!shareDir.exists()) {
+                        //noinspection ResultOfMethodCallIgnored
+                        shareDir.mkdirs();
+                    }
+                    File dst = new File(shareDir, src.getName());
+                    try (java.io.FileInputStream in = new java.io.FileInputStream(src);
+                         FileOutputStream out = new FileOutputStream(dst, false)) {
+                        byte[] buf = new byte[16384];
+                        int n;
+                        while ((n = in.read(buf)) != -1) {
+                            out.write(buf, 0, n);
+                        }
+                    }
+                    Uri uri = SyncFileProvider.uriForFile(dst);
+                    Intent send = new Intent(Intent.ACTION_SEND);
+                    send.setType("application/octet-stream");
+                    send.putExtra(Intent.EXTRA_STREAM, uri);
+                    send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    startActivity(Intent.createChooser(send, "Поделиться настройками Remote Shell"));
+                } catch (Exception e) {
+                    Log.e(TAG, "shareSyncFile failed", e);
+                }
+            }
+        });
+    }
+    // === END: [2026-12-08] Методы SAF и Share для синхронизации настроек (облака, SMB-шары, проводник) ===
 }
 // === END: [2026-12-01] MainActivity для Android (Heads-Up уведомления, ImeBridgeView, SAF пикер/SFTP, живой статус-бар, Esc) ===

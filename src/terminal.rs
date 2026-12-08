@@ -3,7 +3,7 @@
 // === START: [2026-11-30] Импорт BTreeMap и chrono для меток времени строк ===
 use chrono::{Local, NaiveDate, TimeZone};
 // === END: [2026-11-30] Импорт BTreeMap и chrono для меток времени строк ===
-use crate::profile::TerminalTheme;
+use crate::profile::{SavedHistoryLine, TerminalTheme};
 use egui::Color32;
 // === START: [2026-11-30] Импорт Cow для zero-alloc нормализации ANSI-последовательностей ===
 use std::borrow::Cow;
@@ -18,9 +18,13 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use vt100::{Color as VtColor, Parser};
 // === END: [2026-11-27] Импорты AtomicU64 и Instant для отслеживания активности и прогресса ===
 
-// === START: [2026-11-27] Настраиваемый лимит scrollback и оптимизация памяти (192 КБ raw_history) ===
-const MAX_RAW_HISTORY_BYTES: usize = 192 * 1024;
+// === START: [2026-12-08] Динамический лимит raw_history пропорционально scrollback_lines ===
 static GLOBAL_SCROLLBACK_LINES: AtomicUsize = AtomicUsize::new(2000);
+
+fn max_raw_history_bytes() -> usize {
+    (GLOBAL_SCROLLBACK_LINES.load(Ordering::Relaxed) * 160).clamp(192 * 1024, 2 * 1024 * 1024)
+}
+// === END: [2026-12-08] Динамический лимит raw_history пропорционально scrollback_lines ===
 
 pub fn set_global_scrollback(lines: usize) {
     GLOBAL_SCROLLBACK_LINES.store(lines.clamp(200, 10000), Ordering::Relaxed);
@@ -741,19 +745,23 @@ fn process_chunk_tracking_scroll(
                 end_abs.saturating_sub(512)
             };
             for abs_r in from_abs..=end_abs {
-                ts.stamps
-                    .entry(abs_r)
-                    .and_modify(|st| {
-                        if !st.is_command {
-                            st.unix_secs = now_sec;
-                        }
-                    })
-                    .or_insert(LineStamp {
-                        unix_secs: now_sec,
-                        is_command: false,
-                    });
+                if now_sec > 0 {
+                    ts.stamps
+                        .entry(abs_r)
+                        .and_modify(|st| {
+                            if !st.is_command {
+                                st.unix_secs = now_sec;
+                            }
+                        })
+                        .or_insert(LineStamp {
+                            unix_secs: now_sec,
+                            is_command: false,
+                        });
+                } else if ts.stamps.get(&abs_r).is_some_and(|s| !s.is_command) {
+                    ts.stamps.remove(&abs_r);
+                }
             }
-        } else {
+        } else if now_sec > 0 {
             ts.stamps
                 .entry(end_abs)
                 .and_modify(|st| {
@@ -765,6 +773,8 @@ fn process_chunk_tracking_scroll(
                     unix_secs: now_sec,
                     is_command: false,
                 });
+        } else if ts.stamps.get(&end_abs).is_some_and(|s| !s.is_command) {
+            ts.stamps.remove(&end_abs);
         }
 
         let keep_from = ts.total_scrolled.saturating_sub(sb_cap as u64 + 64);
@@ -1043,7 +1053,7 @@ impl SharedTerminal {
             }
             hist.extend(data);
 // === START: [2026-11-30] Безопасная обрезка raw_history по границам строк и UTF-8 ===
-            trim_raw_history(&mut hist, MAX_RAW_HISTORY_BYTES);
+            trim_raw_history(&mut hist, max_raw_history_bytes());
 // === END: [2026-11-30] Безопасная обрезка raw_history по границам строк и UTF-8 ===
         }
 
@@ -1223,7 +1233,7 @@ impl SharedTerminal {
         if marked {
             if let Ok(mut hist) = self.raw_history.lock() {
                 hist.extend(format!("\x1b]7770;C;{}\x07", now_sec).as_bytes());
-                trim_raw_history(&mut hist, MAX_RAW_HISTORY_BYTES);
+                trim_raw_history(&mut hist, max_raw_history_bytes());
             }
         }
     }
@@ -1368,7 +1378,354 @@ impl SharedTerminal {
             lines
         }
     }
+}
 // === END: [2026-12-04] Чтение полной истории (включая scrollback) в пределах scrollback_lines ===
+
+// === START: [2026-12-08] Сохранение и восстановление истории с точными метками времени, флагом команды и SGR-цветами ===
+pub fn is_history_banner_line(s: &str) -> bool {
+    let t = s.trim();
+    t == "--- [История прошлой сессии] ---"
+        || t == "--- [Новая сессия] ---"
+        || t == "─── [История прошлой сессии] ───"
+        || t == "─── [Новая сессия] ───"
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CellSgrAttr {
+    fg: VtColor,
+    bg: VtColor,
+    bold: bool,
+    underline: bool,
+    inverse: bool,
+}
+
+impl Default for CellSgrAttr {
+    fn default() -> Self {
+        Self {
+            fg: VtColor::Default,
+            bg: VtColor::Default,
+            bold: false,
+            underline: false,
+            inverse: false,
+        }
+    }
+}
+
+fn push_sgr_diff(out: &mut String, prev: CellSgrAttr, next: CellSgrAttr) {
+    if prev == next {
+        return;
+    }
+    if next == CellSgrAttr::default() {
+        out.push_str("\x1b[0m");
+        return;
+    }
+    let mut codes: Vec<String> = Vec::new();
+    let need_reset = (prev.bold && !next.bold)
+        || (prev.underline && !next.underline)
+        || (prev.inverse && !next.inverse);
+    if need_reset {
+        codes.push("0".to_string());
+    }
+    if next.bold && (need_reset || !prev.bold) {
+        codes.push("1".to_string());
+    }
+    if next.underline && (need_reset || !prev.underline) {
+        codes.push("4".to_string());
+    }
+    if next.inverse && (need_reset || !prev.inverse) {
+        codes.push("7".to_string());
+    }
+    if need_reset || prev.fg != next.fg {
+        match next.fg {
+            VtColor::Default => codes.push("39".to_string()),
+            VtColor::Idx(i) if i < 8 => codes.push((30 + i).to_string()),
+            VtColor::Idx(i) if i < 16 => codes.push((90 + (i - 8)).to_string()),
+            VtColor::Idx(i) => codes.push(format!("38;5;{i}")),
+            VtColor::Rgb(r, g, b) => codes.push(format!("38;2;{r};{g};{b}")),
+        }
+    }
+    if need_reset || prev.bg != next.bg {
+        match next.bg {
+            VtColor::Default => codes.push("49".to_string()),
+            VtColor::Idx(i) if i < 8 => codes.push((40 + i).to_string()),
+            VtColor::Idx(i) if i < 16 => codes.push((100 + (i - 8)).to_string()),
+            VtColor::Idx(i) => codes.push(format!("48;5;{i}")),
+            VtColor::Rgb(r, g, b) => codes.push(format!("48;2;{r};{g};{b}")),
+        }
+    }
+    if !codes.is_empty() {
+        out.push_str("\x1b[");
+        out.push_str(&codes.join(";"));
+        out.push('m');
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ActivePromptInput {
+    pub prompt_prefix: String,
+    pub typed_before_cursor: String,
+    pub tail_after_cursor: String,
+    pub cursor_row: u16,
+    pub cursor_col: u16,
+}
+
+impl SharedTerminal {
+    pub fn get_history_entries(&self, max_lines: usize) -> Vec<SavedHistoryLine> {
+        if max_lines == 0 {
+            return Vec::new();
+        }
+        let Ok(mut parser) = self.parser.lock() else {
+            return Vec::new();
+        };
+        let Ok(ts_guard) = self.timestamps.lock() else {
+            return Vec::new();
+        };
+        let saved_sb = parser.screen().scrollback();
+        let is_alt = parser.screen().alternate_screen();
+        let (rows_nz, cols_nz) = parser.screen().size();
+        let (rows, cols) = (rows_nz.get(), cols_nz.get());
+        if rows == 0 || cols == 0 {
+            return Vec::new();
+        }
+
+        let max_sb = if is_alt {
+            0
+        } else {
+            parser.screen_mut().set_scrollback(usize::MAX);
+            parser.screen().scrollback()
+        };
+        let total_rows = max_sb + (rows as usize);
+        let start_phys = total_rows.saturating_sub(max_lines.saturating_mul(2).max(rows as usize));
+
+        let mut entries: Vec<SavedHistoryLine> = Vec::new();
+        let mut cur_plain = String::new();
+        let mut cur_cells: Vec<(String, CellSgrAttr)> = Vec::new();
+        let mut cur_ts: Option<i64> = None;
+        let mut cur_cmd = false;
+        let mut phys = start_phys;
+
+        while phys < total_rows {
+            let (vis_start, vis_end) = if phys < max_sb {
+                let sb = max_sb - phys;
+                parser.screen_mut().set_scrollback(sb);
+                let chunk = (rows as usize).min(total_rows - phys);
+                (0usize, chunk)
+            } else {
+                parser.screen_mut().set_scrollback(0);
+                (phys - max_sb, rows as usize)
+            };
+            let screen = parser.screen();
+            for (offset, vis_r) in (vis_start..vis_end).enumerate() {
+                let cur_phys = phys + offset;
+                let abs_row = (ts_guard.total_scrolled + cur_phys as u64).checked_sub(max_sb as u64);
+                if let Some(stamp) = abs_row.and_then(|ar| ts_guard.stamps.get(&ar)) {
+                    if stamp.is_command {
+                        cur_cmd = true;
+                        cur_ts = Some(stamp.unix_secs);
+                    } else if cur_ts.is_none() {
+                        cur_ts = Some(stamp.unix_secs);
+                    }
+                }
+
+                for c in 0..cols {
+                    if let Some(cell) = screen.cell(vis_r as u16, c) {
+                        if cell.is_wide_continuation() {
+                            continue;
+                        }
+                        let ch_str = if cell.has_contents() {
+                            cell.contents().to_string()
+                        } else {
+                            " ".to_string()
+                        };
+                        let attr = CellSgrAttr {
+                            fg: cell.fgcolor(),
+                            bg: cell.bgcolor(),
+                            bold: cell.bold(),
+                            underline: cell.underline(),
+                            inverse: cell.inverse(),
+                        };
+                        cur_plain.push_str(&ch_str);
+                        cur_cells.push((ch_str, attr));
+                    }
+                }
+
+                if !(screen.row_wrapped(vis_r as u16) && cur_phys + 1 < total_rows) {
+                    let trimmed = cur_plain.trim_end().to_string();
+                    if !trimmed.is_empty() && !is_history_banner_line(&trimmed) {
+                        while cur_cells
+                            .last()
+                            .is_some_and(|(s, a)| s == " " && *a == CellSgrAttr::default())
+                        {
+                            cur_cells.pop();
+                        }
+                        let has_custom_sgr = cur_cells
+                            .iter()
+                            .any(|(_, a)| *a != CellSgrAttr::default());
+                        let fmt = if has_custom_sgr {
+                            let mut sgr = String::with_capacity(trimmed.len() + 32);
+                            let mut prev_attr = CellSgrAttr::default();
+                            for (txt, attr) in &cur_cells {
+                                push_sgr_diff(&mut sgr, prev_attr, *attr);
+                                sgr.push_str(txt);
+                                prev_attr = *attr;
+                            }
+                            if prev_attr != CellSgrAttr::default() {
+                                sgr.push_str("\x1b[0m");
+                            }
+                            Some(sgr)
+                        } else {
+                            None
+                        };
+                        entries.push(SavedHistoryLine {
+                            text: trimmed,
+                            fmt,
+                            ts: cur_ts.filter(|&t| t > 0),
+                            cmd: cur_cmd,
+                        });
+                    }
+                    cur_plain.clear();
+                    cur_cells.clear();
+                    cur_ts = None;
+                    cur_cmd = false;
+                }
+            }
+            phys += vis_end - vis_start;
+        }
+        parser.screen_mut().set_scrollback(saved_sb);
+        if entries.len() > max_lines {
+            entries.split_off(entries.len() - max_lines)
+        } else {
+            entries
+        }
+    }
+
+    pub fn load_saved_history(&self, entries: &[SavedHistoryLine]) {
+        let filtered: Vec<&SavedHistoryLine> = entries
+            .iter()
+            .filter(|e| !e.text.trim().is_empty() && !is_history_banner_line(&e.text))
+            .collect();
+        if filtered.is_empty() {
+            return;
+        }
+        let mut buf: Vec<u8> = Vec::with_capacity(filtered.len() * 64 + 128);
+        buf.extend_from_slice(
+            b"\x1b]7770;T;0\x07\x1b[90m\xE2\x94\x80\xE2\x94\x80\xE2\x94\x80 [\xD0\x98\xD1\x81\xD1\x82\xD0\xBE\xD1\x80\xD0\xB8\xD1\x8F \xD0\xBF\xD1\x80\xD0\xBE\xD1\x88\xD0\xBB\xD0\xBE\xD0\xB9 \xD1\x81\xD0\xB5\xD1\x81\xD1\x81\xD0\xB8\xD0\xB8] \xE2\x94\x80\xE2\x94\x80\xE2\x94\x80\x1b[0m\r\n",
+        );
+        for e in &filtered {
+            let sec = e.ts.unwrap_or(0);
+            buf.extend_from_slice(format!("\x1b]7770;T;{sec}\x07").as_bytes());
+            if let Some(fmt) = &e.fmt {
+                buf.extend_from_slice(fmt.as_bytes());
+                if !fmt.ends_with("\x1b[0m") {
+                    buf.extend_from_slice(b"\x1b[0m");
+                }
+            } else {
+                buf.extend_from_slice(e.text.as_bytes());
+            }
+            if e.cmd && sec > 0 {
+                buf.extend_from_slice(format!("\x1b]7770;C;{sec}\x07").as_bytes());
+            }
+            buf.extend_from_slice(b"\r\n");
+        }
+        buf.extend_from_slice(
+            b"\x1b]7770;T;0\x07\x1b[90m\xE2\x94\x80\xE2\x94\x80\xE2\x94\x80 [\xD0\x9D\xD0\xBE\xD0\xB2\xD0\xB0\xD1\x8F \xD1\x81\xD0\xB5\xD1\x81\xD1\x81\xD0\xB8\xD1\x8F] \xE2\x94\x80\xE2\x94\x80\xE2\x94\x80\x1b[0m\r\n",
+        );
+
+        if let Ok(mut hist) = self.raw_history.lock() {
+            hist.extend(&buf);
+            trim_raw_history(&mut hist, max_raw_history_bytes());
+        }
+        let sb_cap = GLOBAL_SCROLLBACK_LINES.load(Ordering::Relaxed);
+        if let (Ok(mut parser), Ok(mut ts)) = (self.parser.lock(), self.timestamps.lock()) {
+            replay_history_with_timestamps(&buf, &mut parser, &mut ts, 0, sb_cap);
+        }
+        self.output_seq.fetch_add(1, Ordering::Relaxed);
+        self.request_repaint();
+    }
+
+    pub fn extract_active_prompt_input(&self, exclude_csv: &str) -> Option<ActivePromptInput> {
+        let Ok(parser) = self.parser.lock() else {
+            return None;
+        };
+        let screen = parser.screen();
+        if screen.alternate_screen() || screen.scrollback() > 0 || screen.hide_cursor() {
+            return None;
+        }
+        let (rows_nz, cols_nz) = screen.size();
+        let (rows, cols) = (rows_nz.get(), cols_nz.get());
+        let (cur_row, cur_col) = screen.cursor_position();
+        if cur_row >= rows || cur_col >= cols {
+            return None;
+        }
+
+        let mut start_r = cur_row;
+        while start_r > 0 && screen.row_wrapped(start_r - 1) {
+            start_r -= 1;
+        }
+        let mut end_r = cur_row;
+        while end_r + 1 < rows && screen.row_wrapped(end_r) {
+            end_r += 1;
+        }
+
+        let mut before_cursor = String::new();
+        let mut after_cursor = String::new();
+        for r in start_r..=end_r {
+            for c in 0..cols {
+                let ch_str = screen
+                    .cell(r, c)
+                    .filter(|cell| !cell.is_wide_continuation())
+                    .map(|cell| {
+                        if cell.has_contents() {
+                            cell.contents().to_string()
+                        } else {
+                            " ".to_string()
+                        }
+                    })
+                    .unwrap_or_default();
+                if r < cur_row || (r == cur_row && c < cur_col) {
+                    before_cursor.push_str(&ch_str);
+                } else {
+                    after_cursor.push_str(&ch_str);
+                }
+            }
+        }
+
+        let lower_before = before_cursor.to_lowercase();
+        if lower_before.contains("password:")
+            || lower_before.contains("passphrase")
+            || lower_before.contains("пароль:")
+        {
+            return None;
+        }
+
+        let mut best_split: Option<usize> = None;
+        for sep in ["# ", "$ ", "% ", "> "] {
+            if let Some(pos) = before_cursor.find(sep) {
+                let prefix = before_cursor[..pos + sep.len()].trim_end();
+                let excluded = exclude_csv
+                    .split(',')
+                    .map(|s| s.trim())
+                    .any(|ex| !ex.is_empty() && prefix.ends_with(ex));
+                if !excluded {
+                    best_split = Some(pos + sep.len());
+                    break;
+                }
+            }
+        }
+        let split_idx = best_split?;
+        let prompt_prefix = before_cursor[..split_idx].to_string();
+        let typed_before_cursor = before_cursor[split_idx..].to_string();
+        let tail_after_cursor = after_cursor.trim_end().to_string();
+
+        Some(ActivePromptInput {
+            prompt_prefix,
+            typed_before_cursor,
+            tail_after_cursor,
+            cursor_row: cur_row,
+            cursor_col: cur_col,
+        })
+    }
+// === END: [2026-12-08] Сохранение и восстановление истории с точными метками времени, флагом команды и SGR-цветами ===
 // === END: [2026-11-27] Реализация Reflow при изменении ширины и сохранения истории экрана ===
 
 // === START: [2026-12-04] Привязка выделения к абсолютным строкам (total_scrolled) ===
@@ -2555,7 +2912,39 @@ mod tests {
         assert_eq!(hist.last().map(String::as_str), Some("line_040"));
     }
 // === END: [2026-12-04] Тест чтения полной истории из scrollback-буфера (get_history_lines) ===
-// === END: [2026-11-30] Unit-тесты выделения слова по двойному клику, строки по тройному и склейки row_wrapped ===
+// === START: [2026-12-08] Unit-тест сохранения и восстановления истории с точными метками времени и reflow ===
+    #[test]
+    fn saved_history_entries_preserve_timestamps_commands_and_reflow() {
+        let term = SharedTerminal::new(60, 10);
+        term.write_bytes(b"\x1b[32muragan@mac\x1b[0m ~ % ls -la");
+        term.mark_command_timestamp();
+        term.write_bytes(b"\r\nfile1.txt\r\n");
+
+        let mut entries = term.get_history_entries(50);
+        assert!(entries.len() >= 2);
+        entries[0].ts = Some(1_700_000_100);
+        entries[0].cmd = true;
+        entries[1].ts = Some(1_700_000_105);
+        entries[1].cmd = false;
+
+        let restored = SharedTerminal::new(60, 10);
+        restored.load_saved_history(&entries);
+        let stamps = restored.visible_line_stamps(10, 0);
+        // Строка 0 — рамка "─── [История прошлой сессии] ───", без метки времени
+        assert!(stamps[0].is_none());
+        // Строка 1 — команда с cmd = true и временем 1_700_000_100
+        assert_eq!(stamps[1].map(|s| (s.unix_secs, s.is_command)), Some((1_700_000_100, true)));
+        // Строка 2 — вывод с cmd = false и временем 1_700_000_105
+        assert_eq!(stamps[2].map(|s| (s.unix_secs, s.is_command)), Some((1_700_000_105, false)));
+
+        // После resize/reflow метки сохраняются, а рамки не дублируются при повторном сохранении
+        restored.resize(10, 45);
+        let stamps_after = restored.visible_line_stamps(10, 0);
+        assert_eq!(stamps_after[1].map(|s| (s.unix_secs, s.is_command)), Some((1_700_000_100, true)));
+        let re_saved = restored.get_history_entries(50);
+        assert!(!re_saved.iter().any(|e| super::is_history_banner_line(&e.text)));
+    }
+// === END: [2026-12-08] Unit-тест сохранения и восстановления истории с точными метками времени и reflow ===
 }
 // === END: [2026-11-30] Unit-тесты подсветки, прогресса и безопасной обрезки raw_history ===
 // === END: [2026-11-27] Семантическая подсветка вывода терминала (IPv4, IPv6, MAC, URL, ошибки и статусы) ===

@@ -3,9 +3,9 @@ use super::hotkeys::{escape_pressed, is_escape_key, key_to_str};
 use super::{KeyPickerTarget, ProfileFilter, SettingsTab, SshApp};
 use crate::profile::{
     delete_vault_password, import_ssh_key_content, load_vault_password, save_vault_password,
-    uuid_simple, vault_key_for_credential, vault_key_for_profile, AuthType, DefaultSshKeyMode,
-    HighlightSettings, HotkeyBinding, HotkeySettings, PrimaryHotkeyModifier, Profile,
-    ProtocolKind, RdpQuality, SavedCredential,
+    uuid_simple, vault_key_for_credential, vault_key_for_profile, AuthType, AutocompleteMode,
+    DefaultSshKeyMode, HighlightSettings, HotkeyBinding, HotkeySettings, PrimaryHotkeyModifier,
+    Profile, ProtocolKind, RdpQuality, SavedCredential,
 // === START: [2026-11-30] Импорт TimestampMode для настройки меток времени ===
     TerminalTheme, TimestampMode,
 // === END: [2026-11-30] Импорт TimestampMode для настройки меток времени ===
@@ -59,7 +59,7 @@ impl SshApp {
         let top_y = (self.top_bar_bottom_y + 4.0).max(screen.min.y + 40.0);
         let avail_h = (screen.max.y - top_y - 8.0).max(200.0);
         let avail_w = (screen.width() - 16.0).max(320.0);
-        let win_w = avail_w.min(840.0);
+        let win_w = avail_w.min(920.0);
         let min_w = avail_w.min(780.0);
         let win_h = avail_h.min(580.0);
         let safe_rect = egui::Rect::from_min_max(
@@ -128,6 +128,15 @@ impl SshApp {
                         .clicked()
                     {
                         self.settings_tab = SettingsTab::Credentials;
+                    }
+                    if ui
+                        .selectable_label(
+                            self.settings_tab == SettingsTab::Sync,
+                            "🔄 Синхронизация",
+                        )
+                        .clicked()
+                    {
+                        self.settings_tab = SettingsTab::Sync;
                     }
                 });
                 ui.separator();
@@ -334,6 +343,27 @@ impl SshApp {
                                     });
                                 ui.end_row();
 // === END: [2026-11-30] Выбор режима отображения даты и времени строк в терминале ===
+
+// === START: [2026-12-08] Выбор режима интерактивного автодополнения команд ===
+                                ui.label("Автодополнение команд:");
+                                egui::ComboBox::from_id_salt("autocomplete_mode_combo")
+                                    .selected_text(self.profile_store.autocomplete_mode.label())
+                                    .show_ui(ui, |ui| {
+                                        for &mode in AutocompleteMode::all() {
+                                            if ui
+                                                .selectable_label(
+                                                    self.profile_store.autocomplete_mode == mode,
+                                                    mode.label(),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.profile_store.autocomplete_mode = mode;
+                                                save_now = true;
+                                            }
+                                        }
+                                    });
+                                ui.end_row();
+// === END: [2026-12-08] Выбор режима интерактивного автодополнения команд ===
 
                                 ui.label("Строк вывода в уведомлении:");
                                 if ui
@@ -970,6 +1000,425 @@ impl SshApp {
                             self.new_cred_pass.clear();
                         }
                     }
+                    SettingsTab::Sync => {
+// === START: [2026-12-08] Вкладка синхронизации настроек между устройствами (SFTP, Облака/Шары/SAF) ===
+                        egui::ScrollArea::vertical()
+                            .id_salt("settings_sync_scroll")
+                            .max_height(body_scroll_h)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("Все данные (профили, хосты, ключи, пароли и команды) шифруются целиком на устройстве: PBKDF2-HMAC-SHA256 (600 000 итераций) + AES-256-GCM.")
+                                        .small()
+                                        .color(Color32::from_rgb(148, 163, 184)),
+                                );
+                                ui.add_space(6.0);
+
+                                egui::Grid::new("sync_master_grid")
+                                    .num_columns(2)
+                                    .spacing([12.0, 8.0])
+                                    .show(ui, |ui| {
+                                        ui.label("Мастер-пароль шифрования:");
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .add(
+                                                    egui::TextEdit::singleline(&mut self.sync_master_password)
+                                                        .password(true)
+                                                        .desired_width(220.0),
+                                                )
+                                                .changed()
+                                            {
+                                                if self.sync_master_password.is_empty() {
+                                                    delete_vault_password("sync|master_password");
+                                                } else {
+                                                    save_vault_password("sync|master_password", &self.sync_master_password);
+                                                }
+                                            }
+                                            let (strength_txt, ok_len) =
+                                                crate::sync::password_strength_label(&self.sync_master_password);
+                                            ui.label(
+                                                RichText::new(strength_txt).small().color(if ok_len {
+                                                    Color32::from_rgb(74, 222, 128)
+                                                } else {
+                                                    Color32::from_rgb(248, 113, 113)
+                                                }),
+                                            );
+                                        });
+                                        ui.end_row();
+
+                                        ui.label("Способ синхронизации:");
+                                        ui.horizontal(|ui| {
+                                            for b in [
+                                                crate::sync::SyncBackend::CloudOrFile,
+                                                crate::sync::SyncBackend::Sftp,
+                                            ] {
+                                                if ui
+                                                    .selectable_label(
+                                                        self.profile_store.sync_config.backend == b,
+                                                        b.label(),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.profile_store.sync_config.backend = b;
+                                                    save_now = true;
+                                                }
+                                            }
+                                        });
+                                        ui.end_row();
+                                    });
+
+                                ui.separator();
+
+                                match self.profile_store.sync_config.backend {
+                                    crate::sync::SyncBackend::CloudOrFile => {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label("Привязанный файл (.rshell):");
+                                            let lbl = if self.profile_store.sync_config.linked_file_path.is_empty() {
+                                                "Не выбран".to_string()
+                                            } else if !self.profile_store.sync_config.linked_file_label.is_empty() {
+                                                self.profile_store.sync_config.linked_file_label.clone()
+                                            } else {
+                                                self.profile_store.sync_config.linked_file_path.clone()
+                                            };
+                                            ui.label(RichText::new(lbl).monospace().color(Color32::from_rgb(56, 189, 248)));
+                                        });
+                                        ui.horizontal_wrapped(|ui| {
+                                            #[cfg(not(target_os = "android"))]
+                                            {
+                                                if ui.button("📂 Выбрать существующий...").clicked() {
+                                                    if let Some(p) = rfd::FileDialog::new()
+                                                        .add_filter("Remote Shell Sync", &["rshell"])
+                                                        .pick_file()
+                                                    {
+                                                        self.profile_store.sync_config.linked_file_label = p
+                                                            .file_name()
+                                                            .and_then(|n| n.to_str())
+                                                            .unwrap_or("sync.rshell")
+                                                            .to_string();
+                                                        self.profile_store.sync_config.linked_file_path =
+                                                            p.to_string_lossy().to_string();
+                                                        save_now = true;
+                                                    }
+                                                }
+                                                if ui.button("📝 Создать новый в папке / на шаре...").clicked() {
+                                                    if let Some(p) = rfd::FileDialog::new()
+                                                        .set_file_name("remote-shell-sync.rshell")
+                                                        .save_file()
+                                                    {
+                                                        self.profile_store.sync_config.linked_file_label = p
+                                                            .file_name()
+                                                            .and_then(|n| n.to_str())
+                                                            .unwrap_or("remote-shell-sync.rshell")
+                                                            .to_string();
+                                                        self.profile_store.sync_config.linked_file_path =
+                                                            p.to_string_lossy().to_string();
+                                                        save_now = true;
+                                                    }
+                                                }
+                                            }
+                                            #[cfg(target_os = "android")]
+                                            {
+                                                if ui.button("📂 Выбрать в проводнике / облаке...").clicked() {
+                                                    crate::android_open_sync_file_picker();
+                                                }
+                                                if ui.button("📝 Создать в облаке / на шаре...").clicked() {
+                                                    crate::android_create_sync_file_picker("remote-shell-sync.rshell");
+                                                }
+                                            }
+                                        });
+
+                                        #[cfg(not(target_os = "android"))]
+                                        {
+                                            let clouds = crate::sync::discover_cloud_and_share_dirs();
+                                            if !clouds.is_empty() {
+                                                ui.add_space(4.0);
+                                                ui.label(RichText::new("Быстрая привязка к облаку или сетевому тому:").small());
+                                                ui.horizontal_wrapped(|ui| {
+                                                    for (label, dir) in clouds {
+                                                        if ui.small_button(&label).clicked() {
+                                                            let target = dir.join("remote-shell-sync.rshell");
+                                                            self.profile_store.sync_config.linked_file_label =
+                                                                format!("{label} / remote-shell-sync.rshell");
+                                                            self.profile_store.sync_config.linked_file_path =
+                                                                target.to_string_lossy().to_string();
+                                                            save_now = true;
+                                                        }
+                                                    }
+                                                });
+                                            }
+                                        }
+                                    }
+                                    crate::sync::SyncBackend::Sftp => {
+                                        egui::Grid::new("sync_sftp_grid")
+                                            .num_columns(2)
+                                            .spacing([10.0, 6.0])
+                                            .show(ui, |ui| {
+                                                ui.label("Профиль SSH:");
+                                                let sel_label = self
+                                                    .profile_store
+                                                    .sync_config
+                                                    .sftp_profile_id
+                                                    .as_ref()
+                                                    .and_then(|id| self.profile_store.profiles.iter().find(|p| &p.id == id))
+                                                    .map(|p| format!("{} ({})", p.name, p.host))
+                                                    .unwrap_or_else(|| "Вручную (ниже)".to_string());
+                                                egui::ComboBox::from_id_salt("sync_sftp_prof_combo")
+                                                    .selected_text(sel_label)
+                                                    .show_ui(ui, |ui| {
+                                                        if ui
+                                                            .selectable_label(
+                                                                self.profile_store.sync_config.sftp_profile_id.is_none(),
+                                                                "Вручную (ниже)",
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            self.profile_store.sync_config.sftp_profile_id = None;
+                                                            save_now = true;
+                                                        }
+                                                        for p in &self.profile_store.profiles {
+                                                            if p.protocol == ProtocolKind::Ssh
+                                                                && ui
+                                                                    .selectable_label(
+                                                                        self.profile_store.sync_config.sftp_profile_id.as_deref()
+                                                                            == Some(p.id.as_str()),
+                                                                        format!("{} ({})", p.name, p.host),
+                                                                    )
+                                                                    .clicked()
+                                                            {
+                                                                self.profile_store.sync_config.sftp_profile_id =
+                                                                    Some(p.id.clone());
+                                                                save_now = true;
+                                                            }
+                                                        }
+                                                    });
+                                                ui.end_row();
+
+                                                if self.profile_store.sync_config.sftp_profile_id.is_none() {
+                                                    ui.label("Хост SFTP:");
+                                                    if ui
+                                                        .add(
+                                                            egui::TextEdit::singleline(
+                                                                &mut self.profile_store.sync_config.sftp_host,
+                                                            )
+                                                            .desired_width(220.0),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        save_dirty = true;
+                                                    }
+                                                    ui.end_row();
+
+                                                    ui.label("Порт / Логин:");
+                                                    ui.horizontal(|ui| {
+                                                        if ui
+                                                            .add(
+                                                                egui::DragValue::new(
+                                                                    &mut self.profile_store.sync_config.sftp_port,
+                                                                )
+                                                                .range(1..=65535),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            save_dirty = true;
+                                                        }
+                                                        if ui
+                                                            .add(
+                                                                egui::TextEdit::singleline(
+                                                                    &mut self.profile_store.sync_config.sftp_username,
+                                                                )
+                                                                .desired_width(140.0),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            save_dirty = true;
+                                                        }
+                                                    });
+                                                    ui.end_row();
+
+                                                    ui.label("Пароль SFTP (опц.):");
+                                                    if ui
+                                                        .add(
+                                                            egui::TextEdit::singleline(&mut self.sync_sftp_password)
+                                                                .password(true)
+                                                                .desired_width(220.0),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        if self.sync_sftp_password.is_empty() {
+                                                            delete_vault_password("sync|sftp_password");
+                                                        } else {
+                                                            save_vault_password("sync|sftp_password", &self.sync_sftp_password);
+                                                        }
+                                                    }
+                                                    ui.end_row();
+                                                }
+
+                                                ui.label("Удалённый путь:");
+                                                if ui
+                                                    .add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.profile_store.sync_config.sftp_remote_path,
+                                                        )
+                                                        .desired_width(260.0),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    save_dirty = true;
+                                                }
+                                                ui.end_row();
+                                            });
+                                    }
+                                }
+
+                                ui.separator();
+                                if ui
+                                    .checkbox(
+                                        &mut self.profile_store.sync_config.include_secrets,
+                                        "Включать пароли (vault) и приватные SSH-ключи в синхронизацию",
+                                    )
+                                    .changed()
+                                {
+                                    save_now = true;
+                                }
+                                if ui
+                                    .checkbox(
+                                        &mut self.profile_store.sync_config.check_on_startup,
+                                        "Проверять изменения при запуске программы",
+                                    )
+                                    .changed()
+                                {
+                                    save_now = true;
+                                }
+
+                                ui.add_space(6.0);
+                                let pw_ok = self.sync_master_password.chars().count()
+                                    >= crate::sync::MIN_MASTER_PASSWORD_LEN;
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui
+                                        .add_enabled(
+                                            !self.sync_busy && pw_ok,
+                                            egui::Button::new("🔄 Синхронизировать (сравнить и слить)"),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.start_sync_pull_and_diff(false);
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            !self.sync_busy && pw_ok,
+                                            egui::Button::new("☁ Выгрузить (перезаписать цель)"),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.sync_confirm_overwrite = true;
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            !self.sync_busy && pw_ok,
+                                            egui::Button::new("📤 Экспорт / Поделиться..."),
+                                        )
+                                        .clicked()
+                                    {
+                                        let bundle = crate::sync::build_local_bundle(
+                                            &self.profile_store,
+                                            self.profile_store.sync_config.include_secrets,
+                                        );
+                                        match crate::sync::encrypt_sync_bundle(&bundle, &self.sync_master_password) {
+                                            Ok(bytes) => {
+                                                #[cfg(not(target_os = "android"))]
+                                                if let Some(p) = rfd::FileDialog::new()
+                                                    .set_file_name("remote-shell-sync.rshell")
+                                                    .save_file()
+                                                {
+                                                    if std::fs::write(&p, &bytes).is_ok() {
+                                                        self.sync_status = Some((
+                                                            format!("✓ Экспортировано в {}", p.display()),
+                                                            false,
+                                                        ));
+                                                    }
+                                                }
+                                                #[cfg(target_os = "android")]
+                                                {
+                                                    let p = crate::sync::default_sync_export_path();
+                                                    if std::fs::write(&p, &bytes).is_ok() {
+                                                        crate::android_share_sync_file(&p.to_string_lossy());
+                                                        self.sync_status = Some((
+                                                            "✓ Файл подготовлен для отправки".to_string(),
+                                                            false,
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                            Err(e) => self.sync_status = Some((format!("⚠ {e}"), true)),
+                                        }
+                                    }
+                                    #[cfg(not(target_os = "android"))]
+                                    if ui
+                                        .add_enabled(
+                                            !self.sync_busy && pw_ok,
+                                            egui::Button::new("📥 Импорт из файла..."),
+                                        )
+                                        .clicked()
+                                    {
+                                        if let Some(p) = rfd::FileDialog::new()
+                                            .add_filter("Remote Shell Sync", &["rshell"])
+                                            .pick_file()
+                                        {
+                                            match std::fs::read(&p)
+                                                .map_err(|e| format!("Ошибка чтения: {e}"))
+                                                .and_then(|b| {
+                                                    crate::sync::decrypt_sync_bundle(&b, &self.sync_master_password)
+                                                }) {
+                                                Ok(bundle) => {
+                                                    let plan = crate::sync::build_merge_plan(
+                                                        &self.profile_store,
+                                                        bundle,
+                                                        false,
+                                                    );
+                                                    if plan.is_empty() {
+                                                        self.sync_status = Some((
+                                                            "✓ Все данные идентичны, изменений не требуется".to_string(),
+                                                            false,
+                                                        ));
+                                                    } else {
+                                                        self.sync_merge_plan = Some(plan);
+                                                    }
+                                                }
+                                                Err(e) => self.sync_status = Some((format!("⚠ {e}"), true)),
+                                            }
+                                        }
+                                    }
+                                });
+
+                                if self.sync_confirm_overwrite {
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("Перезаписать удалённый файл текущими данными этого устройства?")
+                                                .color(Color32::from_rgb(250, 204, 21)),
+                                        );
+                                        if ui.button("Да, выгрузить").clicked() {
+                                            self.sync_confirm_overwrite = false;
+                                            self.start_sync_push();
+                                        }
+                                        if ui.button("Отмена").clicked() {
+                                            self.sync_confirm_overwrite = false;
+                                        }
+                                    });
+                                }
+
+                                if self.sync_busy {
+                                    ui.label(RichText::new("⏳ Выполняется синхронизация...").color(Color32::from_rgb(56, 189, 248)));
+                                } else if let Some((msg, is_err)) = &self.sync_status {
+                                    ui.label(RichText::new(msg).color(if *is_err {
+                                        Color32::from_rgb(248, 113, 113)
+                                    } else {
+                                        Color32::from_rgb(74, 222, 128)
+                                    }));
+                                }
+                            });
+// === END: [2026-12-08] Вкладка синхронизации настроек между устройствами (SFTP, Облака/Шары/SAF) ===
+                    }
                 }
 
                 ui.separator();
@@ -1392,7 +1841,7 @@ impl SshApp {
                     .open(&mut open)
                     .show(ctx, |ui| {
                         ui.label(
-                            RichText::new("Скопируйте ключ в /sdcard/Android/data/com.urazov.sshclient/files/ или /sdcard/Download/, либо вставьте текст ключа:")
+                            RichText::new("Скопируйте ключ в /sdcard/Android/data/com.remoteshell.app/files/ или /sdcard/Download/, либо вставьте текст ключа:")
                                 .small()
                                 .weak(),
                         );
@@ -1545,5 +1994,345 @@ impl SshApp {
         }
     }
 // === END: [2026-12-01] Выбор и импорт файлов приватных SSH-ключей (Desktop rfd + Android picker/paste) ===
+
+// === START: [2026-12-08] Логика фоновой синхронизации и интерактивное окно Diff & Merge ===
+    pub(super) fn start_sync_pull_and_diff(&mut self, silent_if_missing: bool) {
+        if self.sync_busy {
+            return;
+        }
+        let cfg = self.profile_store.sync_config.clone();
+        let store = self.profile_store.clone();
+        let pw = self.sync_master_password.clone();
+        let sftp_pw = if self.sync_sftp_password.is_empty() {
+            None
+        } else {
+            Some(self.sync_sftp_password.clone())
+        };
+        let egui_ctx = self.egui_ctx.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.sync_busy = true;
+        self.sync_rx = Some(rx);
+        self.sync_status = None;
+
+        std::thread::spawn(move || {
+            let bytes_res: Result<Option<Vec<u8>>, String> = match cfg.backend {
+                crate::sync::SyncBackend::CloudOrFile => {
+                    if cfg.linked_file_path.trim().is_empty() {
+                        Err("Сначала выберите или создайте файл синхронизации".to_string())
+                    } else if cfg.linked_file_path.starts_with("content://") {
+                        #[cfg(target_os = "android")]
+                        {
+                            Ok(crate::android_read_sync_uri_bytes(&cfg.linked_file_path))
+                        }
+                        #[cfg(not(target_os = "android"))]
+                        {
+                            Err("content:// URI поддерживается только на Android".to_string())
+                        }
+                    } else {
+                        let p = std::path::Path::new(&cfg.linked_file_path);
+                        if !p.exists() {
+                            Ok(None)
+                        } else {
+                            std::fs::read(p)
+                                .map(Some)
+                                .map_err(|e| format!("Ошибка чтения файла: {e}"))
+                        }
+                    }
+                }
+                crate::sync::SyncBackend::Sftp => {
+                    crate::sync::sftp_download_sync_bytes(&cfg, &store, sftp_pw)
+                }
+            };
+
+            let ev = match bytes_res {
+                Ok(Some(bytes)) if !bytes.is_empty() => {
+                    match crate::sync::decrypt_sync_bundle(&bytes, &pw) {
+                        Ok(bundle) => super::SyncBgEvent::LoadedBundle {
+                            bundle: Box::new(bundle),
+                            write_back: true,
+                        },
+                        Err(e) => super::SyncBgEvent::Error(e),
+                    }
+                }
+                Ok(_) => {
+                    if silent_if_missing {
+                        super::SyncBgEvent::NoRemoteFile(String::new())
+                    } else {
+                        super::SyncBgEvent::NoRemoteFile(
+                            "Удалённый файл пока не создан — нажмите «Выгрузить», чтобы создать его".to_string(),
+                        )
+                    }
+                }
+                Err(e) => super::SyncBgEvent::Error(e),
+            };
+            let _ = tx.send(ev);
+            egui_ctx.request_repaint();
+        });
+    }
+
+    pub(super) fn start_sync_push(&mut self) {
+        if self.sync_busy {
+            return;
+        }
+        let cfg = self.profile_store.sync_config.clone();
+        let bundle = crate::sync::build_local_bundle(&self.profile_store, cfg.include_secrets);
+        let bytes = match crate::sync::encrypt_sync_bundle(&bundle, &self.sync_master_password) {
+            Ok(b) => b,
+            Err(e) => {
+                self.sync_status = Some((format!("⚠ {e}"), true));
+                return;
+            }
+        };
+        let store = self.profile_store.clone();
+        let sftp_pw = if self.sync_sftp_password.is_empty() {
+            None
+        } else {
+            Some(self.sync_sftp_password.clone())
+        };
+        let egui_ctx = self.egui_ctx.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.sync_busy = true;
+        self.sync_rx = Some(rx);
+        self.sync_status = None;
+
+        std::thread::spawn(move || {
+            let res: Result<(), String> = match cfg.backend {
+                crate::sync::SyncBackend::CloudOrFile => {
+                    if cfg.linked_file_path.trim().is_empty() {
+                        Err("Сначала выберите или создайте файл синхронизации".to_string())
+                    } else if cfg.linked_file_path.starts_with("content://") {
+                        #[cfg(target_os = "android")]
+                        {
+                            if crate::android_write_sync_uri_bytes(&cfg.linked_file_path, &bytes) {
+                                Ok(())
+                            } else {
+                                Err("Не удалось записать в выбранный файл (SAF)".to_string())
+                            }
+                        }
+                        #[cfg(not(target_os = "android"))]
+                        {
+                            Err("content:// URI поддерживается только на Android".to_string())
+                        }
+                    } else {
+                        let p = std::path::Path::new(&cfg.linked_file_path);
+                        if let Some(parent) = p.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        std::fs::write(p, &bytes)
+                            .map_err(|e| format!("Ошибка записи файла: {e}"))
+                    }
+                }
+                crate::sync::SyncBackend::Sftp => {
+                    crate::sync::sftp_upload_sync_bytes(&cfg, &store, sftp_pw, &bytes)
+                }
+            };
+            let ev = match res {
+                Ok(()) => super::SyncBgEvent::UploadedOk(
+                    "✓ Настройки зашифрованы и выгружены".to_string(),
+                ),
+                Err(e) => super::SyncBgEvent::Error(e),
+            };
+            let _ = tx.send(ev);
+            egui_ctx.request_repaint();
+        });
+    }
+
+    pub(super) fn render_sync_merge_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut plan) = self.sync_merge_plan.take() else {
+            return;
+        };
+        let esc = ctx.input(escape_pressed);
+        if esc {
+            #[cfg(target_os = "android")]
+            crate::consume_android_escape_frame();
+            self.suppress_terminal_input_frames = 2;
+            return;
+        }
+
+        let mut apply_clicked = false;
+        let mut cancel_clicked = false;
+        let screen = ctx.content_rect();
+        let max_h = (screen.height() - 90.0).max(260.0);
+
+        egui::Window::new("🔍 Сравнение и подтверждение слияния")
+            .collapsible(false)
+            .resizable(true)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_size([screen.width().min(720.0), max_h.min(540.0)])
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Пакет от устройства «{}»",
+                        plan.remote_device
+                    ))
+                    .strong(),
+                );
+                ui.separator();
+
+                egui::ScrollArea::vertical()
+                    .id_salt("sync_diff_scroll")
+                    .max_height((max_h - 110.0).max(160.0))
+                    .show(ui, |ui| {
+                        if !plan.profile_diffs.is_empty() {
+                            ui.label(RichText::new("Профили подключений:").strong());
+                            for item in &mut plan.profile_diffs {
+                                let (badge, col) = match item.kind {
+                                    crate::sync::ProfileDiffKind::NewRemote => {
+                                        ("[+ Новый из пакета]", Color32::from_rgb(74, 222, 128))
+                                    }
+                                    crate::sync::ProfileDiffKind::NewLocal => {
+                                        ("[+ Только на этом устройстве]", Color32::from_rgb(96, 165, 250))
+                                    }
+                                    crate::sync::ProfileDiffKind::Modified => {
+                                        ("[✎ Изменён]", Color32::from_rgb(250, 204, 21))
+                                    }
+                                    crate::sync::ProfileDiffKind::DeletedRemote => {
+                                        ("[🗑 Удалён]", Color32::from_rgb(248, 113, 113))
+                                    }
+                                };
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(badge).color(col).strong());
+                                    ui.label(RichText::new(&item.label).strong());
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| match item.kind {
+                                            crate::sync::ProfileDiffKind::NewRemote => {
+                                                let mut take = item.action == crate::sync::ProfileMergeAction::TakeRemote;
+                                                if ui.checkbox(&mut take, "Добавить").changed() {
+                                                    item.action = if take {
+                                                        crate::sync::ProfileMergeAction::TakeRemote
+                                                    } else {
+                                                        crate::sync::ProfileMergeAction::Skip
+                                                    };
+                                                }
+                                            }
+                                            crate::sync::ProfileDiffKind::Modified => {
+                                                if ui
+                                                    .selectable_label(
+                                                        item.action == crate::sync::ProfileMergeAction::TakeRemote,
+                                                        "📥 Из пакета",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    item.action = crate::sync::ProfileMergeAction::TakeRemote;
+                                                }
+                                                if ui
+                                                    .selectable_label(
+                                                        item.action == crate::sync::ProfileMergeAction::KeepLocal,
+                                                        "💻 Мой",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    item.action = crate::sync::ProfileMergeAction::KeepLocal;
+                                                }
+                                            }
+                                            crate::sync::ProfileDiffKind::DeletedRemote => {
+                                                if ui
+                                                    .selectable_label(
+                                                        item.action == crate::sync::ProfileMergeAction::Delete,
+                                                        "🗑 Удалить",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    item.action = crate::sync::ProfileMergeAction::Delete;
+                                                }
+                                                if ui
+                                                    .selectable_label(
+                                                        item.action == crate::sync::ProfileMergeAction::KeepLocal,
+                                                        "💻 Сохранить",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    item.action = crate::sync::ProfileMergeAction::KeepLocal;
+                                                }
+                                            }
+                                            crate::sync::ProfileDiffKind::NewLocal => {
+                                                ui.label(RichText::new("Останется в базе").small().weak());
+                                            }
+                                        },
+                                    );
+                                });
+                                for ch in &item.changed_fields {
+                                    ui.label(RichText::new(format!("    • {ch}")).small().weak());
+                                }
+                            }
+                            ui.add_space(6.0);
+                        }
+
+                        if !plan.setting_diffs.is_empty() {
+                            ui.label(RichText::new("Общие настройки:").strong());
+                            for sd in &mut plan.setting_diffs {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(format!("✎ {}:", sd.label)).color(Color32::from_rgb(250, 204, 21)));
+                                    ui.label(format!("{} → {}", sd.local_val, sd.remote_val));
+                                    ui.checkbox(&mut sd.take_remote, "Применить");
+                                });
+                            }
+                            ui.add_space(6.0);
+                        }
+
+                        if !plan.key_diffs.is_empty() {
+                            ui.label(RichText::new("Приватные SSH-ключи:").strong());
+                            for kd in &mut plan.key_diffs {
+                                let tag = if kd.is_new { "новый" } else { "обновлён" };
+                                ui.checkbox(
+                                    &mut kd.take_remote,
+                                    format!("🔑 {} ({tag})", kd.filename),
+                                );
+                            }
+                            ui.add_space(6.0);
+                        }
+
+                        if !plan.vault_diffs.is_empty() {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Пароли в vault ({} шт.):",
+                                    plan.vault_diffs.len()
+                                ))
+                                .strong(),
+                            );
+                            for vd in &mut plan.vault_diffs {
+                                let tag = if vd.is_new { "новый" } else { "изменён" };
+                                ui.checkbox(&mut vd.take_remote, format!("🔒 {} ({tag})", vd.key));
+                            }
+                            ui.add_space(6.0);
+                        }
+
+                        if plan.new_commands_count > 0 {
+                            ui.checkbox(
+                                &mut plan.merge_commands,
+                                format!(
+                                    "⌨ Объединить историю автодополнения (+{} новых команд)",
+                                    plan.new_commands_count
+                                ),
+                            );
+                        }
+                    });
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("✅ Применить слияние").clicked() {
+                        apply_clicked = true;
+                    }
+                    if ui.button("Отмена").clicked() {
+                        cancel_clicked = true;
+                    }
+                });
+            });
+
+        if apply_clicked {
+            crate::sync::apply_merge_plan(&mut self.profile_store, &plan);
+            self.sync_status = Some(("✓ Слияние применено".to_string(), false));
+            if plan.write_back_to_target {
+                self.start_sync_push();
+            }
+            self.suppress_terminal_input_frames = 2;
+        } else if !cancel_clicked {
+            self.sync_merge_plan = Some(plan);
+        } else {
+            self.suppress_terminal_input_frames = 2;
+        }
+    }
+// === END: [2026-12-08] Логика фоновой синхронизации и интерактивное окно Diff & Merge ===
 }
 // === END: [2026-11-30] Модуль окна настроек и редактора профилей (выделен из app.rs) ===

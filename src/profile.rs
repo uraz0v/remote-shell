@@ -1,11 +1,12 @@
 // === START: [2026-11-27] Модуль профилей: сохранение состояния окна, дефолтный логин и CRUD профилей ===
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
-// === START: [2026-12-01] Переопределение каталога данных приложения для Android (internal_data_path) ===
 use std::sync::OnceLock;
-
+// === START: [2026-12-08] Каталог данных Remote Shell и однократная безопасная миграция с antigravity-ssh-client ===
 static APP_DATA_DIR_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
+static LEGACY_MIGRATION_DONE: OnceLock<()> = OnceLock::new();
 
 pub fn set_app_data_dir(dir: PathBuf) {
     let _ = APP_DATA_DIR_OVERRIDE.set(dir);
@@ -15,11 +16,57 @@ pub fn app_data_dir() -> PathBuf {
     if let Some(dir) = APP_DATA_DIR_OVERRIDE.get() {
         return dir.clone();
     }
-    dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("antigravity-ssh-client")
+    let cfg = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+    let new_dir = cfg.join("remote-shell");
+    let old_dir = cfg.join("antigravity-ssh-client");
+    LEGACY_MIGRATION_DONE.get_or_init(|| {
+        migrate_legacy_desktop_data(&old_dir, &new_dir);
+    });
+    new_dir
 }
-// === END: [2026-12-01] Переопределение каталога данных приложения для Android (internal_data_path) ===
+
+fn migrate_legacy_desktop_data(old_dir: &std::path::Path, new_dir: &std::path::Path) {
+    if new_dir.join("profiles.json").exists() || !old_dir.join("profiles.json").exists() {
+        return;
+    }
+    if fs::create_dir_all(new_dir).is_err() {
+        return;
+    }
+    if let Ok(raw) = fs::read_to_string(old_dir.join("profiles.json")) {
+        let updated = raw.replace("antigravity-ssh-client/keys/", "remote-shell/keys/");
+        let _ = fs::write(new_dir.join("profiles.json"), updated);
+    }
+    let old_tabs = old_dir.join("saved_tabs.json");
+    if old_tabs.exists() {
+        let _ = fs::copy(&old_tabs, new_dir.join("saved_tabs.json"));
+    }
+    let old_keys = old_dir.join("keys");
+    if old_keys.is_dir() {
+        let new_keys = new_dir.join("keys");
+        if fs::create_dir_all(&new_keys).is_ok() {
+            if let Ok(entries) = fs::read_dir(&old_keys) {
+                for entry in entries.flatten() {
+                    let src = entry.path();
+                    if src.is_file() {
+                        if let Some(name) = src.file_name() {
+                            let dst = new_keys.join(name);
+                            if fs::copy(&src, &dst).is_ok() {
+                                set_private_permissions(&dst);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let old_vault = old_dir.join("vault.dat");
+    if old_vault.exists() {
+        if let Some(map) = load_vault_map_from(old_dir, b"urazov-ssh-vault-v1:") {
+            save_vault_map_to(new_dir, b"remote-shell-vault-v1:", &map);
+        }
+    }
+}
+// === END: [2026-12-08] Каталог данных Remote Shell и однократная безопасная миграция с antigravity-ssh-client ===
 
 // === START: [2026-11-27] Поддержка протоколов SSH/RDP и настроек RDP в Profile ===
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -169,6 +216,10 @@ pub struct Profile {
     pub rdp_quality: RdpQuality,
 // === END: [2026-11-30] Качество изображения RDP в Profile ===
 // === END: [2026-11-27] Поля RDP-профиля (протокол, домен, авторазмер, буфер обмена, папки, внешний клиент) ===
+// === START: [2026-12-08] Метка обновления профиля для умного слияния при синхронизации ===
+    #[serde(default)]
+    pub updated_at: i64,
+// === END: [2026-12-08] Метка обновления профиля для умного слияния при синхронизации ===
     /// Пароль для текущей сессии (не сериализуется в открытый файл)
     #[serde(skip)]
     pub session_password: Option<String>,
@@ -210,6 +261,7 @@ impl Default for Profile {
 // === START: [2026-11-30] Значение по умолчанию rdp_quality ===
             rdp_quality: RdpQuality::Balanced,
 // === END: [2026-11-30] Значение по умолчанию rdp_quality ===
+            updated_at: chrono::Local::now().timestamp(),
             session_password: None,
         }
     }
@@ -354,14 +406,55 @@ impl TimestampMode {
 }
 // === END: [2026-11-30] Режим отображения меток времени в терминале (TimestampMode) ===
 
+// === START: [2026-12-08] Режим автодополнения команд и структура SavedHistoryLine с метками времени и цветами ===
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AutocompleteMode {
+    #[default]
+    PopupAndGhost,
+    GhostOnly,
+    Off,
+}
+
+impl AutocompleteMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::PopupAndGhost => "Список + Ghost-подсказка",
+            Self::GhostOnly => "Только Ghost-подсказка (→)",
+            Self::Off => "Выключено",
+        }
+    }
+
+    pub fn all() -> &'static [Self] {
+        &[Self::PopupAndGhost, Self::GhostOnly, Self::Off]
+    }
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedHistoryLine {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fmt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ts: Option<i64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cmd: bool,
+}
+// === END: [2026-12-08] Режим автодополнения команд и структура SavedHistoryLine с метками времени и цветами ===
+
 // === START: [2026-11-27] Добавление SavedTab и настройки restore_tabs_on_startup ===
 // === START: [2026-11-27] Сохранение split-панелей и их макета в SavedTab ===
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SavedPane {
     pub title: String,
     pub profile: Option<Profile>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history_lines: Vec<String>,
+    #[serde(default)]
+    pub history: Vec<SavedHistoryLine>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -379,8 +472,10 @@ pub enum SavedSplitNode {
 pub struct SavedTab {
     pub title: String,
     pub profile: Option<Profile>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history_lines: Vec<String>,
+    #[serde(default)]
+    pub history: Vec<SavedHistoryLine>,
     #[serde(default)]
     pub panes: Vec<SavedPane>,
     #[serde(default)]
@@ -507,6 +602,14 @@ pub struct ProfileStore {
     #[serde(default)]
     pub default_ssh_key_path: String,
 // === END: [2026-12-01] Глобальный SSH-ключ по умолчанию (режим и путь к файлу) ===
+// === START: [2026-12-08] Поля автодополнения, синхронизации и удалённых профилей в ProfileStore ===
+    #[serde(default)]
+    pub autocomplete_mode: AutocompleteMode,
+    #[serde(default)]
+    pub deleted_profiles: HashMap<String, i64>,
+    #[serde(default)]
+    pub sync_config: crate::sync::SyncConfig,
+// === END: [2026-12-08] Поля автодополнения, синхронизации и удалённых профилей в ProfileStore ===
 // === START: [2026-12-04] Вынос сохранённых вкладок в saved_tabs.json (обратная совместимость с profiles.json) ===
     #[serde(default, skip_serializing)]
     pub saved_tabs: Vec<SavedTab>,
@@ -516,7 +619,7 @@ pub struct ProfileStore {
 }
 
 // === START: [2026-11-27] Подробные настройки семантической подсветки (HighlightSettings) ===
-#[derive(Debug, Clone, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HighlightSettings {
     pub enabled: bool,
@@ -853,6 +956,9 @@ impl Default for ProfileStore {
             default_ssh_key_mode: DefaultSshKeyMode::System,
             default_ssh_key_path: String::new(),
 // === END: [2026-12-01] Значения по умолчанию default_ssh_key_mode и default_ssh_key_path ===
+            autocomplete_mode: AutocompleteMode::default(),
+            deleted_profiles: HashMap::new(),
+            sync_config: crate::sync::SyncConfig::default(),
             saved_tabs: Vec::new(),
             saved_active_tab: 0,
         }
@@ -944,6 +1050,9 @@ impl ProfileStore {
             default_ssh_key_mode: DefaultSshKeyMode::System,
             default_ssh_key_path: String::new(),
 // === END: [2026-12-01] Значения по умолчанию default_ssh_key_mode и default_ssh_key_path ===
+            autocomplete_mode: AutocompleteMode::default(),
+            deleted_profiles: HashMap::new(),
+            sync_config: crate::sync::SyncConfig::default(),
             saved_tabs: Vec::new(),
             saved_active_tab: 0,
             saved_credentials: Vec::new(),
@@ -978,7 +1087,10 @@ impl ProfileStore {
             .cloned()
     }
 
-    pub fn upsert_profile(&mut self, profile: Profile) {
+// === START: [2026-12-08] Обновление updated_at и deleted_profiles в upsert_profile / delete_profile ===
+    pub fn upsert_profile(&mut self, mut profile: Profile) {
+        profile.updated_at = chrono::Local::now().timestamp();
+        self.deleted_profiles.remove(&profile.id);
         if let Some(existing) = self.profiles.iter_mut().find(|p| p.id == profile.id) {
             *existing = profile;
         } else {
@@ -989,8 +1101,11 @@ impl ProfileStore {
 
     pub fn delete_profile(&mut self, id: &str) {
         self.profiles.retain(|p| p.id != id);
+        self.deleted_profiles
+            .insert(id.to_string(), chrono::Local::now().timestamp());
         let _ = self.save();
     }
+// === END: [2026-12-08] Обновление updated_at и deleted_profiles в upsert_profile / delete_profile ===
 }
 
 /// Чтение параметров хоста из ~/.ssh/config (HostName, User, Port, IdentityFile)
@@ -1127,7 +1242,8 @@ fn generate_and_save_salt(salt_path: &std::path::Path) -> Vec<u8> {
 }
 // === END: [2026-11-30] Адаптация генерации соли под aes-gcm 0.11 ===
 
-fn derive_vault_key(dir: &std::path::Path) -> [u8; 32] {
+// === START: [2026-12-08] Параметризованный derive_vault_key и хелперы миграции/синхронизации vault.dat ===
+fn derive_vault_key_with_prefix(dir: &std::path::Path, prefix: &[u8]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let salt_path = dir.join(".vault_salt");
     let salt = if let Ok(bytes) = fs::read(&salt_path) {
@@ -1142,7 +1258,7 @@ fn derive_vault_key(dir: &std::path::Path) -> [u8; 32] {
     };
 
     let mut hasher = Sha256::new();
-    hasher.update(b"urazov-ssh-vault-v1:");
+    hasher.update(prefix);
     hasher.update(whoami().as_bytes());
     hasher.update(dir.to_string_lossy().as_bytes());
     hasher.update(&salt);
@@ -1152,44 +1268,33 @@ fn derive_vault_key(dir: &std::path::Path) -> [u8; 32] {
     key
 }
 
-// === START: [2026-11-30] Адаптация AES-256-GCM vault.dat под aes-gcm 0.11 (с сохранением формата) ===
-fn load_vault_map() -> std::collections::HashMap<String, String> {
+fn load_vault_map_from(dir: &std::path::Path, prefix: &[u8]) -> Option<HashMap<String, String>> {
     use aes_gcm::{aead::Aead, Aes256Gcm, KeyInit, Nonce};
-    let dir = vault_dir();
     let path = dir.join("vault.dat");
-    let Ok(data) = fs::read(&path) else {
-        return std::collections::HashMap::new();
-    };
+    let data = fs::read(&path).ok()?;
     if data.len() <= 12 {
-        return std::collections::HashMap::new();
+        return None;
     }
-    let key = derive_vault_key(&dir);
-    let Ok(cipher) = Aes256Gcm::new_from_slice(&key) else {
-        return std::collections::HashMap::new();
-    };
-    let Ok(nonce_arr): Result<[u8; 12], _> = data[..12].try_into() else {
-        return std::collections::HashMap::new();
-    };
+    let key = derive_vault_key_with_prefix(dir, prefix);
+    let cipher = Aes256Gcm::new_from_slice(&key).ok()?;
+    let nonce_arr: [u8; 12] = data[..12].try_into().ok()?;
     let nonce = Nonce::from(nonce_arr);
-    let Ok(plain) = cipher.decrypt(&nonce, &data[12..]) else {
-        return std::collections::HashMap::new();
-    };
-    serde_json::from_slice(&plain).unwrap_or_default()
+    let plain = cipher.decrypt(&nonce, &data[12..]).ok()?;
+    serde_json::from_slice(&plain).ok()
 }
 
-fn save_vault_map(map: &std::collections::HashMap<String, String>) {
+fn save_vault_map_to(dir: &std::path::Path, prefix: &[u8], map: &HashMap<String, String>) {
     use aes_gcm::{
         aead::{Aead, Generate},
         Aes256Gcm, KeyInit, Nonce,
     };
-    let dir = vault_dir();
-    let _ = fs::create_dir_all(&dir);
+    let _ = fs::create_dir_all(dir);
     let path = dir.join("vault.dat");
     let tmp = dir.join("vault.dat.tmp");
     let Ok(plain) = serde_json::to_vec(map) else {
         return;
     };
-    let key = derive_vault_key(&dir);
+    let key = derive_vault_key_with_prefix(dir, prefix);
     let Ok(cipher) = Aes256Gcm::new_from_slice(&key) else {
         return;
     };
@@ -1206,7 +1311,36 @@ fn save_vault_map(map: &std::collections::HashMap<String, String>) {
         }
     }
 }
-// === END: [2026-11-30] Адаптация AES-256-GCM vault.dat под aes-gcm 0.11 (с сохранением формата) ===
+
+fn load_vault_map() -> HashMap<String, String> {
+    let dir = vault_dir();
+    load_vault_map_from(&dir, b"remote-shell-vault-v1:")
+        .or_else(|| load_vault_map_from(&dir, b"urazov-ssh-vault-v1:"))
+        .unwrap_or_default()
+}
+
+fn save_vault_map(map: &HashMap<String, String>) {
+    let dir = vault_dir();
+    save_vault_map_to(&dir, b"remote-shell-vault-v1:", map);
+}
+
+pub(crate) fn load_all_vault_entries() -> HashMap<String, String> {
+    load_vault_map()
+}
+
+pub(crate) fn merge_vault_entries(updates: &HashMap<String, String>) {
+    if updates.is_empty() {
+        return;
+    }
+    let mut map = load_vault_map();
+    for (k, v) in updates {
+        if !k.starts_with("sync|") && !v.is_empty() {
+            map.insert(k.clone(), v.clone());
+        }
+    }
+    save_vault_map(&map);
+}
+// === END: [2026-12-08] Параметризованный derive_vault_key и хелперы миграции/синхронизации vault.dat ===
 // === END: [2026-11-30] Криптостойкая соль/nonce (OsRng), права 0600 и атомарная запись vault.dat ===
 
 pub fn load_vault_password(key: &str) -> Option<String> {
@@ -1319,9 +1453,10 @@ pub fn discover_ssh_key_files() -> Vec<PathBuf> {
     #[cfg(target_os = "android")]
     {
         dirs_to_scan.push((
-            PathBuf::from("/sdcard/Android/data/com.urazov.sshclient/files"),
+            PathBuf::from("/sdcard/Android/data/com.remoteshell.app/files"),
             false,
         ));
+        dirs_to_scan.push((PathBuf::from("/sdcard/Download/RemoteShell"), false));
         dirs_to_scan.push((PathBuf::from("/sdcard/Download"), false));
     }
 
@@ -1413,7 +1548,31 @@ mod tests {
     }
 // === END: [2026-12-01] Unit-тесты PrimaryHotkeyModifier и display_label_for ===
 // === END: [2026-12-01] Unit-тесты для expand_tilde_path, import_ssh_key_content и AuthType::Default ===
+// === START: [2026-12-08] Unit-тест миграции legacy vault.dat в каталог remote-shell ===
+    #[test]
+    fn legacy_vault_migration_reencrypts_for_new_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "rshell_mig_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let old_dir = base.join("antigravity-ssh-client");
+        let new_dir = base.join("remote-shell");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::write(old_dir.join("profiles.json"), r#"{"profiles":[]}"#).unwrap();
+
+        let mut map = std::collections::HashMap::new();
+        map.insert("srv|22|root".to_string(), "p@ssword!".to_string());
+        super::save_vault_map_to(&old_dir, b"urazov-ssh-vault-v1:", &map);
+
+        super::migrate_legacy_desktop_data(&old_dir, &new_dir);
+        let migrated = super::load_vault_map_from(&new_dir, b"remote-shell-vault-v1:").unwrap();
+        assert_eq!(migrated.get("srv|22|root").map(String::as_str), Some("p@ssword!"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+// === END: [2026-12-08] Unit-тест миграции legacy vault.dat в каталог remote-shell ===
 }
-// === END: [2026-11-30] Unit-тест совместимости формата vault.dat (sha2 0.11 + aes-gcm 0.11) ===
 // === END: [2026-11-27] Зашифрованное локальное хранилище паролей (vault.dat, AES-256-GCM) ===
 // === END: [2026-11-27] Модуль профилей: сохранение состояния окна, дефолтный логин и CRUD профилей ===

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# === START: [2026-11-27] Сборка macOS .app-бандла Urazov SSH.app с AppIcon.icns ===
+# === START: [2026-12-08] Сборка macOS .app-бандла Remote Shell.app (com.remoteshell.app) с AppIcon.icns ===
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -11,12 +11,12 @@ fi
 
 cargo build --release
 
-APP_DIR="target/release/Urazov SSH.app"
+APP_DIR="target/release/Remote Shell.app"
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
-cp "target/release/ssh-client" "$APP_DIR/Contents/MacOS/Urazov SSH"
-chmod +x "$APP_DIR/Contents/MacOS/Urazov SSH"
+cp "target/release/ssh-client" "$APP_DIR/Contents/MacOS/Remote Shell"
+chmod +x "$APP_DIR/Contents/MacOS/Remote Shell"
 cp "assets/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
 
 cat > "$APP_DIR/Contents/Info.plist" << 'EOF'
@@ -27,17 +27,17 @@ cat > "$APP_DIR/Contents/Info.plist" << 'EOF'
     <key>CFBundleDevelopmentRegion</key>
     <string>ru</string>
     <key>CFBundleExecutable</key>
-    <string>Urazov SSH</string>
+    <string>Remote Shell</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
-    <string>com.urazov.ssh</string>
+    <string>com.remoteshell.app</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>Urazov SSH</string>
+    <string>Remote Shell</string>
     <key>CFBundleDisplayName</key>
-    <string>Urazov SSH</string>
+    <string>Remote Shell</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
@@ -54,4 +54,4 @@ EOF
 
 codesign --force --deep --sign - "$APP_DIR"
 echo "Built bundle: $ROOT_DIR/$APP_DIR"
-# === END: [2026-11-27] Сборка macOS .app-бандла Urazov SSH.app с AppIcon.icns ===
+# === END: [2026-12-08] Сборка macOS .app-бандла Remote Shell.app (com.remoteshell.app) с AppIcon.icns ===

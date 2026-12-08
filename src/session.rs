@@ -143,6 +143,11 @@ pub enum SftpCommand {
         local_paths: Vec<PathBuf>,
         remote_dir: String,
     },
+// === START: [2026-12-08] Фоновый тихий подхват .zsh_history/.bash_history с SSH-сервера для автодополнения ===
+    FetchShellHistory {
+        host_tag: String,
+    },
+// === END: [2026-12-08] Фоновый тихий подхват .zsh_history/.bash_history с SSH-сервера для автодополнения ===
 }
 
 // === START: [2026-11-30] Вынесение состояния RDP в Box<RdpPaneState> (large_enum_variant) и debounce ресайза в Session ===
@@ -191,6 +196,9 @@ pub struct Session {
     pub next_reconnect_at: Option<Instant>,
     pub auto_reconnect_cancelled: bool,
 // === END: [2026-11-30] Состояние соединения, отмена старого потока и авто-реконнект SSH ===
+// === START: [2026-12-08] Флаг однократного фонового подхвата истории команд с SSH-сервера ===
+    fetched_remote_history: bool,
+// === END: [2026-12-08] Флаг однократного фонового подхвата истории команд с SSH-сервера ===
 }
 // === END: [2026-11-27] Поля активности, прогресса и уведомлений в Session ===
 // === END: [2026-11-30] Вынесение состояния RDP в Box<RdpPaneState> (large_enum_variant) и debounce ресайза в Session ===
@@ -411,7 +419,7 @@ fn try_password_auth(
 }
 
 /// Установление и аутентификация SSH-сессии по профилю
-fn establish_ssh_session(profile: &Profile) -> Result<Ssh2Session, String> {
+pub(crate) fn establish_ssh_session(profile: &Profile) -> Result<Ssh2Session, String> {
     let tcp_addr = format!("{}:{}", profile.host, profile.port);
 // === START: [2026-11-27] Перебор всех DNS-адресов с приоритетом IPv4 (fallback с IPv6 при No route to host) ===
     let mut addrs: Vec<std::net::SocketAddr> = tcp_addr
@@ -1037,6 +1045,7 @@ impl Session {
             auto_reconnect_attempts: 0,
             next_reconnect_at: None,
             auto_reconnect_cancelled: false,
+            fetched_remote_history: false,
         })
     }
 
@@ -1571,6 +1580,28 @@ impl Session {
                             }
                         }
                     }
+// === START: [2026-12-08] Тихое чтение .zsh_history/.bash_history по SFTP без изменения sftp_state ===
+                    SftpCommand::FetchShellHistory { host_tag } => {
+                        use std::io::Seek;
+                        if let Ok(home_dir) = sftp.realpath(Path::new(".")) {
+                            for fname in [".zsh_history", ".bash_history"] {
+                                let rp = home_dir.join(fname);
+                                if let Ok(mut rf) = sftp.open(&rp) {
+                                    let size = sftp.stat(&rp).ok().and_then(|s| s.size).unwrap_or(0);
+                                    let start = size.saturating_sub(65_536);
+                                    if start > 0 {
+                                        let _ = rf.seek(std::io::SeekFrom::Start(start));
+                                    }
+                                    let mut buf = Vec::new();
+                                    let _ = rf.take(65_536).read_to_end(&mut buf);
+                                    if !buf.is_empty() {
+                                        crate::autocomplete::merge_remote_shell_history(&host_tag, &buf);
+                                    }
+                                }
+                            }
+                        }
+                    }
+// === END: [2026-12-08] Тихое чтение .zsh_history/.bash_history по SFTP без изменения sftp_state ===
                 }
             }
         });
@@ -1609,6 +1640,7 @@ impl Session {
             auto_reconnect_attempts: 0,
             next_reconnect_at: None,
             auto_reconnect_cancelled: false,
+            fetched_remote_history: false,
         })
     }
 
@@ -1682,6 +1714,7 @@ impl Session {
             auto_reconnect_attempts: 0,
             next_reconnect_at: None,
             auto_reconnect_cancelled: false,
+            fetched_remote_history: false,
         }
     }
 
@@ -1907,6 +1940,23 @@ impl Session {
 // === END: [2026-12-01] Поддержка probe_keepalive и авто-реконнекта с лимитом попыток для SSH и RDP ===
 // === END: [2026-11-30] Методы статуса соединения, пробуждения (probe), отмены и in-place авто-реконнекта SSH ===
 
+// === START: [2026-12-08] Идентификатор хоста для автодополнения и запись введённых команд ===
+    pub fn host_tag(&self) -> String {
+        match &self.kind {
+            SessionKind::Local => "local".to_string(),
+            SessionKind::Ssh { profile, .. } => {
+                let h = profile.host.trim().to_lowercase();
+                if h.is_empty() {
+                    profile.name.trim().to_lowercase()
+                } else {
+                    h
+                }
+            }
+            SessionKind::Rdp(_) => "rdp".to_string(),
+        }
+    }
+// === END: [2026-12-08] Идентификатор хоста для автодополнения и запись введённых команд ===
+
 // === START: [2026-11-27] Умный трекинг имени запущенной команды и краткого вывода для уведомления ===
 // === START: [2026-11-27] Сброс scrollback в 0 при вводе с клавиатуры ===
     pub fn send_input(&mut self, data: &[u8]) {
@@ -1917,6 +1967,16 @@ impl Session {
         }
 // === END: [2026-11-27] Сброс scrollback в 0 при вводе с клавиатуры ===
         if data.contains(&b'\r') {
+// === START: [2026-12-08] Запись команды с видимой строки промпта в базу автодополнения ===
+            if let Some(active) = self.terminal.extract_active_prompt_input("") {
+                let full_cmd = format!(
+                    "{}{}",
+                    active.typed_before_cursor,
+                    active.tail_after_cursor.trim_end()
+                );
+                crate::autocomplete::record_command(&self.host_tag(), &active.prompt_prefix, &full_cmd);
+            }
+// === END: [2026-12-08] Запись команды с видимой строки промпта в базу автодополнения ===
 // === START: [2026-11-30] Фиксация времени запуска команды (Enter) для меток времени терминала ===
             self.terminal.mark_command_timestamp();
 // === END: [2026-11-30] Фиксация времени запуска команды (Enter) для меток времени терминала ===
@@ -2017,6 +2077,20 @@ fn has_error_keyword(text: &str, keywords_csv: &str) -> bool {
         } else if seq > self.last_seen_seq {
             self.has_unread = true;
         }
+
+// === START: [2026-12-08] Однократный фоновый подхват .zsh_history/.bash_history при подключении SSH ===
+        if !self.fetched_remote_history && self.conn_state() == SessionConnState::Connected {
+            if let SessionKind::Ssh { profile, tx_sftp } = &self.kind {
+                self.fetched_remote_history = true;
+                if !profile.cisco_mode {
+                    let host_tag = self.host_tag();
+                    let _ = tx_sftp.send(SftpCommand::FetchShellHistory { host_tag });
+                }
+            } else {
+                self.fetched_remote_history = true;
+            }
+        }
+// === END: [2026-12-08] Однократный фоновый подхват .zsh_history/.bash_history при подключении SSH ===
 
         if self.notify_on_finish {
             if let Some(started) = self.command_started_at {
@@ -2181,15 +2255,16 @@ fn has_error_keyword(text: &str, keywords_csv: &str) -> bool {
         }
     }
 
-// === START: [2026-12-04] Сохранение полной истории в пределах scrollback_lines ===
+// === START: [2026-12-08] Сохранение истории с точными метками времени, флагом команды и цветами ===
     pub fn to_saved_pane(&self, max_lines: usize) -> crate::profile::SavedPane {
         crate::profile::SavedPane {
             title: self.title.clone(),
             profile: self.saved_profile(),
-            history_lines: if self.is_rdp() {
+            history_lines: Vec::new(),
+            history: if self.is_rdp() {
                 Vec::new()
             } else {
-                self.terminal.get_history_lines(max_lines)
+                self.terminal.get_history_entries(max_lines)
             },
         }
     }
@@ -2198,17 +2273,18 @@ fn has_error_keyword(text: &str, keywords_csv: &str) -> bool {
         SavedTab {
             title: self.title.clone(),
             profile: self.saved_profile(),
-            history_lines: if self.is_rdp() {
+            history_lines: Vec::new(),
+            history: if self.is_rdp() {
                 Vec::new()
             } else {
-                self.terminal.get_history_lines(max_lines)
+                self.terminal.get_history_entries(max_lines)
             },
             panes: Vec::new(),
             layout: None,
             active_pane: 0,
         }
     }
-// === END: [2026-12-04] Сохранение полной истории в пределах scrollback_lines ===
+// === END: [2026-12-08] Сохранение истории с точными метками времени, флагом команды и цветами ===
 // === END: [2026-11-30] Адаптация to_saved_pane/to_saved_tab под Box<RdpPaneState> ===
 
     pub fn request_sftp_upload_items(&self, local_paths: Vec<PathBuf>, remote_dir: String) {

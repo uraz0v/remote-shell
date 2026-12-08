@@ -61,7 +61,9 @@ void urazov_send_notification(const char *title_utf8, const char *body_utf8) {
         if ([[NSBundle mainBundle] bundleIdentifier] == nil) {
             return;
         }
-        NSString *title = title_utf8 ? [NSString stringWithUTF8String:title_utf8] : @"Urazov SSH";
+// === START: [2026-12-08] Заголовок уведомлений Remote Shell ===
+        NSString *title = title_utf8 ? [NSString stringWithUTF8String:title_utf8] : @"Remote Shell";
+// === END: [2026-12-08] Заголовок уведомлений Remote Shell ===
         NSString *body = body_utf8 ? [NSString stringWithUTF8String:body_utf8] : @"";
 
         UNMutableNotificationContent *content = [[UNMutableNotificationContent alloc] init];

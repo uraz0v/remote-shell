@@ -69,13 +69,13 @@ WORK_DIR="$OUT_DIR/work"
 rm -rf "$WORK_DIR"
 mkdir -p "$WORK_DIR/res_flat" "$WORK_DIR/apk_stage/lib/arm64-v8a" "$WORK_DIR/java_classes"
 
-# === START: [2026-12-01] Компиляция MainActivity.java -> classes.dex (javac + d8) ===
+# === START: [2026-12-08] Компиляция Java-классов Remote Shell (com.remoteshell.app) -> classes.dex (javac + d8) ===
 javac --release 11 -classpath "$ANDROID_JAR" -d "$WORK_DIR/java_classes" \
-    android/src/com/urazov/sshclient/MainActivity.java
+    android/src/com/remoteshell/app/*.java
 "$BUILD_TOOLS_DIR/d8" --min-api 26 --lib "$ANDROID_JAR" \
     --output "$WORK_DIR/apk_stage" \
     $(find "$WORK_DIR/java_classes" -name '*.class')
-# === END: [2026-12-01] Компиляция MainActivity.java -> classes.dex (javac + d8) ===
+# === END: [2026-12-08] Компиляция Java-классов Remote Shell (com.remoteshell.app) -> classes.dex (javac + d8) ===
 
 "$BUILD_TOOLS_DIR/aapt2" compile --dir android/res -o "$WORK_DIR/res_flat.zip"
 "$BUILD_TOOLS_DIR/aapt2" link \
@@ -99,7 +99,9 @@ if [ ! -f "$KEYSTORE" ]; then
         -dname "CN=Android Debug,O=Android,C=US"
 fi
 
-FINAL_APK="$OUT_DIR/Urazov-SSH-arm64.apk"
+# === START: [2026-12-08] Итоговый APK Remote-Shell-arm64.apk ===
+FINAL_APK="$OUT_DIR/Remote-Shell-arm64.apk"
+# === END: [2026-12-08] Итоговый APK Remote-Shell-arm64.apk ===
 "$BUILD_TOOLS_DIR/apksigner" sign \
     --ks "$KEYSTORE" \
     --ks-pass pass:android \

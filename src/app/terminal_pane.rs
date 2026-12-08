@@ -3,10 +3,23 @@ use super::hotkeys::key_to_ctrl_byte;
 use super::rdp_pane::render_rdp_pane;
 use super::tabs::{BroadcastMode, SplitNode};
 // === START: [2026-11-30] Импорт TimestampMode, HotkeySettings и format_line_timestamp ===
-use crate::profile::{HighlightSettings, HotkeySettings, Profile, RdpQuality, TimestampMode};
+use crate::profile::{
+    AutocompleteMode, HighlightSettings, HotkeySettings, Profile, RdpQuality, TimestampMode,
+};
 use crate::session::{Session, SessionConnState};
 use crate::terminal::{format_line_timestamp, vt_color_to_egui, ThemePalette};
 // === END: [2026-11-30] Импорт TimestampMode, HotkeySettings и format_line_timestamp ===
+
+// === START: [2026-12-08] Состояние UI автодополнения команд ===
+#[derive(Default)]
+pub(super) struct AutocompleteUiState {
+    pub last_input_pane: Option<(usize, usize)>,
+    pub last_input_at: Option<std::time::Instant>,
+    pub dismissed_query: Option<String>,
+    pub force_open: bool,
+    pub selected_idx: Option<usize>,
+}
+// === END: [2026-12-08] Состояние UI автодополнения команд ===
 use eframe::egui::{self, Color32, FontId, Id, Key, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use std::collections::HashSet;
 
@@ -21,6 +34,12 @@ pub(super) struct PaneRenderCtx<'a> {
 // === START: [2026-11-30] Поле timestamp_mode в PaneRenderCtx ===
     pub timestamp_mode: TimestampMode,
 // === END: [2026-11-30] Поле timestamp_mode в PaneRenderCtx ===
+// === START: [2026-12-08] Поля автодополнения команд в PaneRenderCtx ===
+    pub autocomplete_mode: AutocompleteMode,
+    pub notify_prompt_exclude: &'a str,
+    pub autocomplete_ui: &'a mut AutocompleteUiState,
+    pub tab_idx: usize,
+// === END: [2026-12-08] Поля автодополнения команд в PaneRenderCtx ===
     pub term_id: Id,
     pub active_pane: usize,
     pub total_panes: usize,
@@ -665,6 +684,57 @@ fn render_single_pane(
             .map(|p| p.screen().application_cursor())
             .unwrap_or(false);
 
+// === START: [2026-12-08] Вычисление активного ввода и подсказок автодополнения до обработки клавиш ===
+        let active_prompt = if rcx.autocomplete_mode != AutocompleteMode::Off && !is_ssh_disconnected {
+            session
+                .terminal
+                .extract_active_prompt_input(rcx.notify_prompt_exclude)
+        } else {
+            None
+        };
+        let typed_now = active_prompt
+            .as_ref()
+            .map(|a| a.typed_before_cursor.as_str())
+            .unwrap_or("");
+        if rcx.autocomplete_ui.dismissed_query.as_deref() != Some(typed_now) && !typed_now.is_empty() {
+            rcx.autocomplete_ui.dismissed_query = None;
+        }
+        let recently_typed = rcx.autocomplete_ui.last_input_pane == Some((rcx.tab_idx, pane_idx))
+            && rcx
+                .autocomplete_ui
+                .last_input_at
+                .is_some_and(|t| t.elapsed().as_secs() < 15);
+        let ac_suggestions = if let Some(ref ap) = active_prompt {
+            let allow_empty = rcx.autocomplete_ui.force_open;
+            let not_dismissed = rcx.autocomplete_ui.dismissed_query.as_deref()
+                != Some(ap.typed_before_cursor.as_str());
+            if not_dismissed && (rcx.autocomplete_ui.force_open || (!ap.typed_before_cursor.trim().is_empty() && recently_typed)) {
+                crate::autocomplete::suggest_commands(
+                    &ap.typed_before_cursor,
+                    &session.host_tag(),
+                    6,
+                    allow_empty,
+                )
+            } else {
+                Vec::new()
+            }
+        } else {
+            rcx.autocomplete_ui.force_open = false;
+            rcx.autocomplete_ui.selected_idx = None;
+            Vec::new()
+        };
+        if let Some(sel) = rcx.autocomplete_ui.selected_idx {
+            if ac_suggestions.is_empty() {
+                rcx.autocomplete_ui.selected_idx = None;
+            } else if sel >= ac_suggestions.len() {
+                rcx.autocomplete_ui.selected_idx = Some(ac_suggestions.len() - 1);
+            }
+        }
+        let popup_visible = rcx.autocomplete_mode == AutocompleteMode::PopupAndGhost
+            && !ac_suggestions.is_empty()
+            && active_prompt.is_some();
+// === END: [2026-12-08] Вычисление активного ввода и подсказок автодополнения до обработки клавиш ===
+
 // === START: [2026-12-01] Обработка Esc, Alt-модификатора и вставки из буфера в терминале ===
         #[cfg(target_os = "android")]
         if crate::android_escape_this_frame() {
@@ -744,6 +814,14 @@ fn render_single_pane(
                             && !(cfg!(target_os = "android") && ev_mods.shift)
                             && !(alt_is_primary && ev_mods.alt)
                         {
+                            if *key == Key::Space && rcx.autocomplete_mode != AutocompleteMode::Off {
+                                rcx.autocomplete_ui.force_open = true;
+                                rcx.autocomplete_ui.dismissed_query = None;
+                                rcx.autocomplete_ui.selected_idx = Some(0);
+                                rcx.autocomplete_ui.last_input_pane = Some((rcx.tab_idx, pane_idx));
+                                rcx.autocomplete_ui.last_input_at = Some(std::time::Instant::now());
+                                continue;
+                            }
                             if let Some(ctrl_byte) = key_to_ctrl_byte(logic_or_phys) {
                                 rcx.pending_input.push(ctrl_byte);
                                 continue;
@@ -795,6 +873,67 @@ fn render_single_pane(
 
                         let is_alt = ev_mods.alt;
 // === END: [2026-12-01] Учёт восстановленных модификаторов (Ctrl/Alt/Shift/⌘) при вводе в терминал на Android ===
+// === START: [2026-12-08] Интерактивное управление автодополнением (Esc, →, ↑/↓, Enter/Tab при выборе) ===
+                        if !ac_suggestions.is_empty() && !ev_mods.ctrl && !ev_mods.alt && !ev_mods.mac_cmd && !ev_mods.command {
+                            if *key == Key::Escape && (popup_visible || rcx.autocomplete_ui.force_open) {
+                                rcx.autocomplete_ui.dismissed_query = Some(typed_now.to_string());
+                                rcx.autocomplete_ui.force_open = false;
+                                rcx.autocomplete_ui.selected_idx = None;
+                                continue;
+                            }
+                            if *key == Key::ArrowRight
+                                && active_prompt
+                                    .as_ref()
+                                    .is_some_and(|a| a.tail_after_cursor.trim().is_empty())
+                            {
+                                let idx = rcx.autocomplete_ui.selected_idx.unwrap_or(0).min(ac_suggestions.len() - 1);
+                                let bytes = crate::autocomplete::build_completion_input_bytes(
+                                    typed_now,
+                                    &ac_suggestions[idx].command,
+                                );
+                                rcx.pending_input.extend_from_slice(&bytes);
+                                rcx.autocomplete_ui.force_open = false;
+                                rcx.autocomplete_ui.selected_idx = None;
+                                continue;
+                            }
+                            if popup_visible {
+                                if *key == Key::ArrowDown {
+                                    let next = match rcx.autocomplete_ui.selected_idx {
+                                        Some(i) => (i + 1) % ac_suggestions.len(),
+                                        None => 0,
+                                    };
+                                    rcx.autocomplete_ui.selected_idx = Some(next);
+                                    continue;
+                                }
+                                if *key == Key::ArrowUp {
+                                    let prev = match rcx.autocomplete_ui.selected_idx {
+                                        Some(0) | None => ac_suggestions.len() - 1,
+                                        Some(i) => i - 1,
+                                    };
+                                    rcx.autocomplete_ui.selected_idx = Some(prev);
+                                    continue;
+                                }
+                                if (*key == Key::Enter || *key == Key::Tab)
+                                    && rcx.autocomplete_ui.selected_idx.is_some()
+                                {
+                                    let idx = rcx.autocomplete_ui.selected_idx.unwrap().min(ac_suggestions.len() - 1);
+                                    let bytes = crate::autocomplete::build_completion_input_bytes(
+                                        typed_now,
+                                        &ac_suggestions[idx].command,
+                                    );
+                                    rcx.pending_input.extend_from_slice(&bytes);
+                                    rcx.autocomplete_ui.force_open = false;
+                                    rcx.autocomplete_ui.selected_idx = None;
+                                    continue;
+                                }
+                            }
+                        }
+                        if *key == Key::Enter {
+                            rcx.autocomplete_ui.force_open = false;
+                            rcx.autocomplete_ui.selected_idx = None;
+                            rcx.autocomplete_ui.dismissed_query = None;
+                        }
+// === END: [2026-12-08] Интерактивное управление автодополнением (Esc, →, ↑/↓, Enter/Tab при выборе) ===
                         match key {
                             Key::Enter => rcx.pending_input.push(b'\r'),
                             Key::Backspace => rcx.pending_input.push(0x7f),
@@ -869,6 +1008,12 @@ fn render_single_pane(
                 }
             }
         });
+// === START: [2026-12-08] Фиксация времени последнего пользовательского ввода в активной панели ===
+        if !rcx.pending_input.is_empty() {
+            rcx.autocomplete_ui.last_input_pane = Some((rcx.tab_idx, pane_idx));
+            rcx.autocomplete_ui.last_input_at = Some(std::time::Instant::now());
+        }
+// === END: [2026-12-08] Фиксация времени последнего пользовательского ввода в активной панели ===
     }
 
     if response.hovered() && !rcx.modal_open {
@@ -1278,6 +1423,151 @@ fn render_single_pane(
         };
         painter.rect_filled(thumb_rect, 3.0, thumb_col);
     }
+
+// === START: [2026-12-08] Отрисовка inline Ghost-подсказки и интерактивного меню автодополнения ===
+    if is_active && !rcx.modal_open && !rcx.wants_kb_elsewhere && !rcx.suppress_input && rcx.autocomplete_mode != AutocompleteMode::Off {
+        if let Some(ap) = session
+            .terminal
+            .extract_active_prompt_input(rcx.notify_prompt_exclude)
+        {
+            let recently_typed = rcx.autocomplete_ui.last_input_pane == Some((rcx.tab_idx, pane_idx))
+                && rcx
+                    .autocomplete_ui
+                    .last_input_at
+                    .is_some_and(|t| t.elapsed().as_secs() < 15);
+            let not_dismissed = rcx.autocomplete_ui.dismissed_query.as_deref()
+                != Some(ap.typed_before_cursor.as_str());
+            if not_dismissed
+                && (rcx.autocomplete_ui.force_open
+                    || (!ap.typed_before_cursor.trim().is_empty() && recently_typed))
+            {
+                let suggestions = crate::autocomplete::suggest_commands(
+                    &ap.typed_before_cursor,
+                    &session.host_tag(),
+                    6,
+                    rcx.autocomplete_ui.force_open,
+                );
+                if !suggestions.is_empty() {
+                    let sel_idx = rcx
+                        .autocomplete_ui
+                        .selected_idx
+                        .map(|i| i.min(suggestions.len() - 1));
+                    let top_cmd = &suggestions[sel_idx.unwrap_or(0)].command;
+
+                    if ap.tail_after_cursor.trim().is_empty() {
+                        if let Some(ghost) = top_cmd.strip_prefix(&ap.typed_before_cursor) {
+                            let avail_cols = (cols as usize).saturating_sub(ap.cursor_col as usize);
+                            if avail_cols > 1 && !ghost.is_empty() {
+                                let clipped: String = ghost.chars().take(avail_cols).collect();
+                                let gx = term_rect.min.x + (ap.cursor_col as f32) * char_w;
+                                let gy = term_rect.min.y + (ap.cursor_row as f32) * line_h + line_h * 0.05;
+                                painter.text(
+                                    Pos2::new(gx, gy),
+                                    egui::Align2::LEFT_TOP,
+                                    clipped,
+                                    font_id.clone(),
+                                    Color32::from_rgba_unmultiplied(148, 163, 184, 130),
+                                );
+                            }
+                        }
+                    }
+
+                    if rcx.autocomplete_mode == AutocompleteMode::PopupAndGhost {
+                        let row_h = (line_h * 1.15).max(20.0);
+                        let footer_h = 18.0f32;
+                        let popup_h = (suggestions.len() as f32) * row_h + footer_h + 8.0;
+                        let popup_w = (term_rect.width() - 16.0).clamp(220.0, 520.0);
+                        let cursor_x = term_rect.min.x + (ap.cursor_col as f32) * char_w;
+                        let popup_x = cursor_x.clamp(
+                            term_rect.min.x + 4.0,
+                            (term_rect.max.x - popup_w - 4.0).max(term_rect.min.x + 4.0),
+                        );
+                        let cursor_top_y = term_rect.min.y + (ap.cursor_row as f32) * line_h;
+                        let cursor_bot_y = cursor_top_y + line_h;
+                        let open_above = cursor_bot_y + popup_h + 4.0 > term_rect.max.y
+                            && cursor_top_y - popup_h - 4.0 >= term_rect.min.y;
+                        let popup_y = if open_above {
+                            cursor_top_y - popup_h - 3.0
+                        } else {
+                            (cursor_bot_y + 3.0).min((term_rect.max.y - popup_h - 2.0).max(term_rect.min.y))
+                        };
+                        let popup_rect = Rect::from_min_size(
+                            Pos2::new(popup_x, popup_y),
+                            Vec2::new(popup_w, popup_h),
+                        );
+
+                        egui::Area::new(Id::unique(("ac_popup", rcx.tab_idx, pane_idx)))
+                            .order(egui::Order::Foreground)
+                            .fixed_pos(popup_rect.min)
+                            .show(rcx.ctx, |ui| {
+                                egui::Frame::NONE
+                                    .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 245))
+                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(56, 189, 248)))
+                                    .corner_radius(5.0)
+                                    .inner_margin(4.0)
+                                    .show(ui, |ui| {
+                                        ui.set_width(popup_w - 8.0);
+                                        for (idx, item) in suggestions.iter().enumerate() {
+                                            let is_sel = sel_idx == Some(idx);
+                                            let row_bg = if is_sel {
+                                                Color32::from_rgb(30, 58, 138)
+                                            } else {
+                                                Color32::TRANSPARENT
+                                            };
+                                            let row_resp = egui::Frame::NONE
+                                                .fill(row_bg)
+                                                .corner_radius(3.0)
+                                                .inner_margin(egui::Margin::symmetric(6, 2))
+                                                .show(ui, |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(
+                                                            RichText::new(&item.command)
+                                                                .monospace()
+                                                                .size((rcx.font_size * 0.90).clamp(11.0, 15.0))
+                                                                .color(if is_sel {
+                                                                    Color32::WHITE
+                                                                } else {
+                                                                    Color32::from_rgb(226, 232, 240)
+                                                                }),
+                                                        );
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(egui::Align::Center),
+                                                            |ui| {
+                                                                ui.label(
+                                                                    RichText::new(item.source.badge())
+                                                                        .small()
+                                                                        .color(Color32::from_rgb(100, 116, 139)),
+                                                                );
+                                                            },
+                                                        );
+                                                    });
+                                                })
+                                                .response
+                                                .interact(Sense::click());
+                                            if row_resp.clicked() {
+                                                let bytes = crate::autocomplete::build_completion_input_bytes(
+                                                    &ap.typed_before_cursor,
+                                                    &item.command,
+                                                );
+                                                rcx.pending_input.extend_from_slice(&bytes);
+                                                rcx.autocomplete_ui.force_open = false;
+                                                rcx.autocomplete_ui.selected_idx = None;
+                                            }
+                                        }
+                                        ui.separator();
+                                        ui.label(
+                                            RichText::new("→ подставить  ·  ↑↓ выбор  ·  Esc скрыть")
+                                                .small()
+                                                .color(Color32::from_rgb(148, 163, 184)),
+                                        );
+                                    });
+                            });
+                    }
+                }
+            }
+        }
+    }
+// === END: [2026-12-08] Отрисовка inline Ghost-подсказки и интерактивного меню автодополнения ===
 }
 
 // === START: [2026-12-04] Unit-тест адаптивного ускорения тач-скролла ===
