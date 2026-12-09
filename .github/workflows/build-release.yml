@@ -1,0 +1,137 @@
+# === START: [2026-12-09] CI/CD сборка и релиз Remote Shell (Windows, Linux DEB/RPM/tar.gz, macOS, Android) ===
+name: Build & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  linux-deb:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config cmake \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libssl-dev libgtk-3-dev libusb-1.0-0-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test
+      - run: cargo build --release
+      - run: chmod +x scripts/package_linux_deb.sh && ./scripts/package_linux_deb.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-deb
+          path: |
+            target/dist/*.deb
+            target/dist/*.tar.gz
+
+  linux-rpm:
+    runs-on: ubuntu-22.04
+    container: almalinux:9
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install RHEL 9 build dependencies
+        run: |
+          dnf install -y gcc gcc-c++ make cmake perl pkgconf-pkg-config \
+            openssl-devel gtk3-devel libX11-devel libxkbcommon-devel \
+            wayland-devel mesa-libGL-devel libusb1-devel rpm-build tar gzip git
+      - name: Install Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+      - run: cargo build --release
+      - run: chmod +x scripts/package_linux_rpm.sh && ./scripts/package_linux_rpm.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-rpm
+          path: target/dist/*.rpm
+
+  windows-x64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install NASM
+        run: choco install nasm -y
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - run: cargo test
+      - run: cargo build --release
+      - name: Package Windows artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path target/dist | Out-Null
+          Copy-Item target/release/ssh-client.exe target/dist/Remote-Shell-windows-x86_64.exe
+          Compress-Archive -Path target/dist/Remote-Shell-windows-x86_64.exe -DestinationPath target/dist/Remote-Shell-windows-x86_64.zip -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: |
+            target/dist/Remote-Shell-windows-x86_64.exe
+            target/dist/Remote-Shell-windows-x86_64.zip
+
+  macos-arm64:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test
+      - run: chmod +x scripts/bundle_macos.sh && ./scripts/bundle_macos.sh
+      - run: |
+          mkdir -p target/dist
+          ditto -c -k --sequesterRsrc --keepParent "target/release/Remote Shell.app" target/dist/Remote-Shell-macos-arm64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64
+          path: target/dist/Remote-Shell-macos-arm64.zip
+
+  android-arm64:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: Install cargo-ndk and build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y perl make cmake
+          cargo install cargo-ndk
+      - run: chmod +x scripts/build_android.sh && ./scripts/build_android.sh
+      - run: |
+          mkdir -p target/dist
+          cp target/android/Remote-Shell-arm64.apk target/dist/Remote-Shell-android-arm64.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-arm64
+          path: target/dist/Remote-Shell-android-arm64.apk
+
+  release:
+    needs: [linux-deb, linux-rpm, windows-x64, macos-arm64, android-arm64]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+          path: dist
+      - name: Generate SHA256SUMS
+        run: cd dist && sha256sum * > SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+# === END: [2026-12-09] CI/CD сборка и релиз Remote Shell (Windows, Linux DEB/RPM/tar.gz, macOS, Android) ===

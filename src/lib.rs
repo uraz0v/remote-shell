@@ -760,8 +760,9 @@ pub fn consume_android_escape_frame() {
 // === END: [2026-12-01] JNI-мост с MainActivity (статус-бар, SAF пикер ключей, буфер обмена, Esc) ===
 
 // === START: [2026-12-08] JNI-мост для выбора/создания/чтения/записи/шаринга .rshell файла синхронизации ===
+// === START: [2026-12-09] JNI-мост SAF с флагом writable и детальной диагностикой записи ===
 #[cfg(target_os = "android")]
-static ANDROID_PENDING_SYNC_URI: std::sync::Mutex<Option<(String, String)>> =
+static ANDROID_PENDING_SYNC_URI: std::sync::Mutex<Option<(String, String, bool)>> =
     std::sync::Mutex::new(None);
 
 #[cfg(target_os = "android")]
@@ -771,13 +772,15 @@ pub extern "system" fn Java_com_remoteshell_app_MainActivity_nativeOnSyncUriPick
     _class: jni::objects::JClass<'caller>,
     uri_str: jni::objects::JString<'caller>,
     display_name: jni::objects::JString<'caller>,
+    writable: jni::sys::jboolean,
 ) {
     let outcome = unowned_env.with_env(|env| -> jni::errors::Result<()> {
         let u = uri_str.try_to_string(env)?;
         let n = display_name.try_to_string(env)?;
+        let is_writable = writable;
         if !u.is_empty() {
             if let Ok(mut guard) = ANDROID_PENDING_SYNC_URI.lock() {
-                *guard = Some((u, n));
+                *guard = Some((u, n, is_writable));
             }
             wake_android_ui();
         }
@@ -787,12 +790,13 @@ pub extern "system" fn Java_com_remoteshell_app_MainActivity_nativeOnSyncUriPick
 }
 
 #[cfg(target_os = "android")]
-pub fn take_android_sync_uri_picked() -> Option<(String, String)> {
+pub fn take_android_sync_uri_picked() -> Option<(String, String, bool)> {
     ANDROID_PENDING_SYNC_URI
         .lock()
         .ok()
         .and_then(|mut g| g.take())
 }
+// === END: [2026-12-09] JNI-мост SAF с флагом writable и детальной диагностикой записи ===
 
 #[cfg(target_os = "android")]
 pub fn android_open_sync_file_picker() {
@@ -852,27 +856,34 @@ pub fn android_read_sync_uri_bytes(uri: &str) -> Option<Vec<u8>> {
     .flatten()
 }
 
+// === START: [2026-12-09] Детальный результат записи в SAF URI ===
 #[cfg(target_os = "android")]
-pub fn android_write_sync_uri_bytes(uri: &str, data: &[u8]) -> bool {
+pub fn android_write_sync_uri_bytes(uri: &str, data: &[u8]) -> Result<(), String> {
     use jni::{
         jni_sig, jni_str,
         objects::{JString, JValue},
     };
-    with_android_activity(|env, activity| {
+    match with_android_activity(|env, activity| {
         let juri = JString::from_str(env, uri)?;
         let jbytes = env.byte_array_from_slice(data)?;
-        let ok = env
+        let res_obj = env
             .call_method(
                 activity,
                 jni_str!("writeSyncUriBytes"),
-                jni_sig!((uri: JString, data: byte[]) -> bool),
+                jni_sig!((uri: JString, data: byte[]) -> JString),
                 &[JValue::Object(&juri), JValue::Object(&jbytes)],
             )?
-            .z()?;
-        Ok(ok)
-    })
-    .unwrap_or(false)
+            .l()?;
+        let res_jstr = env.cast_local::<JString>(res_obj)?;
+        let res_str = res_jstr.try_to_string(env)?;
+        Ok(res_str)
+    }) {
+        Some(res) if res == "ok" => Ok(()),
+        Some(err) => Err(err),
+        None => Err("Не удалось вызвать Android Activity для записи SAF".to_string()),
+    }
 }
+// === END: [2026-12-09] Детальный результат записи в SAF URI ===
 
 #[cfg(target_os = "android")]
 pub fn android_share_sync_file(path: &str) {

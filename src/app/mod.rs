@@ -54,17 +54,24 @@ pub enum SettingsTab {
 // === END: [2026-12-08] Вкладка синхронизации настроек между устройствами ===
 }
 
-// === START: [2026-12-08] Фоновые события синхронизации настроек ===
+// === START: [2026-12-09] Фоновые события синхронизации, ревизий Gist и проверки релизов ===
 pub enum SyncBgEvent {
     LoadedBundle {
         bundle: Box<crate::sync::SyncBundle>,
         write_back: bool,
+        remote_hash: Option<String>,
     },
-    UploadedOk(String),
+    UploadedOk {
+        msg: String,
+        new_hash: String,
+        new_gist_id: Option<String>,
+    },
     NoRemoteFile(String),
+    GistRevisions(Vec<crate::sync::GistRevision>),
+    ReleaseChecked(crate::sync::ReleaseInfo),
     Error(String),
 }
-// === END: [2026-12-08] Фоновые события синхронизации настроек ===
+// === END: [2026-12-09] Фоновые события синхронизации, ревизий Gist и проверки релизов ===
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ProfileFilter {
@@ -223,6 +230,13 @@ pub struct SshApp {
     pub sync_merge_plan: Option<crate::sync::SyncMergePlan>,
     pub sync_confirm_overwrite: bool,
     pub sync_startup_checked: bool,
+    // === START: [2026-12-09] Поля авто-синхронизации, GitHub Gist и проверки релизов ===
+    pub sync_github_token: String,
+    pub sync_auto_dirty_since: Option<Instant>,
+    pub sync_show_backups_modal: bool,
+    pub sync_gist_revisions: Vec<crate::sync::GistRevision>,
+    pub update_release_info: Option<crate::sync::ReleaseInfo>,
+    // === END: [2026-12-09] Поля авто-синхронизации, GitHub Gist и проверки релизов ===
 // === END: [2026-12-08] Состояние автодополнения команд и синхронизации в SshApp ===
 }
 
@@ -350,6 +364,12 @@ impl SshApp {
             sync_merge_plan: None,
             sync_confirm_overwrite: false,
             sync_startup_checked: false,
+            sync_github_token: crate::profile::load_vault_password("sync:github_token")
+                .unwrap_or_default(),
+            sync_auto_dirty_since: None,
+            sync_show_backups_modal: false,
+            sync_gist_revisions: Vec::new(),
+            update_release_info: None,
         };
 
         let tabs_store = SavedTabsStore::load_with_legacy(&mut app.profile_store);
@@ -485,6 +505,68 @@ impl SshApp {
         self.config_dirty_since = None;
         let _ = self.profile_store.save();
     }
+
+    // === START: [2026-12-09] Отметка изменений для авто-синхронизации и сброс при выходе ===
+    pub(super) fn mark_sync_dirty(&mut self) {
+        if self.profile_store.sync_config.auto_sync
+            && !self.profile_store.sync_config.linked_file_readonly
+        {
+            self.sync_auto_dirty_since = Some(Instant::now());
+        }
+    }
+
+    pub(super) fn save_synced_config_now(&mut self) {
+        self.save_config_now();
+        self.mark_sync_dirty();
+    }
+
+    pub(super) fn flush_auto_sync_on_exit(&mut self) {
+        if self.sync_auto_dirty_since.take().is_none() {
+            return;
+        }
+        let cfg = self.profile_store.sync_config.clone();
+        if !cfg.auto_sync
+            || cfg.linked_file_readonly
+            || cfg.backend != crate::sync::SyncBackend::CloudOrFile
+            || cfg.linked_file_path.trim().is_empty()
+            || self.sync_master_password.chars().count() < crate::sync::MIN_MASTER_PASSWORD_LEN
+        {
+            return;
+        }
+        let bundle = crate::sync::build_local_bundle(&self.profile_store, cfg.include_secrets);
+        let Ok(bytes) = crate::sync::encrypt_and_verify_bundle(&bundle, &self.sync_master_password) else {
+            return;
+        };
+        let _ = crate::sync::save_local_sync_snapshot(&bytes, "exit");
+        let res = if cfg.linked_file_path.starts_with("content://") {
+            #[cfg(target_os = "android")]
+            {
+                crate::android_write_sync_uri_bytes(&cfg.linked_file_path, &bytes)
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                Err("content:// URI поддерживается только на Android".to_string())
+            }
+        } else {
+            let p = std::path::Path::new(&cfg.linked_file_path);
+            let existing = std::fs::read(p).ok();
+            crate::sync::check_safe_auto_overwrite(
+                existing.as_deref(),
+                &self.sync_master_password,
+                cfg.last_synced_hash.as_deref(),
+                self.profile_store.profiles.len(),
+            )
+            .and_then(|_| crate::sync::write_file_atomic_with_backups(p, &bytes))
+        };
+        if res.is_ok() {
+            self.profile_store.sync_config.last_synced_at =
+                Some(chrono::Local::now().timestamp());
+            self.profile_store.sync_config.last_synced_hash =
+                Some(crate::sync::bytes_sha256_hex(&bytes));
+            self.save_config_now();
+        }
+    }
+    // === END: [2026-12-09] Отметка изменений для авто-синхронизации и сброс при выходе ===
 
     pub(super) fn flush_pending_config_save(&mut self, force: bool) {
         if let Some(since) = self.config_dirty_since {
@@ -918,6 +1000,7 @@ impl eframe::App for SshApp {
             || self.show_sftp_mkdir
             || self.key_paste_target.is_some()
             || self.sync_merge_plan.is_some()
+            || self.sync_show_backups_modal
             || ctx.egui_wants_keyboard_input();
         let primary_mod = self.profile_store.hotkeys.primary_modifier;
         let fkey_mod = self.profile_store.hotkeys.android_fkey_modifier;
@@ -1272,12 +1355,14 @@ impl eframe::App for SshApp {
     fn on_exit(&mut self) {
         self.save_tabs_state();
         self.flush_pending_config_save(true);
+        self.flush_auto_sync_on_exit();
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "android")))]
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_tabs_state();
         self.flush_pending_config_save(true);
+        self.flush_auto_sync_on_exit();
     }
 // === END: [2026-11-30] Адаптация App::on_exit под wgpu на macOS/Android и glow на остальных ОС ===
 
@@ -1290,6 +1375,7 @@ impl eframe::App for SshApp {
             if crate::take_android_save_tabs_req() {
                 self.save_tabs_state();
                 self.flush_pending_config_save(true);
+                self.flush_auto_sync_on_exit();
             }
             crate::latch_android_escape_frame();
             if let Some(path) = crate::take_android_picked_key_path() {
@@ -1383,7 +1469,8 @@ impl eframe::App for SshApp {
             || self.show_sftp_mkdir
             || (cfg!(not(target_os = "android")) && self.key_picker_target.is_some())
             || self.key_paste_target.is_some()
-            || self.sync_merge_plan.is_some();
+            || self.sync_merge_plan.is_some()
+            || self.sync_show_backups_modal;
 
         let wants_kb_elsewhere = ctx.egui_wants_keyboard_input()
             && ctx.memory(|m| m.focused()) != Some(term_id);
@@ -1449,11 +1536,31 @@ impl eframe::App for SshApp {
 
 // === START: [2026-12-08] Обработка фоновых событий синхронизации, SAF-пикера и окна Diff & Merge ===
         #[cfg(target_os = "android")]
-        if let Some((uri, name)) = crate::take_android_sync_uri_picked() {
+        if let Some((uri, name, writable)) = crate::take_android_sync_uri_picked() {
             self.profile_store.sync_config.linked_file_path = uri;
             self.profile_store.sync_config.linked_file_label = name;
+            self.profile_store.sync_config.linked_file_readonly = !writable;
             self.save_config_now();
-            self.sync_status = Some(("✓ Файл синхронизации привязан".to_string(), false));
+            self.sync_status = Some((
+                if writable {
+                    "✓ Файл синхронизации привязан".to_string()
+                } else {
+                    "⚠ Файл привязан только для чтения (SAF). Для записи используйте «Создать новый»".to_string()
+                },
+                !writable,
+            ));
+        }
+
+        if let Some(dirty_at) = self.sync_auto_dirty_since {
+            if dirty_at.elapsed() >= Duration::from_secs(3)
+                && !self.sync_busy
+                && self.profile_store.sync_config.auto_sync
+                && !self.profile_store.sync_config.linked_file_readonly
+                && self.sync_master_password.chars().count() >= crate::sync::MIN_MASTER_PASSWORD_LEN
+            {
+                self.sync_auto_dirty_since = None;
+                self.start_sync_push_ex(true);
+            }
         }
 
         if !self.sync_startup_checked && self.startup_time.elapsed() >= Duration::from_secs(2) {
@@ -1470,7 +1577,15 @@ impl eframe::App for SshApp {
                 self.sync_busy = false;
                 self.sync_rx = None;
                 match ev {
-                    SyncBgEvent::LoadedBundle { bundle, write_back } => {
+                    SyncBgEvent::LoadedBundle {
+                        bundle,
+                        write_back,
+                        remote_hash,
+                    } => {
+                        if let Some(h) = remote_hash {
+                            self.profile_store.sync_config.last_synced_hash = Some(h);
+                            self.save_config_now();
+                        }
                         let plan = crate::sync::build_merge_plan(
                             &self.profile_store,
                             *bundle,
@@ -1485,14 +1600,34 @@ impl eframe::App for SshApp {
                             self.sync_merge_plan = Some(plan);
                         }
                     }
-                    SyncBgEvent::UploadedOk(msg) => {
+                    SyncBgEvent::UploadedOk {
+                        msg,
+                        new_hash,
+                        new_gist_id,
+                    } => {
                         self.profile_store.sync_config.last_synced_at =
                             Some(chrono::Local::now().timestamp());
+                        self.profile_store.sync_config.last_synced_hash = Some(new_hash);
+                        if let Some(gid) = new_gist_id {
+                            if !gid.is_empty() {
+                                self.profile_store.sync_config.gist_id = gid;
+                            }
+                        }
                         self.save_config_now();
                         self.sync_status = Some((msg, false));
                     }
                     SyncBgEvent::NoRemoteFile(msg) => {
                         self.sync_status = Some((msg, false));
+                    }
+                    SyncBgEvent::GistRevisions(revs) => {
+                        self.sync_gist_revisions = revs;
+                        self.sync_status = Some((
+                            "✓ История ревизий Gist загружена".to_string(),
+                            false,
+                        ));
+                    }
+                    SyncBgEvent::ReleaseChecked(info) => {
+                        self.update_release_info = Some(info);
                     }
                     SyncBgEvent::Error(err) => {
                         self.sync_status = Some((format!("⚠ {err}"), true));
@@ -1503,6 +1638,9 @@ impl eframe::App for SshApp {
 
         if self.sync_merge_plan.is_some() {
             self.render_sync_merge_modal(ctx);
+        }
+        if self.sync_show_backups_modal {
+            self.render_sync_backups_modal(ctx);
         }
 // === END: [2026-12-08] Обработка фоновых событий синхронизации, SAF-пикера и окна Diff & Merge ===
 
@@ -1778,6 +1916,9 @@ impl eframe::App for SshApp {
         };
         if self.config_dirty_since.is_some() {
             repaint_ms = repaint_ms.min(250);
+        }
+        if self.sync_auto_dirty_since.is_some() {
+            repaint_ms = repaint_ms.min(500);
         }
 // === START: [2026-12-01] Экономный repaint: не учащаем кадры в фоне при ожидании авто-реконнекта ===
         if self.pending_wake_probe_at.is_some() {

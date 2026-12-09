@@ -1047,10 +1047,11 @@ impl SshApp {
                                         ui.end_row();
 
                                         ui.label("Способ синхронизации:");
-                                        ui.horizontal(|ui| {
+                                        ui.horizontal_wrapped(|ui| {
                                             for b in [
                                                 crate::sync::SyncBackend::CloudOrFile,
                                                 crate::sync::SyncBackend::Sftp,
+                                                crate::sync::SyncBackend::GitHubGist,
                                             ] {
                                                 if ui
                                                     .selectable_label(
@@ -1097,6 +1098,7 @@ impl SshApp {
                                                             .to_string();
                                                         self.profile_store.sync_config.linked_file_path =
                                                             p.to_string_lossy().to_string();
+                                                        self.profile_store.sync_config.linked_file_readonly = false;
                                                         save_now = true;
                                                     }
                                                 }
@@ -1112,6 +1114,7 @@ impl SshApp {
                                                             .to_string();
                                                         self.profile_store.sync_config.linked_file_path =
                                                             p.to_string_lossy().to_string();
+                                                        self.profile_store.sync_config.linked_file_readonly = false;
                                                         save_now = true;
                                                     }
                                                 }
@@ -1141,6 +1144,7 @@ impl SshApp {
                                                                 format!("{label} / remote-shell-sync.rshell");
                                                             self.profile_store.sync_config.linked_file_path =
                                                                 target.to_string_lossy().to_string();
+                                                            self.profile_store.sync_config.linked_file_readonly = false;
                                                             save_now = true;
                                                         }
                                                     }
@@ -1268,6 +1272,127 @@ impl SshApp {
                                                 ui.end_row();
                                             });
                                     }
+                                    // === START: [2026-12-09] Настройки приватного GitHub Gist и история ревизий ===
+                                    crate::sync::SyncBackend::GitHubGist => {
+                                        egui::Grid::new("sync_gist_grid")
+                                            .num_columns(2)
+                                            .spacing([10.0, 6.0])
+                                            .show(ui, |ui| {
+                                                ui.label("GitHub Token (scope: gist):");
+                                                if ui
+                                                    .add(
+                                                        egui::TextEdit::singleline(&mut self.sync_github_token)
+                                                            .password(true)
+                                                            .desired_width(240.0),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    let t = self.sync_github_token.trim();
+                                                    if t.is_empty() {
+                                                        crate::profile::delete_vault_password("sync:github_token");
+                                                    } else {
+                                                        crate::profile::save_vault_password("sync:github_token", t);
+                                                    }
+                                                }
+                                                ui.end_row();
+
+                                                ui.label("Gist ID:");
+                                                if ui
+                                                    .add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.profile_store.sync_config.gist_id,
+                                                        )
+                                                        .hint_text("пусто = создать новый приватный Gist")
+                                                        .desired_width(240.0),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    save_now = true;
+                                                }
+                                                ui.end_row();
+
+                                                ui.label("Имя файла в Gist:");
+                                                if ui
+                                                    .add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.profile_store.sync_config.gist_filename,
+                                                        )
+                                                        .desired_width(240.0),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    save_now = true;
+                                                }
+                                                ui.end_row();
+                                            });
+
+                                        let can_list_revs = !self.sync_busy
+                                            && !self.sync_github_token.trim().is_empty()
+                                            && !self.profile_store.sync_config.gist_id.trim().is_empty();
+                                        if ui
+                                            .add_enabled(can_list_revs, egui::Button::new("📜 История ревизий Gist"))
+                                            .clicked()
+                                        {
+                                            let token = self.sync_github_token.clone();
+                                            let gid = self.profile_store.sync_config.gist_id.clone();
+                                            let egui_ctx = self.egui_ctx.clone();
+                                            let (tx, rx) = std::sync::mpsc::channel();
+                                            self.sync_busy = true;
+                                            self.sync_rx = Some(rx);
+                                            std::thread::spawn(move || {
+                                                let ev = match crate::sync::gist_list_revisions(&token, &gid) {
+                                                    Ok(revs) => super::SyncBgEvent::GistRevisions(revs),
+                                                    Err(e) => super::SyncBgEvent::Error(e),
+                                                };
+                                                let _ = tx.send(ev);
+                                                egui_ctx.request_repaint();
+                                            });
+                                        }
+
+                                        if !self.sync_gist_revisions.is_empty() {
+                                            ui.add_space(4.0);
+                                            let revs = self.sync_gist_revisions.clone();
+                                            for rev in revs {
+                                                let short_sha = &rev.version[..rev.version.len().min(7)];
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        RichText::new(format!("{} ({short_sha})", rev.committed_at))
+                                                            .small()
+                                                            .monospace(),
+                                                    );
+                                                    if ui
+                                                        .add_enabled(!self.sync_busy, egui::Button::new("Сравнить / Откатить").small())
+                                                        .clicked()
+                                                    {
+                                                        let token = self.sync_github_token.clone();
+                                                        let gid = self.profile_store.sync_config.gist_id.clone();
+                                                        let fname = self.profile_store.sync_config.gist_filename.clone();
+                                                        let pw = self.sync_master_password.clone();
+                                                        let sha = rev.version.clone();
+                                                        let egui_ctx = self.egui_ctx.clone();
+                                                        let (tx, rx) = std::sync::mpsc::channel();
+                                                        self.sync_busy = true;
+                                                        self.sync_rx = Some(rx);
+                                                        std::thread::spawn(move || {
+                                                            let ev = match crate::sync::gist_pull_revision(&token, &gid, &sha, &fname)
+                                                                .and_then(|b| crate::sync::decrypt_sync_bundle(&b, &pw))
+                                                            {
+                                                                Ok(bundle) => super::SyncBgEvent::LoadedBundle {
+                                                                    bundle: Box::new(bundle),
+                                                                    write_back: false,
+                                                                    remote_hash: None,
+                                                                },
+                                                                Err(e) => super::SyncBgEvent::Error(e),
+                                                            };
+                                                            let _ = tx.send(ev);
+                                                            egui_ctx.request_repaint();
+                                                        });
+                                                    }
+                                                });
+                                            }
+                                        }
+                                    }
+                                    // === END: [2026-12-09] Настройки приватного GitHub Gist и история ревизий ===
                                 }
 
                                 ui.separator();
@@ -1388,6 +1513,12 @@ impl SshApp {
                                             }
                                         }
                                     }
+                                    if ui
+                                        .add_enabled(pw_ok, egui::Button::new("🗂 Локальные бэкапы"))
+                                        .clicked()
+                                    {
+                                        self.sync_show_backups_modal = true;
+                                    }
                                 });
 
                                 if self.sync_confirm_overwrite {
@@ -1406,6 +1537,66 @@ impl SshApp {
                                         }
                                     });
                                 }
+
+                                // === START: [2026-12-09] Авто-синхронизация и проверка обновлений GitHub Releases ===
+                                ui.add_space(4.0);
+                                if ui
+                                    .checkbox(
+                                        &mut self.profile_store.sync_config.auto_sync,
+                                        "Автоматически выгружать изменения (через 3 сек, с 4-уровневой защитой)",
+                                    )
+                                    .changed()
+                                {
+                                    self.save_config_now();
+                                }
+                                if self.profile_store.sync_config.linked_file_readonly {
+                                    ui.label(
+                                        RichText::new("ℹ Привязанный SAF-файл открыт только для чтения. Авто-выгрузка отключена.")
+                                            .small()
+                                            .color(Color32::from_rgb(250, 204, 21)),
+                                    );
+                                }
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(format!("Версия: v{}", env!("CARGO_PKG_VERSION"))).small());
+                                    if ui
+                                        .add_enabled(!self.sync_busy, egui::Button::new("🔍 Проверить обновления (GitHub)").small())
+                                        .clicked()
+                                    {
+                                        let repo = self.profile_store.sync_config.github_repo.clone();
+                                        let egui_ctx = self.egui_ctx.clone();
+                                        let (tx, rx) = std::sync::mpsc::channel();
+                                        self.sync_busy = true;
+                                        self.sync_rx = Some(rx);
+                                        std::thread::spawn(move || {
+                                            let ev = match crate::sync::check_github_latest_release(&repo) {
+                                                Ok(info) => super::SyncBgEvent::ReleaseChecked(info),
+                                                Err(e) => super::SyncBgEvent::Error(e),
+                                            };
+                                            let _ = tx.send(ev);
+                                            egui_ctx.request_repaint();
+                                        });
+                                    }
+                                    if let Some(rel) = &self.update_release_info {
+                                        if rel.tag_name.trim_start_matches('v') == env!("CARGO_PKG_VERSION") {
+                                            ui.label(
+                                                RichText::new("✓ Актуальная версия")
+                                                    .small()
+                                                    .color(Color32::from_rgb(74, 222, 128)),
+                                            );
+                                        } else {
+                                            ui.label(
+                                                RichText::new(format!("⬆ Доступен релиз {}", rel.tag_name))
+                                                    .small()
+                                                    .color(Color32::from_rgb(250, 204, 21)),
+                                            );
+                                            if !rel.html_url.is_empty() {
+                                                ui.hyperlink_to("Открыть на GitHub", &rel.html_url);
+                                            }
+                                        }
+                                    }
+                                });
+                                // === END: [2026-12-09] Авто-синхронизация и проверка обновлений GitHub Releases ===
 
                                 if self.sync_busy {
                                     ui.label(RichText::new("⏳ Выполняется синхронизация...").color(Color32::from_rgb(56, 189, 248)));
@@ -1426,9 +1617,10 @@ impl SshApp {
             });
 
         if save_now {
-            self.save_config_now();
+            self.save_synced_config_now();
         } else if save_dirty {
             self.mark_config_dirty();
+            self.mark_sync_dirty();
         }
 
         self.show_settings_modal = open_flag;
@@ -2003,6 +2195,7 @@ impl SshApp {
         let cfg = self.profile_store.sync_config.clone();
         let store = self.profile_store.clone();
         let pw = self.sync_master_password.clone();
+        let gist_token = self.sync_github_token.clone();
         let sftp_pw = if self.sync_sftp_password.is_empty() {
             None
         } else {
@@ -2042,14 +2235,24 @@ impl SshApp {
                 crate::sync::SyncBackend::Sftp => {
                     crate::sync::sftp_download_sync_bytes(&cfg, &store, sftp_pw)
                 }
+                crate::sync::SyncBackend::GitHubGist => {
+                    if cfg.gist_id.trim().is_empty() {
+                        Ok(None)
+                    } else {
+                        crate::sync::gist_pull(&gist_token, &cfg.gist_id, &cfg.gist_filename)
+                            .map(Some)
+                    }
+                }
             };
 
             let ev = match bytes_res {
                 Ok(Some(bytes)) if !bytes.is_empty() => {
+                    let hash = crate::sync::bytes_sha256_hex(&bytes);
                     match crate::sync::decrypt_sync_bundle(&bytes, &pw) {
                         Ok(bundle) => super::SyncBgEvent::LoadedBundle {
                             bundle: Box::new(bundle),
                             write_back: true,
+                            remote_hash: Some(hash),
                         },
                         Err(e) => super::SyncBgEvent::Error(e),
                     }
@@ -2071,19 +2274,29 @@ impl SshApp {
     }
 
     pub(super) fn start_sync_push(&mut self) {
+        self.start_sync_push_ex(false);
+    }
+
+    // === START: [2026-12-09] Фоновая выгрузка с 4-уровневой защитой и поддержкой GitHub Gist ===
+    pub(super) fn start_sync_push_ex(&mut self, is_auto: bool) {
         if self.sync_busy {
             return;
         }
         let cfg = self.profile_store.sync_config.clone();
         let bundle = crate::sync::build_local_bundle(&self.profile_store, cfg.include_secrets);
-        let bytes = match crate::sync::encrypt_sync_bundle(&bundle, &self.sync_master_password) {
+        let bytes = match crate::sync::encrypt_and_verify_bundle(&bundle, &self.sync_master_password) {
             Ok(b) => b,
             Err(e) => {
                 self.sync_status = Some((format!("⚠ {e}"), true));
                 return;
             }
         };
+        let new_hash = crate::sync::bytes_sha256_hex(&bytes);
+        let _ = crate::sync::save_local_sync_snapshot(&bytes, if is_auto { "auto" } else { "manual" });
         let store = self.profile_store.clone();
+        let master_pw = self.sync_master_password.clone();
+        let gist_token = self.sync_github_token.clone();
+        let local_profiles_count = self.profile_store.profiles.len();
         let sftp_pw = if self.sync_sftp_password.is_empty() {
             None
         } else {
@@ -2096,18 +2309,16 @@ impl SshApp {
         self.sync_status = None;
 
         std::thread::spawn(move || {
-            let res: Result<(), String> = match cfg.backend {
+            let res: Result<Option<String>, String> = (|| {
+                match cfg.backend {
                 crate::sync::SyncBackend::CloudOrFile => {
                     if cfg.linked_file_path.trim().is_empty() {
                         Err("Сначала выберите или создайте файл синхронизации".to_string())
                     } else if cfg.linked_file_path.starts_with("content://") {
                         #[cfg(target_os = "android")]
                         {
-                            if crate::android_write_sync_uri_bytes(&cfg.linked_file_path, &bytes) {
-                                Ok(())
-                            } else {
-                                Err("Не удалось записать в выбранный файл (SAF)".to_string())
-                            }
+                            crate::android_write_sync_uri_bytes(&cfg.linked_file_path, &bytes)
+                                .map(|()| None)
                         }
                         #[cfg(not(target_os = "android"))]
                         {
@@ -2115,27 +2326,58 @@ impl SshApp {
                         }
                     } else {
                         let p = std::path::Path::new(&cfg.linked_file_path);
-                        if let Some(parent) = p.parent() {
-                            let _ = std::fs::create_dir_all(parent);
+                        if is_auto {
+                            let existing = std::fs::read(p).ok();
+                            crate::sync::check_safe_auto_overwrite(
+                                existing.as_deref(),
+                                &master_pw,
+                                cfg.last_synced_hash.as_deref(),
+                                local_profiles_count,
+                            )?;
                         }
-                        std::fs::write(p, &bytes)
-                            .map_err(|e| format!("Ошибка записи файла: {e}"))
+                        crate::sync::write_file_atomic_with_backups(p, &bytes).map(|()| None)
                     }
                 }
                 crate::sync::SyncBackend::Sftp => {
-                    crate::sync::sftp_upload_sync_bytes(&cfg, &store, sftp_pw, &bytes)
+                    crate::sync::sftp_upload_sync_bytes(&cfg, &store, sftp_pw, &bytes).map(|()| None)
                 }
-            };
+                crate::sync::SyncBackend::GitHubGist => {
+                    if is_auto && !cfg.gist_id.trim().is_empty() {
+                        let existing = crate::sync::gist_pull(
+                            &gist_token,
+                            &cfg.gist_id,
+                            &cfg.gist_filename,
+                        )
+                        .ok();
+                        crate::sync::check_safe_auto_overwrite(
+                            existing.as_deref(),
+                            &master_pw,
+                            cfg.last_synced_hash.as_deref(),
+                            local_profiles_count,
+                        )?;
+                    }
+                    crate::sync::gist_push(&gist_token, &cfg.gist_id, &cfg.gist_filename, &bytes)
+                        .map(Some)
+                }
+            }
+            })();
             let ev = match res {
-                Ok(()) => super::SyncBgEvent::UploadedOk(
-                    "✓ Настройки зашифрованы и выгружены".to_string(),
-                ),
+                Ok(new_gist_id) => super::SyncBgEvent::UploadedOk {
+                    msg: if is_auto {
+                        "✓ Авто-синхронизация завершена".to_string()
+                    } else {
+                        "✓ Настройки зашифрованы и выгружены".to_string()
+                    },
+                    new_hash,
+                    new_gist_id,
+                },
                 Err(e) => super::SyncBgEvent::Error(e),
             };
             let _ = tx.send(ev);
             egui_ctx.request_repaint();
         });
     }
+    // === END: [2026-12-09] Фоновая выгрузка с 4-уровневой защитой и поддержкой GitHub Gist ===
 
     pub(super) fn render_sync_merge_modal(&mut self, ctx: &egui::Context) {
         let Some(mut plan) = self.sync_merge_plan.take() else {
@@ -2323,7 +2565,7 @@ impl SshApp {
         if apply_clicked {
             crate::sync::apply_merge_plan(&mut self.profile_store, &plan);
             self.sync_status = Some(("✓ Слияние применено".to_string(), false));
-            if plan.write_back_to_target {
+            if plan.needs_write_back() && !self.profile_store.sync_config.linked_file_readonly {
                 self.start_sync_push();
             }
             self.suppress_terminal_input_frames = 2;
@@ -2333,6 +2575,67 @@ impl SshApp {
             self.suppress_terminal_input_frames = 2;
         }
     }
+
+    // === START: [2026-12-09] Модальное окно локальных резервных снимков синхронизации ===
+    pub(super) fn render_sync_backups_modal(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        let snaps = crate::sync::list_local_sync_snapshots();
+        egui::Window::new("🗂 Локальные бэкапы синхронизации")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_size([520.0, 320.0])
+            .show(ctx, |ui| {
+                if snaps.is_empty() {
+                    ui.label("Локальных снимков пока нет.");
+                } else {
+                    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                        for (name, path, size) in &snaps {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("{name} ({} КБ)", (*size).div_ceil(1024)))
+                                        .monospace(),
+                                );
+                                if ui.button("🔍 Сравнить и восстановить").clicked() {
+                                    match crate::sync::load_local_sync_snapshot(path).and_then(|b| {
+                                        crate::sync::decrypt_sync_bundle(&b, &self.sync_master_password)
+                                    }) {
+                                        Ok(bundle) => {
+                                            let plan = crate::sync::build_merge_plan(
+                                                &self.profile_store,
+                                                bundle,
+                                                false,
+                                            );
+                                            if plan.is_empty() {
+                                                self.sync_status = Some((
+                                                    "✓ Данные совпадают с выбранным снимком".to_string(),
+                                                    false,
+                                                ));
+                                            } else {
+                                                self.sync_merge_plan = Some(plan);
+                                            }
+                                            self.sync_show_backups_modal = false;
+                                        }
+                                        Err(e) => {
+                                            self.sync_status = Some((format!("⚠ {e}"), true));
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    });
+                }
+                ui.separator();
+                if ui.button("Закрыть").clicked() {
+                    self.sync_show_backups_modal = false;
+                }
+            });
+        if !open {
+            self.sync_show_backups_modal = false;
+        }
+    }
+    // === END: [2026-12-09] Модальное окно локальных резервных снимков синхронизации ===
 // === END: [2026-12-08] Логика фоновой синхронизации и интерактивное окно Diff & Merge ===
 }
 // === END: [2026-11-30] Модуль окна настроек и редактора профилей (выделен из app.rs) ===

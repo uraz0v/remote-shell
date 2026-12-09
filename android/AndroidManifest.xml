@@ -2,8 +2,8 @@
 <!-- === START: [2026-12-08] Манифест Android NativeActivity для Remote Shell (com.remoteshell.app, arm64-v8a) === -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.remoteshell.app"
-    android:versionCode="1"
-    android:versionName="0.1.0">
+    android:versionCode="2"
+    android:versionName="0.2.0">
 
     <!-- === START: [2026-12-01] targetSdkVersion 34 без принудительного edge-to-edge, hardwareAccelerated и тема Fullscreen === -->
     <uses-sdk

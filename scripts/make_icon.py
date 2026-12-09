@@ -213,6 +213,38 @@ def main():
     render_png(256, android_icon_path)
     print(f"Generated {android_icon_path}")
 
+    # === START: [2026-12-09] Иконки для Linux (icon_256.png) и Windows (AppIcon.ico) ===
+    linux_icon_path = os.path.join(assets_dir, "icon_256.png")
+    render_png(256, linux_icon_path)
+    print(f"Generated {linux_icon_path}")
+
+    ico_path = os.path.join(assets_dir, "AppIcon.ico")
+    ico_sizes = [16, 32, 48, 256]
+    ico_images = []
+    for sz in ico_sizes:
+        tmp_png = os.path.join(iconset_dir, f"_tmp_{sz}.png")
+        render_png(sz, tmp_png)
+        with open(tmp_png, "rb") as f:
+            ico_images.append((sz, f.read()))
+        os.remove(tmp_png)
+
+    header = struct.pack("<HHH", 0, 1, len(ico_images))
+    offset = 6 + 16 * len(ico_images)
+    entries = []
+    for sz, data in ico_images:
+        w = 0 if sz >= 256 else sz
+        h = 0 if sz >= 256 else sz
+        entries.append(struct.pack("<BBBBHHII", w, h, 0, 0, 1, 32, len(data), offset))
+        offset += len(data)
+    with open(ico_path, "wb") as f:
+        f.write(header)
+        for entry in entries:
+            f.write(entry)
+        for _, data in ico_images:
+            f.write(data)
+    print(f"Generated {ico_path}")
+    # === END: [2026-12-09] Иконки для Linux (icon_256.png) и Windows (AppIcon.ico) ===
+
 
 if __name__ == "__main__":
     main()

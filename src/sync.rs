@@ -17,11 +17,13 @@ const SYNC_VERSION: u8 = 1;
 pub const SYNC_PBKDF2_ITERS: u32 = 600_000;
 pub const MIN_MASTER_PASSWORD_LEN: usize = 8;
 
+// === START: [2026-12-09] Поддержка GitHub Gist, auto_sync, защиты от перезаписи и проверки релизов ===
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum SyncBackend {
     #[default]
     CloudOrFile,
     Sftp,
+    GitHubGist,
 }
 
 impl SyncBackend {
@@ -29,6 +31,7 @@ impl SyncBackend {
         match self {
             Self::CloudOrFile => "☁ Облако / Шара / Файл",
             Self::Sftp => "🌐 SSH / SFTP сервер",
+            Self::GitHubGist => "🐙 GitHub Gist (приватный)",
         }
     }
 }
@@ -39,15 +42,21 @@ pub struct SyncConfig {
     pub backend: SyncBackend,
     pub linked_file_path: String,
     pub linked_file_label: String,
+    pub linked_file_readonly: bool,
+    pub auto_sync: bool,
     pub sftp_profile_id: Option<String>,
     pub sftp_host: String,
     pub sftp_port: u16,
     pub sftp_username: String,
     pub sftp_key_path: String,
     pub sftp_remote_path: String,
+    pub gist_id: String,
+    pub gist_filename: String,
+    pub github_repo: String,
     pub include_secrets: bool,
     pub check_on_startup: bool,
     pub last_synced_at: Option<i64>,
+    pub last_synced_hash: Option<String>,
 }
 
 impl Default for SyncConfig {
@@ -56,18 +65,25 @@ impl Default for SyncConfig {
             backend: SyncBackend::CloudOrFile,
             linked_file_path: String::new(),
             linked_file_label: String::new(),
+            linked_file_readonly: false,
+            auto_sync: false,
             sftp_profile_id: None,
             sftp_host: String::new(),
             sftp_port: 22,
             sftp_username: crate::profile::whoami(),
             sftp_key_path: String::new(),
             sftp_remote_path: ".config/remote-shell/sync.rshell".to_string(),
+            gist_id: String::new(),
+            gist_filename: "remote-shell-sync.rshell".to_string(),
+            github_repo: "uraz0v/remote-shell".to_string(),
             include_secrets: true,
             check_on_startup: false,
             last_synced_at: None,
+            last_synced_hash: None,
         }
     }
 }
+// === END: [2026-12-09] Поддержка GitHub Gist, auto_sync, защиты от перезаписи и проверки релизов ===
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -441,6 +457,26 @@ impl SyncMergePlan {
             && self.setting_diffs.is_empty()
             && self.new_commands_count == 0
     }
+
+    // === START: [2026-12-09] Определение необходимости обратной записи после слияния ===
+    pub fn needs_write_back(&self) -> bool {
+        if !self.write_back_to_target {
+            return false;
+        }
+        let has_local_profiles = self.profile_diffs.iter().any(|d| match d.kind {
+            ProfileDiffKind::NewLocal => true,
+            ProfileDiffKind::Modified | ProfileDiffKind::DeletedRemote => {
+                d.action == ProfileMergeAction::KeepLocal
+            }
+            ProfileDiffKind::NewRemote => d.action != ProfileMergeAction::TakeRemote,
+        });
+        has_local_profiles
+            || self.new_credentials.iter().any(|(_, take)| !*take)
+            || self.vault_diffs.iter().any(|v| !v.take_remote)
+            || self.key_diffs.iter().any(|k| !k.take_remote)
+            || self.setting_diffs.iter().any(|s| !s.take_remote)
+    }
+    // === END: [2026-12-09] Определение необходимости обратной записи после слияния ===
 }
 
 fn describe_profile_changes(local: &Profile, remote: &Profile) -> Vec<String> {
@@ -839,6 +875,32 @@ pub fn discover_cloud_and_share_dirs() -> Vec<(String, PathBuf)> {
             }
         }
     }
+    // === START: [2026-12-09] Облачные папки и монтирования для Windows и Linux ===
+    #[cfg(target_os = "windows")]
+    {
+        for env_key in ["OneDrive", "OneDriveCommercial", "OneDriveConsumer"] {
+            if let Ok(val) = std::env::var(env_key) {
+                let p = PathBuf::from(val);
+                if p.is_dir() {
+                    out.push((format!("☁ {env_key}"), p));
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    for mount_root in ["/mnt", "/media", "/run/media"] {
+        if let Ok(entries) = fs::read_dir(mount_root) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                        out.push((format!("🌐 Точка монтирования: {name}"), p));
+                    }
+                }
+            }
+        }
+    }
+    // === END: [2026-12-09] Облачные папки и монтирования для Windows и Linux ===
     out
 }
 
@@ -951,8 +1013,413 @@ pub fn default_sync_export_path() -> PathBuf {
     }
 }
 
+// === START: [2026-12-09] 4-уровневая защита авто-синхронизации, бэкапы, GitHub Gist и проверка релизов ===
+pub fn bytes_sha256_hex(data: &[u8]) -> String {
+    let digest = Sha256::digest(data);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push_str(&format!("{:02x}", b));
+    }
+    out
+}
+
+/// Уровень 1: шифрование + немедленная дешифровка в RAM для проверки целостности.
+pub fn encrypt_and_verify_bundle(bundle: &SyncBundle, master_password: &str) -> Result<Vec<u8>, String> {
+    let ct = encrypt_sync_bundle(bundle, master_password)?;
+    let _verified = decrypt_sync_bundle(&ct, master_password)
+        .map_err(|e| format!("Self-check дешифровки не прошёл: {e}"))?;
+    Ok(ct)
+}
+
+pub fn sync_backups_dir() -> PathBuf {
+    app_data_dir().join("sync_backups")
+}
+
+/// Уровень 2: локальный архив снимков (до 5 последних версий).
+pub fn save_local_sync_snapshot(data: &[u8], tag: &str) -> Result<PathBuf, String> {
+    if data.is_empty() {
+        return Err("Пустые данные для снимка".to_string());
+    }
+    let dir = sync_backups_dir();
+    fs::create_dir_all(&dir).map_err(|e| format!("Не удалось создать sync_backups: {e}"))?;
+    let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
+    let safe_tag: String = tag
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    let path = dir.join(format!("sync_{ts}_{safe_tag}.rshell"));
+    fs::write(&path, data).map_err(|e| format!("Не удалось записать снимок: {e}"))?;
+
+    if let Ok(entries) = fs::read_dir(&dir) {
+        let mut files: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if p.extension().and_then(|x| x.to_str()) == Some("rshell") {
+                    let name = p.file_name()?.to_str()?.to_string();
+                    Some((name, p))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        files.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, old_path) in files.into_iter().skip(5) {
+            let _ = fs::remove_file(old_path);
+        }
+    }
+    Ok(path)
+}
+
+pub fn list_local_sync_snapshots() -> Vec<(String, PathBuf, u64)> {
+    let dir = sync_backups_dir();
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(String, PathBuf, u64)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) == Some("rshell") {
+                let name = p.file_name()?.to_str()?.to_string();
+                let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+                Some((name, p, size))
+            } else {
+                None
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| b.0.cmp(&a.0));
+    out
+}
+
+pub fn load_local_sync_snapshot(path: &Path) -> Result<Vec<u8>, String> {
+    fs::read(path).map_err(|e| format!("Не удалось прочитать снимок: {e}"))
+}
+
+/// Уровень 3: атомарная запись через `.tmp` + ротация `.bak1`..`.bak3`.
+pub fn write_file_atomic_with_backups(path: &Path, data: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Не удалось создать папку: {e}"))?;
+    }
+    if path.exists() {
+        let b1 = PathBuf::from(format!("{}.bak1", path.display()));
+        let b2 = PathBuf::from(format!("{}.bak2", path.display()));
+        let b3 = PathBuf::from(format!("{}.bak3", path.display()));
+        if b2.exists() {
+            let _ = fs::rename(&b2, &b3);
+        }
+        if b1.exists() {
+            let _ = fs::rename(&b1, &b2);
+        }
+        let _ = fs::copy(path, &b1);
+    }
+    let tmp_path = PathBuf::from(format!("{}.tmp", path.display()));
+    {
+        let mut f = fs::File::create(&tmp_path)
+            .map_err(|e| format!("Не удалось создать временный файл: {e}"))?;
+        f.write_all(data)
+            .map_err(|e| format!("Не удалось записать во временный файл: {e}"))?;
+        let _ = f.sync_all();
+    }
+    fs::rename(&tmp_path, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("Не удалось атомарно заменить файл: {e}")
+    })
+}
+
+/// Уровень 4: pre-flight защита авто-перезаписи.
+pub fn check_safe_auto_overwrite(
+    existing_remote_bytes: Option<&[u8]>,
+    master_password: &str,
+    last_synced_hash: Option<&str>,
+    local_profiles_count: usize,
+) -> Result<(), String> {
+    let Some(remote) = existing_remote_bytes else {
+        return Ok(());
+    };
+    if remote.is_empty() {
+        return Ok(());
+    }
+    let remote_bundle = decrypt_sync_bundle(remote, master_password).map_err(|e| {
+        format!("Авто-синхронизация остановлена: не удалось расшифровать удалённый файл ({e})")
+    })?;
+    if local_profiles_count == 0 && !remote_bundle.profiles.is_empty() {
+        return Err("Авто-синхронизация остановлена: локальная база пуста, а удалённый файл содержит профили".to_string());
+    }
+    if let Some(expected_hash) = last_synced_hash {
+        let current_hash = bytes_sha256_hex(remote);
+        if current_hash != expected_hash {
+            return Err("Авто-синхронизация остановлена: удалённый файл изменён другим устройством (сначала сделайте Pull)".to_string());
+        }
+    }
+    Ok(())
+}
+
+// === HTTPS клиент на базе rustls + webpki-roots для GitHub API ===
+
+fn https_request(
+    method: &str,
+    url: &str,
+    token: Option<&str>,
+    body: Option<&str>,
+) -> Result<(u16, String), String> {
+    let without_scheme = url
+        .strip_prefix("https://")
+        .ok_or_else(|| "Поддерживается только https://".to_string())?;
+    let (host_port, path) = match without_scheme.find('/') {
+        Some(idx) => (&without_scheme[..idx], &without_scheme[idx..]),
+        None => (without_scheme, "/"),
+    };
+    let (host, port) = match host_port.split_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().unwrap_or(443)),
+        None => (host_port, 443),
+    };
+
+    let root_store = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
+        .map_err(|_| format!("Некорректный хост: {host}"))?;
+    let conn = rustls::ClientConnection::new(std::sync::Arc::new(config), server_name)
+        .map_err(|e| format!("TLS init error: {e}"))?;
+
+    let tcp = std::net::TcpStream::connect((host, port))
+        .map_err(|e| format!("Ошибка подключения к {host}:{port}: {e}"))?;
+    let _ = tcp.set_read_timeout(Some(std::time::Duration::from_secs(15)));
+    let _ = tcp.set_write_timeout(Some(std::time::Duration::from_secs(15)));
+    let mut tls = rustls::StreamOwned::new(conn, tcp);
+
+    let payload = body.unwrap_or("");
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: remote-shell/0.2.0\r\nAccept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\nConnection: close\r\n"
+    );
+    if let Some(tok) = token {
+        let t = tok.trim();
+        if !t.is_empty() {
+            req.push_str(&format!("Authorization: Bearer {t}\r\n"));
+        }
+    }
+    if !payload.is_empty() {
+        req.push_str("Content-Type: application/json\r\n");
+        req.push_str(&format!("Content-Length: {}\r\n", payload.len()));
+    }
+    req.push_str("\r\n");
+    if !payload.is_empty() {
+        req.push_str(payload);
+    }
+    tls.write_all(req.as_bytes())
+        .map_err(|e| format!("Ошибка отправки HTTP-запроса: {e}"))?;
+    tls.flush().ok();
+
+    let mut raw = Vec::new();
+    let _ = tls.read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw);
+    let (head, raw_body) = text
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| "Некорректный HTTP-ответ от сервера".to_string())?;
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+
+    let is_chunked = head
+        .lines()
+        .any(|l| l.to_ascii_lowercase().contains("transfer-encoding: chunked"));
+    let decoded_body = if is_chunked {
+        decode_chunked_http(raw_body)
+    } else {
+        raw_body.to_string()
+    };
+    Ok((status, decoded_body))
+}
+
+fn decode_chunked_http(input: &str) -> String {
+    let mut out = String::new();
+    let mut rest = input;
+    while let Some((len_line, after_len)) = rest.split_once("\r\n") {
+        let len_hex = len_line.split(';').next().unwrap_or("").trim();
+        let Ok(chunk_len) = usize::from_str_radix(len_hex, 16) else {
+            break;
+        };
+        if chunk_len == 0 || after_len.len() < chunk_len {
+            break;
+        }
+        out.push_str(&after_len[..chunk_len]);
+        rest = after_len[chunk_len..].strip_prefix("\r\n").unwrap_or(&after_len[chunk_len..]);
+    }
+    out
+}
+
+#[derive(Debug, Clone)]
+pub struct GistRevision {
+    pub version: String,
+    pub committed_at: String,
+}
+
+pub fn gist_push(
+    token: &str,
+    gist_id: &str,
+    filename: &str,
+    encrypted_bytes: &[u8],
+) -> Result<String, String> {
+    if token.trim().is_empty() {
+        return Err("Укажите GitHub Personal Access Token (scope: gist)".to_string());
+    }
+    let fname = if filename.trim().is_empty() {
+        "remote-shell-sync.rshell"
+    } else {
+        filename.trim()
+    };
+    let b64 = crate::ppk::base64_encode(encrypted_bytes);
+    let payload = serde_json::json!({
+        "description": "Remote Shell encrypted sync bundle",
+        "public": false,
+        "files": {
+            fname: { "content": b64 }
+        }
+    })
+    .to_string();
+
+    let (method, url) = if gist_id.trim().is_empty() {
+        ("POST", "https://api.github.com/gists".to_string())
+    } else {
+        ("PATCH", format!("https://api.github.com/gists/{}", gist_id.trim()))
+    };
+    let (status, resp) = https_request(method, &url, Some(token), Some(&payload))?;
+    if !(200..300).contains(&status) {
+        return Err(format!("GitHub Gist error ({status}): {resp}"));
+    }
+    let v: serde_json::Value =
+        serde_json::from_str(&resp).map_err(|e| format!("Ошибка разбора ответа Gist: {e}"))?;
+    let id = v
+        .get("id")
+        .and_then(|x| x.as_str())
+        .unwrap_or(gist_id.trim())
+        .to_string();
+    Ok(id)
+}
+
+pub fn gist_pull(token: &str, gist_id: &str, filename: &str) -> Result<Vec<u8>, String> {
+    if token.trim().is_empty() || gist_id.trim().is_empty() {
+        return Err("Укажите GitHub Token и Gist ID".to_string());
+    }
+    let url = format!("https://api.github.com/gists/{}", gist_id.trim());
+    let (status, resp) = https_request("GET", &url, Some(token), None)?;
+    if !(200..300).contains(&status) {
+        return Err(format!("GitHub Gist error ({status}): {resp}"));
+    }
+    extract_gist_file_bytes(&resp, filename)
+}
+
+pub fn gist_list_revisions(token: &str, gist_id: &str) -> Result<Vec<GistRevision>, String> {
+    if token.trim().is_empty() || gist_id.trim().is_empty() {
+        return Err("Укажите GitHub Token и Gist ID".to_string());
+    }
+    let url = format!("https://api.github.com/gists/{}/commits", gist_id.trim());
+    let (status, resp) = https_request("GET", &url, Some(token), None)?;
+    if !(200..300).contains(&status) {
+        return Err(format!("GitHub Gist revisions error ({status}): {resp}"));
+    }
+    let arr: Vec<serde_json::Value> =
+        serde_json::from_str(&resp).map_err(|e| format!("Ошибка разбора ревизий Gist: {e}"))?;
+    Ok(arr
+        .into_iter()
+        .filter_map(|item| {
+            let version = item.get("version")?.as_str()?.to_string();
+            let committed_at = item
+                .get("committed_at")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            Some(GistRevision {
+                version,
+                committed_at,
+            })
+        })
+        .take(10)
+        .collect())
+}
+
+pub fn gist_pull_revision(
+    token: &str,
+    gist_id: &str,
+    sha: &str,
+    filename: &str,
+) -> Result<Vec<u8>, String> {
+    let url = format!("https://api.github.com/gists/{}/{}", gist_id.trim(), sha.trim());
+    let (status, resp) = https_request("GET", &url, Some(token), None)?;
+    if !(200..300).contains(&status) {
+        return Err(format!("GitHub Gist revision error ({status}): {resp}"));
+    }
+    extract_gist_file_bytes(&resp, filename)
+}
+
+fn extract_gist_file_bytes(json_body: &str, filename: &str) -> Result<Vec<u8>, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(json_body).map_err(|e| format!("Ошибка разбора JSON Gist: {e}"))?;
+    let files = v
+        .get("files")
+        .and_then(|x| x.as_object())
+        .ok_or_else(|| "В Gist отсутствуют файлы".to_string())?;
+    let fname = if filename.trim().is_empty() {
+        "remote-shell-sync.rshell"
+    } else {
+        filename.trim()
+    };
+    let file_obj = files
+        .get(fname)
+        .or_else(|| files.values().next())
+        .ok_or_else(|| format!("Файл '{fname}' не найден в Gist"))?;
+    let content = file_obj
+        .get("content")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| "Файл в Gist пуст".to_string())?;
+    crate::ppk::base64_decode(content)
+}
+
+#[derive(Debug, Clone)]
+pub struct ReleaseInfo {
+    pub tag_name: String,
+    pub html_url: String,
+}
+
+pub fn check_github_latest_release(repo: &str) -> Result<ReleaseInfo, String> {
+    let r = if repo.trim().is_empty() {
+        "uraz0v/remote-shell"
+    } else {
+        repo.trim()
+    };
+    let url = format!("https://api.github.com/repos/{r}/releases/latest");
+    let (status, resp) = https_request("GET", &url, None, None)?;
+    if !(200..300).contains(&status) {
+        return Err(format!("GitHub Releases ({status})"));
+    }
+    let v: serde_json::Value =
+        serde_json::from_str(&resp).map_err(|e| format!("Ошибка разбора релиза: {e}"))?;
+    let tag_name = v
+        .get("tag_name")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let html_url = v
+        .get("html_url")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    Ok(ReleaseInfo { tag_name, html_url })
+}
+// === END: [2026-12-09] 4-уровневая защита авто-синхронизации, бэкапы, GitHub Gist и проверка релизов ===
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use std::fs;
     use super::{
         build_merge_plan, decrypt_sync_bundle, encrypt_sync_bundle, pbkdf2_hmac_sha256,
         ProfileDiffKind, SyncBundle, SyncedProfile,
@@ -1043,5 +1510,71 @@ mod tests {
             .iter()
             .any(|d| d.kind == ProfileDiffKind::DeletedRemote && d.label.contains("OldDeleted")));
     }
+
+    // === START: [2026-12-09] Юнит-тесты 4-уровневой защиты авто-синхронизации ===
+    #[test]
+    fn encrypt_and_verify_bundle_roundtrip() {
+        let bundle = SyncBundle {
+            device_name: "TestWin".to_string(),
+            ..Default::default()
+        };
+        let ct = encrypt_and_verify_bundle(&bundle, "SuperSecret123!").unwrap();
+        assert_eq!(&ct[..4], b"RSH1");
+    }
+
+    #[test]
+    fn write_file_atomic_with_backups_rotates_three_generations() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rshell_bak_test_{}",
+            chrono::Local::now().timestamp_nanos_opt().unwrap_or(1)
+        ));
+        let target = tmp_dir.join("sync.rshell");
+        write_file_atomic_with_backups(&target, b"v1").unwrap();
+        write_file_atomic_with_backups(&target, b"v2").unwrap();
+        write_file_atomic_with_backups(&target, b"v3").unwrap();
+        write_file_atomic_with_backups(&target, b"v4").unwrap();
+
+        assert_eq!(fs::read(&target).unwrap(), b"v4");
+        assert_eq!(fs::read(format!("{}.bak1", target.display())).unwrap(), b"v3");
+        assert_eq!(fs::read(format!("{}.bak2", target.display())).unwrap(), b"v2");
+        assert_eq!(fs::read(format!("{}.bak3", target.display())).unwrap(), b"v1");
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn check_safe_auto_overwrite_blocks_corrupted_and_stale() {
+        let mut bundle = SyncBundle::default();
+        bundle.profiles.push(SyncedProfile {
+            profile: Profile::new_cisco("Core", "10.0.0.1", "admin"),
+            portable_key_name: None,
+        });
+        let ct = encrypt_sync_bundle(&bundle, "SuperSecret123!").unwrap();
+        let hash = bytes_sha256_hex(&ct);
+
+        assert!(check_safe_auto_overwrite(Some(b"corrupted"), "SuperSecret123!", None, 1).is_err());
+        assert!(check_safe_auto_overwrite(Some(&ct), "SuperSecret123!", Some(&hash), 0).is_err());
+        assert!(check_safe_auto_overwrite(Some(&ct), "SuperSecret123!", Some("other_hash"), 1).is_err());
+        assert!(check_safe_auto_overwrite(Some(&ct), "SuperSecret123!", Some(&hash), 1).is_ok());
+    }
+
+    #[test]
+    fn needs_write_back_is_false_for_pure_remote_import() {
+        let local = ProfileStore::default();
+        let mut remote = SyncBundle::default();
+        let mut p = Profile::new_cisco("Core", "10.0.0.1", "admin");
+        p.id = "id-remote-1".to_string();
+        remote.profiles.push(SyncedProfile {
+            profile: p,
+            portable_key_name: None,
+        });
+        let plan = build_merge_plan(&local, remote, true);
+        assert!(!plan.needs_write_back());
+
+        let mut local_with_own = ProfileStore::default();
+        local_with_own.profiles.push(Profile::new_cisco("LocalOnly", "10.0.0.2", "admin"));
+        let plan2 = build_merge_plan(&local_with_own, SyncBundle::default(), true);
+        assert!(plan2.needs_write_back());
+    }
+    // === END: [2026-12-09] Юнит-тесты 4-уровневой защиты авто-синхронизации ===
 }
 // === END: [2026-12-08] Сквозная синхронизация настроек (PBKDF2-HMAC-SHA256 + AES-256-GCM, SFTP, Облака/Шары/SAF, Diff & Merge) ===

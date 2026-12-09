@@ -94,9 +94,9 @@ public class MainActivity extends NativeActivity {
     private static native void nativeOnLayoutChanged(boolean isRu);
     private static native void nativeOnImeInsetsChanged(int bottomPx, boolean showExtraKeys);
     private static native void nativeOnAppStopped();
-    // === START: [2026-12-08] JNI-колбэк выбора/создания файла синхронизации ===
-    private static native void nativeOnSyncUriPicked(String uriString, String displayName);
-    // === END: [2026-12-08] JNI-колбэк выбора/создания файла синхронизации ===
+    // === START: [2026-12-09] JNI-колбэк выбора/создания файла синхронизации с флагом writable ===
+    private static native void nativeOnSyncUriPicked(String uriString, String displayName, boolean writable);
+    // === END: [2026-12-09] JNI-колбэк выбора/создания файла синхронизации с флагом writable ===
     // === END: [2026-12-04] JNI-мост для навигационных и функциональных клавиш (Home/End/PageUp/PageDown и др.) и раскладки ===
 
     private class TerminalInputConnection extends BaseInputConnection {
@@ -1022,8 +1022,9 @@ public class MainActivity extends NativeActivity {
                     }
                 }
                 String name = queryDisplayName(uri);
+                boolean writable = isUriWritable(uri);
                 try {
-                    nativeOnSyncUriPicked(uri.toString(), name != null ? name : "sync.rshell");
+                    nativeOnSyncUriPicked(uri.toString(), name != null ? name : "sync.rshell", writable);
                 } catch (UnsatisfiedLinkError ignored) {
                 }
             }
@@ -1301,22 +1302,63 @@ public class MainActivity extends NativeActivity {
         }
     }
 
-    public boolean writeSyncUriBytes(String uriString, byte[] data) {
-        if (uriString == null || uriString.isEmpty() || data == null) {
+    // === START: [2026-12-09] Проверка прав записи SAF URI и каскадная запись (wt -> w -> rw) ===
+    private boolean isUriWritable(Uri uri) {
+        if (uri == null) {
             return false;
         }
-        try (java.io.OutputStream out = getContentResolver().openOutputStream(Uri.parse(uriString), "wt")) {
-            if (out == null) {
-                return false;
+        try (android.database.Cursor cursor = getContentResolver().query(
+                uri,
+                new String[]{android.provider.DocumentsContract.Document.COLUMN_FLAGS},
+                null,
+                null,
+                null)) {
+            if (cursor != null && cursor.moveToFirst()) {
+                int idx = cursor.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_FLAGS);
+                if (idx >= 0 && !cursor.isNull(idx)) {
+                    int flags = cursor.getInt(idx);
+                    return (flags & android.provider.DocumentsContract.Document.FLAG_SUPPORTS_WRITE) != 0;
+                }
             }
-            out.write(data);
-            out.flush();
-            return true;
-        } catch (Exception e) {
-            Log.e(TAG, "writeSyncUriBytes failed", e);
-            return false;
+        } catch (Exception ignored) {
         }
+        return true;
     }
+
+    public String writeSyncUriBytes(String uriString, byte[] data) {
+        if (uriString == null || uriString.isEmpty() || data == null) {
+            return "Пустой URI или данные";
+        }
+        Uri uri = Uri.parse(uriString);
+        String lastError = "Неизвестная ошибка записи";
+        String[] modes = new String[]{"wt", "w"};
+        for (String mode : modes) {
+            try (java.io.OutputStream out = getContentResolver().openOutputStream(uri, mode)) {
+                if (out != null) {
+                    out.write(data);
+                    out.flush();
+                    return "ok";
+                }
+            } catch (Exception e) {
+                lastError = mode + ": " + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
+            }
+        }
+        try (android.os.ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(uri, "rw")) {
+            if (pfd != null) {
+                try (java.io.FileOutputStream fos = new java.io.FileOutputStream(pfd.getFileDescriptor())) {
+                    fos.getChannel().truncate(0);
+                    fos.write(data);
+                    fos.flush();
+                    return "ok";
+                }
+            }
+        } catch (Exception e) {
+            lastError = "rw: " + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
+        }
+        Log.e(TAG, "writeSyncUriBytes failed: " + lastError);
+        return lastError;
+    }
+    // === END: [2026-12-09] Проверка прав записи SAF URI и каскадная запись (wt -> w -> rw) ===
 
     public void shareSyncFile(final String filePath) {
         if (filePath == null || filePath.isEmpty()) {

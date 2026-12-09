@@ -931,15 +931,25 @@ impl Session {
             pixel_height: 0,
         })?;
 
+        // === START: [2026-12-09] Кроссплатформенный выбор локальной оболочки (Windows PowerShell/cmd, Linux bash/sh, macOS zsh) ===
         let shell = std::env::var("SHELL").unwrap_or_else(|_| {
             if cfg!(target_os = "windows") {
-                "cmd.exe".to_string()
+                if std::path::Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe").exists() {
+                    "powershell.exe".to_string()
+                } else {
+                    std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string())
+                }
             } else if cfg!(target_os = "android") {
                 "/system/bin/sh".to_string()
-            } else {
+            } else if std::path::Path::new("/bin/zsh").exists() {
                 "/bin/zsh".to_string()
+            } else if std::path::Path::new("/bin/bash").exists() {
+                "/bin/bash".to_string()
+            } else {
+                "/bin/sh".to_string()
             }
         });
+        // === END: [2026-12-09] Кроссплатформенный выбор локальной оболочки (Windows PowerShell/cmd, Linux bash/sh, macOS zsh) ===
 
         let mut cmd = CommandBuilder::new(&shell);
 // === START: [2026-11-27] Запуск локального шелла как login shell (-l) с рабочей папкой $HOME (и /system/bin/sh на Android) ===

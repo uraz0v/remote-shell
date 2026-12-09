@@ -1,7 +1,9 @@
 # === START: [2026-11-27] Оптимизация RAM (glow вместо wgpu, release профиль) и chrono для метаданных SFTP ===
 [package]
 name = "ssh-client"
-version = "0.1.0"
+# === START: [2026-12-09] Обновление версии до 0.2.0 ===
+version = "0.2.0"
+# === END: [2026-12-09] Обновление версии до 0.2.0 ===
 edition = "2021"
 authors = ["Antigravity"]
 description = "Легковесный кроссплатформенный SSH-клиент со сплитами, быстрым SFTP в сессии, человеческими хоткеями и поддержкой Cisco ASA"
@@ -49,6 +51,10 @@ ironrdp-rdpdr = "0.9"
 ironrdp-rdpsnd = "0.11"
 ironrdp-tokio = "0.12"
 ironrdp-tls = { version = "0.3", features = ["rustls"] }
+# === START: [2026-12-09] HTTPS клиент для GitHub Gist sync и проверки релизов без OpenSSL ===
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
+webpki-roots = "1"
+# === END: [2026-12-09] HTTPS клиент для GitHub Gist sync и проверки релизов без OpenSSL ===
 # === START: [2026-11-30] Оптимизация фич tokio (только current_thread rt вместо rt-multi-thread) ===
 tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"] }
 # === END: [2026-11-30] Оптимизация фич tokio (только current_thread rt вместо rt-multi-thread) ===
@@ -58,7 +64,9 @@ tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"] }
 [target.'cfg(not(target_os = "android"))'.dependencies]
 arboard = "3.4"
 rfd = "0.18"
-ssh2 = { version = "0.9", features = ["openssl-on-win32"] }
+# === START: [2026-12-09] WinCNG на Windows без зависимости от OpenSSL DLL ===
+ssh2 = "0.9"
+# === END: [2026-12-09] WinCNG на Windows без зависимости от OpenSSL DLL ===
 ironrdp-egfx = { version = "0.5", features = ["openh264-bundled"] }
 ironrdp-rdpdr-native = "0.9"
 ironrdp-rdpeusb = "0.2"
