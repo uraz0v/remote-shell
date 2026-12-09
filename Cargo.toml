@@ -1,12 +1,16 @@
 # === START: [2026-11-27] Оптимизация RAM (glow вместо wgpu, release профиль) и chrono для метаданных SFTP ===
 [package]
-name = "ssh-client"
+# === START: [2026-12-09] Актуализация метаданных пакета remote-shell ===
+name = "remote-shell"
 # === START: [2026-12-09] Обновление версии до 0.2.0 ===
 version = "0.2.0"
 # === END: [2026-12-09] Обновление версии до 0.2.0 ===
 edition = "2021"
-authors = ["Antigravity"]
-description = "Легковесный кроссплатформенный SSH-клиент со сплитами, быстрым SFTP в сессии, человеческими хоткеями и поддержкой Cisco ASA"
+authors = ["uraz0v"]
+repository = "https://github.com/uraz0v/remote-shell"
+license = "MIT"
+description = "Легковесный кроссплатформенный SSH, SFTP и RDP клиент со сплитами, автодополнением команд, зашифрованной синхронизацией и поддержкой сетевого оборудования (Cisco ASA)"
+# === END: [2026-12-09] Актуализация метаданных пакета remote-shell ===
 
 # === START: [2026-12-01] Сборка как cdylib+rlib для поддержки Android NativeActivity (arm64-v8a) ===
 [lib]

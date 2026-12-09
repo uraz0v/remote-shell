@@ -70,7 +70,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path target/dist | Out-Null
-          Copy-Item target/release/ssh-client.exe target/dist/Remote-Shell-windows-x86_64.exe
+          Copy-Item target/release/remote-shell.exe target/dist/Remote-Shell-windows-x86_64.exe
           Compress-Archive -Path target/dist/Remote-Shell-windows-x86_64.exe -DestinationPath target/dist/Remote-Shell-windows-x86_64.zip -Force
       - uses: actions/upload-artifact@v4
         with:

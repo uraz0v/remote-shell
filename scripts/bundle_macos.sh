@@ -15,7 +15,7 @@ APP_DIR="target/release/Remote Shell.app"
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
-cp "target/release/ssh-client" "$APP_DIR/Contents/MacOS/Remote Shell"
+cp "target/release/remote-shell" "$APP_DIR/Contents/MacOS/Remote Shell"
 chmod +x "$APP_DIR/Contents/MacOS/Remote Shell"
 cp "assets/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
 

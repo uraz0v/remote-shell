@@ -8,7 +8,7 @@ cd "$ROOT_DIR"
 VERSION="$(grep -E '^version\s*=' Cargo.toml | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')"
 VERSION="${VERSION:-0.2.0}"
 
-BIN_PATH="target/release/ssh-client"
+BIN_PATH="target/release/remote-shell"
 if [[ ! -f "$BIN_PATH" ]]; then
     echo "Release binary not found at $BIN_PATH" >&2
     exit 1
