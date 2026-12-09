@@ -324,6 +324,45 @@ fn set_conn_state(
 }
 // === END: [2026-11-30] Настройка TCP_KEEPALIVE и TCP_RXT_CONNDROPTIME/TCP_USER_TIMEOUT на сокете ===
 
+// === START: [2026-12-09] Кроссплатформенная авторизация ключом (userauth_pubkey_memory на Unix/Android, userauth_pubkey_file на Windows WinCNG) ===
+#[cfg(not(target_os = "windows"))]
+fn auth_pubkey_with_pem(
+    sess: &Ssh2Session,
+    username: &str,
+    _orig_path: &Path,
+    _raw: &str,
+    pem: &str,
+    passphrase: Option<&str>,
+) -> Result<(), ssh2::Error> {
+    sess.userauth_pubkey_memory(username, None, pem, passphrase)
+}
+
+#[cfg(target_os = "windows")]
+fn auth_pubkey_with_pem(
+    sess: &Ssh2Session,
+    username: &str,
+    orig_path: &Path,
+    raw: &str,
+    pem: &str,
+    passphrase: Option<&str>,
+) -> Result<(), ssh2::Error> {
+    if raw == pem {
+        return sess.userauth_pubkey_file(username, None, orig_path, passphrase);
+    }
+    let tmp_path = std::env::temp_dir().join(format!(
+        "rshell_key_{}_{}.pem",
+        std::process::id(),
+        chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    if std::fs::write(&tmp_path, pem.as_bytes()).is_ok() {
+        let res = sess.userauth_pubkey_file(username, None, &tmp_path, passphrase);
+        let _ = std::fs::remove_file(&tmp_path);
+        return res;
+    }
+    sess.userauth_pubkey_file(username, None, orig_path, passphrase)
+}
+// === END: [2026-12-09] Кроссплатформенная авторизация ключом (userauth_pubkey_memory на Unix/Android, userauth_pubkey_file на Windows WinCNG) ===
+
 // === START: [2026-12-01] Чтение ключа средствами Rust + конвертация .ppk + userauth_pubkey_memory (обход BIO_new_file) ===
 fn try_pubkey_file(
     sess: &Ssh2Session,
@@ -340,9 +379,9 @@ fn try_pubkey_file(
     let pem = crate::ppk::prepare_private_key_pem(&raw)
         .map_err(|e| format!("Ключ {}: {}", path.display(), e))?;
 
-    if let Err(err) = sess.userauth_pubkey_memory(username, None, &pem, None) {
+    if let Err(err) = auth_pubkey_with_pem(sess, username, &path, &raw, &pem, None) {
         if let Some(pw) = passphrase.filter(|s| !s.is_empty()) {
-            match sess.userauth_pubkey_memory(username, None, &pem, Some(pw)) {
+            match auth_pubkey_with_pem(sess, username, &path, &raw, &pem, Some(pw)) {
                 Ok(()) if sess.authenticated() => return Ok(()),
                 Ok(()) => return Err(format!("Ключ {} отклонён сервером", path.display())),
                 Err(e2) => return Err(format!("Ключ {} не подошёл: {}", path.display(), e2)),
