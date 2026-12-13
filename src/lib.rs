@@ -7,6 +7,8 @@ pub mod rdp;
 pub mod session;
 pub mod sync;
 pub mod terminal;
+#[cfg(target_os = "windows")]
+pub mod win_pty;
 
 use app::SshApp;
 #[cfg(not(target_os = "android"))]

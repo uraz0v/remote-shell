@@ -1137,134 +1137,175 @@ impl Session {
         rows: u16,
         win_shell: WindowsLocalShell,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let pty_system = native_pty_system();
-        let pair = pty_system.openpty(PtySize {
-            rows,
-            cols,
-            pixel_width: 0,
-            pixel_height: 0,
-        })?;
-
-        #[cfg(target_os = "windows")]
-        let (shell, shell_args, _short_title) = resolve_windows_shell(win_shell);
-        #[cfg(not(target_os = "windows"))]
-        let _ = win_shell;
-        #[cfg(not(target_os = "windows"))]
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| {
-            if cfg!(target_os = "android") {
-                "/system/bin/sh".to_string()
-            } else if std::path::Path::new("/bin/zsh").exists() {
-                "/bin/zsh".to_string()
-            } else if std::path::Path::new("/bin/bash").exists() {
-                "/bin/bash".to_string()
-            } else {
-                "/bin/sh".to_string()
-            }
-        });
-
-        let mut cmd = CommandBuilder::new(&shell);
-        #[cfg(target_os = "windows")]
-        {
-            for arg in shell_args {
-                cmd.arg(arg);
-            }
-            if let Some(home) = dirs::home_dir() {
-                cmd.cwd(home);
-            } else {
-                cmd.cwd(r"C:\");
-            }
-            cmd.env("TERM", "xterm-256color");
-            cmd.env("COLORTERM", "truecolor");
-        }
-        #[cfg(target_os = "android")]
-        {
-            let data_dir = crate::profile::app_data_dir();
-            let _ = fs::create_dir_all(&data_dir);
-            cmd.cwd(&data_dir);
-            cmd.env("HOME", data_dir.to_string_lossy().as_ref());
-            cmd.env("PATH", "/system/bin:/system/xbin:/vendor/bin");
-            cmd.env("TERM", "xterm-256color");
-            cmd.env("COLORTERM", "truecolor");
-            cmd.env("LANG", "en_US.UTF-8");
-            cmd.env("LC_ALL", "en_US.UTF-8");
-        }
-        #[cfg(all(not(target_os = "windows"), not(target_os = "android")))]
-        {
-            cmd.arg("-l");
-            if let Some(home) = dirs::home_dir() {
-                cmd.cwd(home);
-            }
-            cmd.env("TERM", "xterm-256color");
-            cmd.env("COLORTERM", "truecolor");
-            cmd.env("LANG", "en_US.UTF-8");
-            cmd.env("LC_ALL", "en_US.UTF-8");
-        }
-
-// === START: [2026-11-30] Управление дочерним процессом локального PTY (kill/wait при закрытии вкладки) ===
-        let mut child = pair.slave.spawn_command(cmd)?;
-        drop(pair.slave);
-
-        let mut reader = pair.master.try_clone_reader()?;
-        let mut writer = pair.master.take_writer()?;
-        let master_pty = Arc::new(Mutex::new(pair.master));
-
         let terminal = SharedTerminal::new(cols, rows);
         let term_clone = terminal.clone();
-
-        thread::spawn(move || {
-            let mut buf = [0u8; 8192];
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) => {
-                        term_clone.write_bytes(
-                            "\r\n\x1b[33m[Локальная оболочка завершила работу]\x1b[0m\r\n"
-                                .as_bytes(),
-                        );
-                        break;
-                    }
-                    Ok(n) => {
-                        term_clone.write_bytes(&buf[..n]);
-                    }
-                    Err(e) => {
-                        let msg = format!(
-                            "\r\n\x1b[31m[Ошибка чтения локального PTY: {}]\x1b[0m\r\n",
-                            e
-                        );
-                        term_clone.write_bytes(msg.as_bytes());
-                        break;
-                    }
-                }
-            }
-        });
-
         let (tx, rx): (Sender<SessionCommand>, Receiver<SessionCommand>) = unbounded();
-        let master_resize = master_pty.clone();
+        let tx_reply = tx.clone();
 
-        thread::spawn(move || {
-            while let Ok(cmd) = rx.recv() {
-                match cmd {
-                    SessionCommand::Input(data) => {
-                        if writer.write_all(&data).is_err() {
+// === START: [2026-12-14] Прямой Win32 ConPTY (dwFlags=0) на Windows и write_bytes_with_replies для локального PTY ===
+        #[cfg(target_os = "windows")]
+        {
+            let (shell, shell_args, _short_title) = resolve_windows_shell(win_shell);
+            let cwd = dirs::home_dir().unwrap_or_else(|| PathBuf::from(r"C:\"));
+            let (win_pty, mut reader, mut writer) =
+                crate::win_pty::WinConPty::spawn(&shell, &shell_args, &cwd, cols, rows)?;
+
+            thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) => {
+                            term_clone.write_bytes(
+                                "\r\n\x1b[33m[Локальная оболочка завершила работу]\x1b[0m\r\n"
+                                    .as_bytes(),
+                            );
                             break;
                         }
-                        let _ = writer.flush();
-                    }
-                    SessionCommand::Resize(c, r) => {
-                        if let Ok(m) = master_resize.lock() {
-                            let _ = m.resize(PtySize {
-                                rows: r,
-                                cols: c,
-                                pixel_width: 0,
-                                pixel_height: 0,
-                            });
+                        Ok(n) => {
+                            let replies = term_clone.write_bytes_with_replies(&buf[..n]);
+                            if !replies.is_empty() {
+                                let _ = tx_reply.send(SessionCommand::Input(replies));
+                            }
+                        }
+                        Err(e) => {
+                            let msg = format!(
+                                "\r\n\x1b[31m[Ошибка чтения локального PTY: {}]\x1b[0m\r\n",
+                                e
+                            );
+                            term_clone.write_bytes(msg.as_bytes());
+                            break;
                         }
                     }
-                    SessionCommand::ProbeNow => {}
+                }
+            });
+
+            thread::spawn(move || {
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        SessionCommand::Input(data) => {
+                            if writer.write_all(&data).is_err() {
+                                break;
+                            }
+                            let _ = writer.flush();
+                        }
+                        SessionCommand::Resize(c, r) => {
+                            win_pty.resize(c, r);
+                        }
+                        SessionCommand::ProbeNow => {}
+                    }
+                }
+                drop(win_pty);
+            });
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = win_shell;
+            let pty_system = native_pty_system();
+            let pair = pty_system.openpty(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })?;
+
+            let shell = std::env::var("SHELL").unwrap_or_else(|_| {
+                if cfg!(target_os = "android") {
+                    "/system/bin/sh".to_string()
+                } else if std::path::Path::new("/bin/zsh").exists() {
+                    "/bin/zsh".to_string()
+                } else if std::path::Path::new("/bin/bash").exists() {
+                    "/bin/bash".to_string()
+                } else {
+                    "/bin/sh".to_string()
+                }
+            });
+
+            let mut cmd = CommandBuilder::new(&shell);
+            #[cfg(target_os = "android")]
+            {
+                let data_dir = crate::profile::app_data_dir();
+                let _ = fs::create_dir_all(&data_dir);
+                cmd.cwd(&data_dir);
+                cmd.env("HOME", data_dir.to_string_lossy().as_ref());
+                cmd.env("PATH", "/system/bin:/system/xbin:/vendor/bin");
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                cmd.arg("-l");
+                if let Some(home) = dirs::home_dir() {
+                    cmd.cwd(home);
                 }
             }
-            let _ = child.kill();
-            let _ = child.wait();
-        });
+            cmd.env("TERM", "xterm-256color");
+            cmd.env("COLORTERM", "truecolor");
+            cmd.env("LANG", "en_US.UTF-8");
+            cmd.env("LC_ALL", "en_US.UTF-8");
+
+            let mut child = pair.slave.spawn_command(cmd)?;
+            drop(pair.slave);
+
+            let mut reader = pair.master.try_clone_reader()?;
+            let mut writer = pair.master.take_writer()?;
+            let master_pty = Arc::new(Mutex::new(pair.master));
+
+            thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) => {
+                            term_clone.write_bytes(
+                                "\r\n\x1b[33m[Локальная оболочка завершила работу]\x1b[0m\r\n"
+                                    .as_bytes(),
+                            );
+                            break;
+                        }
+                        Ok(n) => {
+                            let replies = term_clone.write_bytes_with_replies(&buf[..n]);
+                            if !replies.is_empty() {
+                                let _ = tx_reply.send(SessionCommand::Input(replies));
+                            }
+                        }
+                        Err(e) => {
+                            let msg = format!(
+                                "\r\n\x1b[31m[Ошибка чтения локального PTY: {}]\x1b[0m\r\n",
+                                e
+                            );
+                            term_clone.write_bytes(msg.as_bytes());
+                            break;
+                        }
+                    }
+                }
+            });
+
+            let master_resize = master_pty.clone();
+            thread::spawn(move || {
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        SessionCommand::Input(data) => {
+                            if writer.write_all(&data).is_err() {
+                                break;
+                            }
+                            let _ = writer.flush();
+                        }
+                        SessionCommand::Resize(c, r) => {
+                            if let Ok(m) = master_resize.lock() {
+                                let _ = m.resize(PtySize {
+                                    rows: r,
+                                    cols: c,
+                                    pixel_width: 0,
+                                    pixel_height: 0,
+                                });
+                            }
+                        }
+                        SessionCommand::ProbeNow => {}
+                    }
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+            });
+        }
+// === END: [2026-12-14] Прямой Win32 ConPTY (dwFlags=0) на Windows и write_bytes_with_replies для локального PTY ===
 // === END: [2026-11-30] Управление дочерним процессом локального PTY (kill/wait при закрытии вкладки) ===
 
         Ok(Self {
