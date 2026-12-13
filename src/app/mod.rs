@@ -12,7 +12,7 @@ use self::tabs::{BroadcastMode, SplitNode, Tab};
 use self::terminal_pane::{render_split_node, PaneRenderCtx};
 use crate::profile::{
     load_vault_password, save_vault_password, vault_key_for_profile, Profile, ProfileStore,
-    ProtocolKind, RdpQuality, SavedTab, SavedTabsStore, TerminalTheme,
+    ProtocolKind, RdpQuality, SavedTab, SavedTabsStore, TerminalTheme, WindowsLocalShell,
 };
 use crate::rdp::{compute_rdp_target_geometry, launch_external_rdp, RdpStatus};
 use crate::session::Session;
@@ -398,7 +398,7 @@ impl SshApp {
                                 Session::new_ssh(p, 120, 36)
                             }
                         } else {
-                            Session::new_local(120, 36)
+                            Session::new_local_with_shell(120, 36, app.profile_store.windows_local_shell)
                         };
                         if let Ok(mut sess) = res {
                             sess.title = sp.title.clone();
@@ -457,7 +457,7 @@ impl SshApp {
                             Session::new_ssh(prof, 120, 36)
                         }
                     } else {
-                        Session::new_local(120, 36)
+                        Session::new_local_with_shell(120, 36, app.profile_store.windows_local_shell)
                     };
                     if let Ok(mut sess) = res {
                         sess.title = tab.title;
@@ -489,7 +489,10 @@ impl SshApp {
         }
 
         if app.tabs.is_empty() {
-            if let Ok(sess) = Session::new_local(120, 36) {
+            if let Ok(mut sess) = Session::new_local_with_shell(120, 36, app.profile_store.windows_local_shell) {
+                if cfg!(target_os = "windows") {
+                    sess.title = app.profile_store.windows_local_shell.short_title().to_string();
+                }
                 app.tabs.push(Tab::from_session(sess));
             }
         }
@@ -611,6 +614,30 @@ impl SshApp {
                 break;
             }
         }
+
+// === START: [2026-12-13] Fallback-шрифты для редких Unicode-символов (Braille, символы UI) ===
+        let fallback_candidates = [
+            "/System/Library/Fonts/Apple Braille.ttf",
+            "/System/Library/Fonts/Apple Symbols.ttf",
+            "C:\\Windows\\Fonts\\seguisym.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ];
+        for (idx, path) in fallback_candidates.iter().enumerate() {
+            if let Ok(bytes) = std::fs::read(path) {
+                let name = format!("system_fallback_{idx}");
+                fonts.font_data.insert(
+                    name.clone(),
+                    std::sync::Arc::new(FontData::from_owned(bytes)),
+                );
+                if let Some(family) = fonts.families.get_mut(&FontFamily::Monospace) {
+                    family.push(name.clone());
+                }
+                if let Some(family) = fonts.families.get_mut(&FontFamily::Proportional) {
+                    family.push(name);
+                }
+            }
+        }
+// === END: [2026-12-13] Fallback-шрифты для редких Unicode-символов (Braille, символы UI) ===
         ctx.set_fonts(fonts);
     }
 
@@ -790,19 +817,34 @@ impl SshApp {
 // === END: [2026-12-04] Точное восстановление и сохранение размера, позиции, maximized и fullscreen окна macOS ===
 
     pub(super) fn open_local_tab(&mut self) {
-        if let Ok(mut s) = Session::new_local(120, 36) {
-            s.title = "local".to_string();
+        self.open_local_tab_with_shell(self.profile_store.windows_local_shell);
+    }
+
+// === START: [2026-12-13] Открытие локальной вкладки с выбранной оболочкой Windows ===
+    pub(super) fn open_local_tab_with_shell(&mut self, win_shell: WindowsLocalShell) {
+        if let Ok(mut s) = Session::new_local_with_shell(120, 36, win_shell) {
+            s.title = if cfg!(target_os = "windows") {
+                win_shell.short_title().to_string()
+            } else {
+                "local".to_string()
+            };
             self.tabs.push(Tab::from_session(s));
             self.active_tab_index = self.tabs.len().saturating_sub(1);
             self.clear_selection();
             self.save_tabs_state();
         }
     }
+// === END: [2026-12-13] Открытие локальной вкладки с выбранной оболочкой Windows ===
 
     fn split_active_with_local(&mut self, horizontal: bool) {
+        let win_shell = self.profile_store.windows_local_shell;
         if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
-            if let Ok(mut s) = Session::new_local(120, 36) {
-                s.title = "local".to_string();
+            if let Ok(mut s) = Session::new_local_with_shell(120, 36, win_shell) {
+                s.title = if cfg!(target_os = "windows") {
+                    win_shell.short_title().to_string()
+                } else {
+                    "local".to_string()
+                };
                 tab.split_active(horizontal, s);
                 self.clear_selection();
                 self.save_tabs_state();

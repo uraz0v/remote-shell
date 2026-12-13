@@ -46,6 +46,10 @@ pub struct CommandSuggestion {
 pub struct CommandHistoryStore {
     #[serde(default)]
     pub entries: Vec<CommandHistoryEntry>,
+// === START: [2026-12-13] Список скрытых встроенных шаблонов при удалении подсказки ===
+    #[serde(default)]
+    pub hidden_builtins: HashSet<String>,
+// === END: [2026-12-13] Список скрытых встроенных шаблонов при удалении подсказки ===
 }
 
 static GLOBAL_CMD_HISTORY: OnceLock<Mutex<CommandHistoryStore>> = OnceLock::new();
@@ -182,7 +186,33 @@ impl CommandHistoryStore {
         self.trim_to_limit();
         added
     }
+
+// === START: [2026-12-13] Удаление предлагаемой команды из истории и скрытие встроенного шаблона ===
+    pub fn remove_command(&mut self, command: &str) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|e| e.command != command);
+        let removed_entry = self.entries.len() < before;
+        let hid_builtin = if BUILTIN_COMMANDS.contains(&command) {
+            self.hidden_builtins.insert(command.to_string())
+        } else {
+            false
+        };
+        removed_entry || hid_builtin
+    }
+// === END: [2026-12-13] Удаление предлагаемой команды из истории и скрытие встроенного шаблона ===
 }
+
+// === START: [2026-12-13] Публичный вызов удаления команды из автодополнения ===
+pub fn remove_suggested_command(command: &str) -> bool {
+    if let Ok(mut store) = store_lock().lock() {
+        if store.remove_command(command) {
+            let _ = store.save();
+            return true;
+        }
+    }
+    false
+}
+// === END: [2026-12-13] Публичный вызов удаления команды из автодополнения ===
 
 pub fn record_command(host_tag: &str, prompt_prefix: &str, cmd: &str) {
     if !is_safe_command_to_record(prompt_prefix, cmd) {
@@ -414,9 +444,9 @@ pub fn suggest_commands(
         host_tag.trim()
     };
 
-    let entries = store_lock()
+    let (entries, hidden_builtins) = store_lock()
         .lock()
-        .map(|s| s.entries.clone())
+        .map(|s| (s.entries.clone(), s.hidden_builtins.clone()))
         .unwrap_or_default();
 
     // (tier, last_used, run_count, command, source)
@@ -473,7 +503,11 @@ pub fn suggest_commands(
 
     if !q.is_empty() {
         for &b in BUILTIN_COMMANDS {
-            if b != q && b.to_lowercase().starts_with(&q_lower) && !seen.contains_key(b) {
+            if b != q
+                && !hidden_builtins.contains(b)
+                && b.to_lowercase().starts_with(&q_lower)
+                && !seen.contains_key(b)
+            {
                 seen.insert(b.to_string(), 1);
                 out.push(CommandSuggestion {
                     command: b.to_string(),
@@ -543,5 +577,18 @@ mod tests {
             b"\x7f\x7fdocker ps -a"
         );
     }
+
+// === START: [2026-12-13] Unit-тест удаления команды и скрытия встроенного шаблона ===
+    #[test]
+    fn remove_command_deletes_history_and_hides_builtin() {
+        let mut store = CommandHistoryStore::default();
+        store.record("srv1", "docker ps -a", 100, true);
+        store.record("local", "docker ps -a", 150, true);
+        assert!(store.remove_command("docker ps -a"));
+        assert!(store.entries.is_empty());
+        assert!(store.hidden_builtins.contains("docker ps -a"));
+        assert!(!store.remove_command("docker ps -a"));
+    }
+// === END: [2026-12-13] Unit-тест удаления команды и скрытия встроенного шаблона ===
 }
 // === END: [2026-12-08] Модуль интерактивного автодополнения команд (command_history.json, импорт shell, фильтр секретов) ===

@@ -4,9 +4,9 @@ use crate::profile::SavedSplitNode;
 use crate::rdp::RdpStatus;
 use crate::session::{Session, SessionConnState};
 #[cfg(not(target_os = "android"))]
-use eframe::egui::{self, Color32, FontId, Pos2, Rect, RichText, Sense};
+use eframe::egui::{self, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 #[cfg(target_os = "android")]
-use eframe::egui::{self, Color32, FontId, Pos2, Rect, RichText};
+use eframe::egui::{self, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use std::collections::HashSet;
 
 // === START: [2026-11-27] Поддержка Split Panes (SplitNode, Tab) и рассылки команд (BroadcastMode) ===
@@ -740,9 +740,7 @@ impl SshApp {
                                     tab.reconnect_all(ctx_opt);
                                 }
                             }
-// === START: [2026-12-01] ASCII-иконки сплита для Android вместо отсутствующих глифов ◫/⬓ ===
-                            let split_down_icon = if cfg!(target_os = "android") { "[=]" } else { "⬓" };
-                            let split_right_icon = if cfg!(target_os = "android") { "[|]" } else { "◫" };
+// === START: [2026-12-13] Векторные иконки сплита на кнопках верхней панели для всех платформ ===
                             let primary_mod = self.profile_store.hotkeys.primary_modifier;
                             let split_down_tip = format!(
                                 "Разделить вниз ({})",
@@ -758,23 +756,15 @@ impl SshApp {
                                     .split_right
                                     .display_label_for(primary_mod)
                             );
-                            if ui
-                                .button(split_down_icon)
-                                .on_hover_text(split_down_tip)
-                                .clicked()
-                            {
+                            if split_icon_button(ui, false, &split_down_tip) {
                                 self.pending_split = Some(false);
                                 self.open_quick_connect();
                             }
-                            if ui
-                                .button(split_right_icon)
-                                .on_hover_text(split_right_tip)
-                                .clicked()
-                            {
+                            if split_icon_button(ui, true, &split_right_tip) {
                                 self.pending_split = Some(true);
                                 self.open_quick_connect();
                             }
-// === END: [2026-12-01] ASCII-иконки сплита для Android вместо отсутствующих глифов ◫/⬓ ===
+// === END: [2026-12-13] Векторные иконки сплита на кнопках верхней панели для всех платформ ===
                         }
 // === END: [2026-11-27] Кнопки Broadcast и Split в верхней панели ===
 
@@ -797,13 +787,55 @@ impl SshApp {
                             self.open_quick_connect();
                         }
 
-                        if ui
+// === START: [2026-12-13] Индикатор прав администратора и ПКМ-выбор оболочки Windows на кнопке + Вкладка ===
+                        if crate::session::is_windows_admin() {
+                            ui.label(
+                                RichText::new("🛡 Admin")
+                                    .small()
+                                    .color(Color32::from_rgb(250, 204, 21)),
+                            )
+                            .on_hover_text("Remote Shell запущен с правами администратора");
+                        }
+
+                        let add_tab_resp = ui
                             .button("➕ Вкладка")
-                            .on_hover_text("Новая локальная консоль (Cmd+T)")
-                            .clicked()
-                        {
+                            .on_hover_text(if cfg!(target_os = "windows") {
+                                "Новая локальная консоль (Ctrl+T, ПКМ — выбор PowerShell / cmd / Admin)"
+                            } else {
+                                "Новая локальная консоль (Cmd+T)"
+                            });
+                        if add_tab_resp.clicked() {
                             self.open_local_tab();
                         }
+                        #[cfg(target_os = "windows")]
+                        add_tab_resp.context_menu(|ui| {
+                            for &sh in crate::profile::WindowsLocalShell::all() {
+                                if ui.button(format!("▸ {}", sh.label())).clicked() {
+                                    self.open_local_tab_with_shell(sh);
+                                    ui.close();
+                                }
+                            }
+                            ui.separator();
+                            let def_sh = self.profile_store.windows_local_shell;
+                            if ui
+                                .button(format!("🛡 {} от администратора (внешнее окно)", def_sh.short_title()))
+                                .clicked()
+                            {
+                                let _ = crate::session::launch_external_admin_shell(def_sh);
+                                ui.close();
+                            }
+                            if !crate::session::is_windows_admin()
+                                && ui
+                                    .button("🛡 Перезапустить Remote Shell от администратора")
+                                    .clicked()
+                            {
+                                if crate::session::relaunch_as_admin().is_ok() {
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                }
+                                ui.close();
+                            }
+                        });
+// === END: [2026-12-13] Индикатор прав администратора и ПКМ-выбор оболочки Windows на кнопке + Вкладка ===
                     });
                 });
             });
@@ -1012,6 +1044,41 @@ impl SshApp {
     }
 // === END: [2026-12-04] Нижняя панель быстрых клавиш (Extra Keys Bar) для Android ===
 }
+
+// === START: [2026-12-13] Векторная кнопка разделения окна (вправо/вниз) без зависимости от шрифтовых глифов ===
+fn split_icon_button(ui: &mut egui::Ui, split_right: bool, tip: &str) -> bool {
+    let desired_size = Vec2::new(24.0, ui.spacing().interact_size.y.max(20.0));
+    let (rect, resp) = ui.allocate_exact_size(desired_size, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let visuals = ui.style().interact(&resp);
+        ui.painter().rect(
+            rect,
+            visuals.corner_radius,
+            visuals.weak_bg_fill,
+            visuals.bg_stroke,
+            egui::StrokeKind::Inside,
+        );
+        let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(12.0));
+        let stroke = Stroke::new(1.25_f32, visuals.fg_stroke.color);
+        ui.painter()
+            .rect_stroke(icon_rect, 1.5, stroke, egui::StrokeKind::Inside);
+        if split_right {
+            let mx = icon_rect.center().x;
+            ui.painter().line_segment(
+                [Pos2::new(mx, icon_rect.min.y + 1.0), Pos2::new(mx, icon_rect.max.y - 1.0)],
+                stroke,
+            );
+        } else {
+            let my = icon_rect.center().y;
+            ui.painter().line_segment(
+                [Pos2::new(icon_rect.min.x + 1.0, my), Pos2::new(icon_rect.max.x - 1.0, my)],
+                stroke,
+            );
+        }
+    }
+    resp.on_hover_text(tip).clicked()
+}
+// === END: [2026-12-13] Векторная кнопка разделения окна (вправо/вниз) без зависимости от шрифтовых глифов ===
 
 // === START: [2026-11-30] Unit-тесты SplitNode (split_leaf и remove_leaf с переиндексацией) ===
 #[cfg(test)]

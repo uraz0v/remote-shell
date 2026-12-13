@@ -10,6 +10,8 @@ use crate::profile::{
     TerminalTheme, TimestampMode,
 // === END: [2026-11-30] Импорт TimestampMode для настройки меток времени ===
 };
+#[cfg(target_os = "windows")]
+use crate::profile::WindowsLocalShell;
 #[cfg(target_os = "android")]
 use crate::profile::AndroidFKeyModifier;
 #[cfg(not(target_os = "android"))]
@@ -364,6 +366,49 @@ impl SshApp {
                                     });
                                 ui.end_row();
 // === END: [2026-12-08] Выбор режима интерактивного автодополнения команд ===
+
+// === START: [2026-12-13] Выбор локальной оболочки Windows и запуск от имени администратора ===
+                                #[cfg(target_os = "windows")]
+                                {
+                                    ui.label("Локальная оболочка (Windows):");
+                                    egui::ComboBox::from_id_salt("windows_local_shell_combo")
+                                        .selected_text(self.profile_store.windows_local_shell.label())
+                                        .show_ui(ui, |ui| {
+                                            for &sh in WindowsLocalShell::all() {
+                                                if ui
+                                                    .selectable_label(
+                                                        self.profile_store.windows_local_shell == sh,
+                                                        sh.label(),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.profile_store.windows_local_shell = sh;
+                                                    save_now = true;
+                                                }
+                                            }
+                                        });
+                                    ui.end_row();
+
+                                    ui.label("Права администратора:");
+                                    if crate::session::is_windows_admin() {
+                                        ui.label(
+                                            RichText::new("🛡 Запущено от имени администратора")
+                                                .color(Color32::from_rgb(74, 222, 128)),
+                                        );
+                                    } else if ui
+                                        .button("🛡 Перезапустить от администратора")
+                                        .on_hover_text(
+                                            "Перезапустит Remote Shell через UAC с правами администратора для локальных вкладок",
+                                        )
+                                        .clicked()
+                                    {
+                                        if crate::session::relaunch_as_admin().is_ok() {
+                                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                        }
+                                    }
+                                    ui.end_row();
+                                }
+// === END: [2026-12-13] Выбор локальной оболочки Windows и запуск от имени администратора ===
 
                                 ui.label("Строк вывода в уведомлении:");
                                 if ui

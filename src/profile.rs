@@ -539,6 +539,38 @@ impl SavedTabsStore {
 }
 // === END: [2026-12-04] Отдельное хранилище сохранённых вкладок и истории (saved_tabs.json) ===
 
+// === START: [2026-12-13] Выбор локальной оболочки для Windows (PowerShell / cmd / pwsh) ===
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WindowsLocalShell {
+    #[default]
+    PowerShell,
+    Cmd,
+    Pwsh,
+}
+
+impl WindowsLocalShell {
+    pub fn all() -> &'static [WindowsLocalShell] {
+        &[Self::PowerShell, Self::Cmd, Self::Pwsh]
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::PowerShell => "Windows PowerShell",
+            Self::Cmd => "Командная строка (cmd.exe)",
+            Self::Pwsh => "PowerShell 7 (pwsh)",
+        }
+    }
+
+    pub fn short_title(&self) -> &'static str {
+        match self {
+            Self::PowerShell => "powershell",
+            Self::Cmd => "cmd",
+            Self::Pwsh => "pwsh",
+        }
+    }
+}
+// === END: [2026-12-13] Выбор локальной оболочки для Windows (PowerShell / cmd / pwsh) ===
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfileStore {
     pub profiles: Vec<Profile>,
@@ -610,6 +642,10 @@ pub struct ProfileStore {
     #[serde(default)]
     pub sync_config: crate::sync::SyncConfig,
 // === END: [2026-12-08] Поля автодополнения, синхронизации и удалённых профилей в ProfileStore ===
+// === START: [2026-12-13] Поле windows_local_shell в ProfileStore ===
+    #[serde(default)]
+    pub windows_local_shell: WindowsLocalShell,
+// === END: [2026-12-13] Поле windows_local_shell в ProfileStore ===
 // === START: [2026-12-04] Вынос сохранённых вкладок в saved_tabs.json (обратная совместимость с profiles.json) ===
     #[serde(default, skip_serializing)]
     pub saved_tabs: Vec<SavedTab>,
@@ -959,6 +995,7 @@ impl Default for ProfileStore {
             autocomplete_mode: AutocompleteMode::default(),
             deleted_profiles: HashMap::new(),
             sync_config: crate::sync::SyncConfig::default(),
+            windows_local_shell: WindowsLocalShell::default(),
             saved_tabs: Vec::new(),
             saved_active_tab: 0,
         }
@@ -1053,6 +1090,7 @@ impl ProfileStore {
             autocomplete_mode: AutocompleteMode::default(),
             deleted_profiles: HashMap::new(),
             sync_config: crate::sync::SyncConfig::default(),
+            windows_local_shell: WindowsLocalShell::default(),
             saved_tabs: Vec::new(),
             saved_active_tab: 0,
             saved_credentials: Vec::new(),

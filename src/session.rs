@@ -5,6 +5,7 @@
 use crate::profile::app_data_dir;
 use crate::profile::{
     expand_tilde_path, ssh_keys_dir, AuthType, DefaultSshKeyMode, Profile, SavedTab,
+    WindowsLocalShell,
 };
 // === END: [2026-12-01] Импорт DefaultSshKeyMode и хелперов путей ключей ===
 // === END: [2026-11-27] Импорт SavedTab ===
@@ -960,8 +961,182 @@ fn run_legacy_openssh_pty(
 // === END: [2026-11-30] Keepalive и отслеживание обрыва для резервного OpenSSH PTY ===
 // === END: [2026-11-27] Резервный PTY-транспорт через системный OpenSSH с legacy-алгоритмами для Cisco ASA ===
 
+// === START: [2026-12-13] Выбор локальной оболочки Windows, диагностика PTY и запуск от имени администратора ===
+#[cfg(target_os = "windows")]
+fn resolve_windows_shell(win_shell: WindowsLocalShell) -> (String, Vec<&'static str>, &'static str) {
+    let ps_sys = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+    let pwsh_pf = r"C:\Program Files\PowerShell\7\pwsh.exe";
+    let cmd_sys = std::env::var("COMSPEC")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| r"C:\Windows\System32\cmd.exe".to_string());
+
+    match win_shell {
+        WindowsLocalShell::Cmd => (cmd_sys, Vec::new(), "cmd"),
+        WindowsLocalShell::Pwsh => {
+            if Path::new(pwsh_pf).exists() {
+                (pwsh_pf.to_string(), vec!["-NoLogo"], "pwsh")
+            } else {
+                ("pwsh.exe".to_string(), vec!["-NoLogo"], "pwsh")
+            }
+        }
+        WindowsLocalShell::PowerShell => {
+            if Path::new(ps_sys).exists() {
+                (ps_sys.to_string(), vec!["-NoLogo"], "powershell")
+            } else {
+                (cmd_sys, Vec::new(), "cmd")
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn is_windows_admin() -> bool {
+    use std::ffi::c_void;
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_ELEVATION: u32 = 20;
+
+    #[repr(C)]
+    struct TokenElevation {
+        token_is_elevated: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(
+            process_handle: *mut c_void,
+            desired_access: u32,
+            token_handle: *mut *mut c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: *mut c_void,
+            token_information_class: u32,
+            token_information: *mut c_void,
+            token_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+
+    unsafe {
+        let mut token: *mut c_void = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut elevation = TokenElevation {
+            token_is_elevated: 0,
+        };
+        let mut ret_len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TOKEN_ELEVATION,
+            (&mut elevation as *mut TokenElevation).cast::<c_void>(),
+            std::mem::size_of::<TokenElevation>() as u32,
+            &mut ret_len,
+        );
+        CloseHandle(token);
+        ok != 0 && elevation.token_is_elevated != 0
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn is_windows_admin() -> bool {
+    false
+}
+
+#[cfg(target_os = "windows")]
+fn windows_shell_execute_runas(exe: &str, args: Option<&str>) -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    let op_w = to_wide("runas");
+    let file_w = to_wide(exe);
+    let args_w = args.map(to_wide);
+    let args_ptr = args_w
+        .as_ref()
+        .map_or(std::ptr::null(), |v| v.as_ptr());
+
+    let res = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op_w.as_ptr(),
+            file_w.as_ptr(),
+            args_ptr,
+            std::ptr::null(),
+            1, // SW_SHOWNORMAL
+        )
+    };
+    if res > 32 {
+        Ok(())
+    } else {
+        Err(format!("ShellExecuteW(runas) вернул код {res}"))
+    }
+}
+
+pub fn relaunch_as_admin() -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("Не удалось определить путь к exe: {e}"))?;
+        return windows_shell_execute_runas(&exe.to_string_lossy(), None);
+    }
+    #[cfg(not(target_os = "windows"))]
+    Err("Доступно только на Windows".to_string())
+}
+
+pub fn launch_external_admin_shell(win_shell: WindowsLocalShell) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        let (exe, args, _) = resolve_windows_shell(win_shell);
+        let joined = if args.is_empty() {
+            None
+        } else {
+            Some(args.join(" "))
+        };
+        return windows_shell_execute_runas(&exe, joined.as_deref());
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = win_shell;
+        Err("Доступно только на Windows".to_string())
+    }
+}
+// === END: [2026-12-13] Выбор локальной оболочки Windows, диагностика PTY и запуск от имени администратора ===
+
 impl Session {
     pub fn new_local(cols: u16, rows: u16) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::new_local_with_shell(cols, rows, WindowsLocalShell::default())
+    }
+
+    pub fn new_local_with_shell(
+        cols: u16,
+        rows: u16,
+        win_shell: WindowsLocalShell,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let pty_system = native_pty_system();
         let pair = pty_system.openpty(PtySize {
             rows,
@@ -970,15 +1145,13 @@ impl Session {
             pixel_height: 0,
         })?;
 
-        // === START: [2026-12-09] Кроссплатформенный выбор локальной оболочки (Windows PowerShell/cmd, Linux bash/sh, macOS zsh) ===
+        #[cfg(target_os = "windows")]
+        let (shell, shell_args, _short_title) = resolve_windows_shell(win_shell);
+        #[cfg(not(target_os = "windows"))]
+        let _ = win_shell;
+        #[cfg(not(target_os = "windows"))]
         let shell = std::env::var("SHELL").unwrap_or_else(|_| {
-            if cfg!(target_os = "windows") {
-                if std::path::Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe").exists() {
-                    "powershell.exe".to_string()
-                } else {
-                    std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string())
-                }
-            } else if cfg!(target_os = "android") {
+            if cfg!(target_os = "android") {
                 "/system/bin/sh".to_string()
             } else if std::path::Path::new("/bin/zsh").exists() {
                 "/bin/zsh".to_string()
@@ -988,10 +1161,21 @@ impl Session {
                 "/bin/sh".to_string()
             }
         });
-        // === END: [2026-12-09] Кроссплатформенный выбор локальной оболочки (Windows PowerShell/cmd, Linux bash/sh, macOS zsh) ===
 
         let mut cmd = CommandBuilder::new(&shell);
-// === START: [2026-11-27] Запуск локального шелла как login shell (-l) с рабочей папкой $HOME (и /system/bin/sh на Android) ===
+        #[cfg(target_os = "windows")]
+        {
+            for arg in shell_args {
+                cmd.arg(arg);
+            }
+            if let Some(home) = dirs::home_dir() {
+                cmd.cwd(home);
+            } else {
+                cmd.cwd(r"C:\");
+            }
+            cmd.env("TERM", "xterm-256color");
+            cmd.env("COLORTERM", "truecolor");
+        }
         #[cfg(target_os = "android")]
         {
             let data_dir = crate::profile::app_data_dir();
@@ -999,6 +1183,10 @@ impl Session {
             cmd.cwd(&data_dir);
             cmd.env("HOME", data_dir.to_string_lossy().as_ref());
             cmd.env("PATH", "/system/bin:/system/xbin:/vendor/bin");
+            cmd.env("TERM", "xterm-256color");
+            cmd.env("COLORTERM", "truecolor");
+            cmd.env("LANG", "en_US.UTF-8");
+            cmd.env("LC_ALL", "en_US.UTF-8");
         }
         #[cfg(all(not(target_os = "windows"), not(target_os = "android")))]
         {
@@ -1006,12 +1194,11 @@ impl Session {
             if let Some(home) = dirs::home_dir() {
                 cmd.cwd(home);
             }
+            cmd.env("TERM", "xterm-256color");
+            cmd.env("COLORTERM", "truecolor");
+            cmd.env("LANG", "en_US.UTF-8");
+            cmd.env("LC_ALL", "en_US.UTF-8");
         }
-// === END: [2026-11-27] Запуск локального шелла как login shell (-l) с рабочей папкой $HOME (и /system/bin/sh на Android) ===
-        cmd.env("TERM", "xterm-256color");
-        cmd.env("COLORTERM", "truecolor");
-        cmd.env("LANG", "en_US.UTF-8");
-        cmd.env("LC_ALL", "en_US.UTF-8");
 
 // === START: [2026-11-30] Управление дочерним процессом локального PTY (kill/wait при закрытии вкладки) ===
         let mut child = pair.slave.spawn_command(cmd)?;
@@ -1026,11 +1213,27 @@ impl Session {
 
         thread::spawn(move || {
             let mut buf = [0u8; 8192];
-            while let Ok(n) = reader.read(&mut buf) {
-                if n == 0 {
-                    break;
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => {
+                        term_clone.write_bytes(
+                            "\r\n\x1b[33m[Локальная оболочка завершила работу]\x1b[0m\r\n"
+                                .as_bytes(),
+                        );
+                        break;
+                    }
+                    Ok(n) => {
+                        term_clone.write_bytes(&buf[..n]);
+                    }
+                    Err(e) => {
+                        let msg = format!(
+                            "\r\n\x1b[31m[Ошибка чтения локального PTY: {}]\x1b[0m\r\n",
+                            e
+                        );
+                        term_clone.write_bytes(msg.as_bytes());
+                        break;
+                    }
                 }
-                term_clone.write_bytes(&buf[..n]);
             }
         });
 

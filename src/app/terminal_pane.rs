@@ -18,6 +18,9 @@ pub(super) struct AutocompleteUiState {
     pub dismissed_query: Option<String>,
     pub force_open: bool,
     pub selected_idx: Option<usize>,
+// === START: [2026-12-13] Режим листания истории shell без всплытия автодополнения ===
+    pub history_browsing: bool,
+// === END: [2026-12-13] Режим листания истории shell без всплытия автодополнения ===
 }
 // === END: [2026-12-08] Состояние UI автодополнения команд ===
 use eframe::egui::{self, Color32, FontId, Id, Key, Pos2, Rect, RichText, Sense, Stroke, Vec2};
@@ -572,8 +575,9 @@ fn render_single_pane(
             *rcx.toggle_notify_idx = Some(pane_idx);
         }
         ui.separator();
-// === START: [2026-12-01] ASCII-иконки сплита в контекстном меню на Android ===
-        let (lbl_ssh_h, lbl_ssh_v, lbl_loc_h, lbl_loc_v) = if cfg!(target_os = "android") {
+// === START: [2026-12-13] ASCII-иконки сплита в контекстном меню для Android и Windows ===
+        let (lbl_ssh_h, lbl_ssh_v, lbl_loc_h, lbl_loc_v) =
+            if cfg!(any(target_os = "android", target_os = "windows")) {
             (
                 "[|] Разделить вправо (SSH / Quick Connect)",
                 "[=] Разделить вниз (SSH / Quick Connect)",
@@ -700,6 +704,7 @@ fn render_single_pane(
             rcx.autocomplete_ui.dismissed_query = None;
         }
         let recently_typed = rcx.autocomplete_ui.last_input_pane == Some((rcx.tab_idx, pane_idx))
+            && !rcx.autocomplete_ui.history_browsing
             && rcx
                 .autocomplete_ui
                 .last_input_at
@@ -708,7 +713,11 @@ fn render_single_pane(
             let allow_empty = rcx.autocomplete_ui.force_open;
             let not_dismissed = rcx.autocomplete_ui.dismissed_query.as_deref()
                 != Some(ap.typed_before_cursor.as_str());
-            if not_dismissed && (rcx.autocomplete_ui.force_open || (!ap.typed_before_cursor.trim().is_empty() && recently_typed)) {
+            if not_dismissed
+                && !rcx.autocomplete_ui.history_browsing
+                && (rcx.autocomplete_ui.force_open
+                    || (!ap.typed_before_cursor.trim().is_empty() && recently_typed))
+            {
                 crate::autocomplete::suggest_commands(
                     &ap.typed_before_cursor,
                     &session.host_tag(),
@@ -744,6 +753,9 @@ fn render_single_pane(
 
         let primary_mod = rcx.hotkeys.primary_modifier;
         let alt_is_primary = primary_mod == crate::profile::PrimaryHotkeyModifier::Alt;
+// === START: [2026-12-13] Отслеживание текстового ввода для выхода из режима листания истории ===
+        let mut text_edited_this_frame = false;
+// === END: [2026-12-13] Отслеживание текстового ввода для выхода из режима листания истории ===
 
         rcx.ctx.input(|i| {
 // === START: [2026-12-01] Учёт восстановленных модификаторов (Ctrl/Alt/Shift/⌘) при вводе в терминал на Android ===
@@ -753,6 +765,8 @@ fn render_single_pane(
                 match event {
                     egui::Event::Paste(text) => {
                         *rcx.pending_paste = Some(text.clone());
+                        text_edited_this_frame = true;
+                        rcx.autocomplete_ui.history_browsing = false;
                     }
                     egui::Event::Text(text) => {
                         let skip_alt_text = alt_is_primary && eff_mods.alt;
@@ -763,6 +777,8 @@ fn render_single_pane(
                             && !skip_alt_text
                         {
                             rcx.pending_input.extend_from_slice(text.as_bytes());
+                            text_edited_this_frame = true;
+                            rcx.autocomplete_ui.history_browsing = false;
                         }
                     }
                     egui::Event::Key {
@@ -816,10 +832,12 @@ fn render_single_pane(
                         {
                             if *key == Key::Space && rcx.autocomplete_mode != AutocompleteMode::Off {
                                 rcx.autocomplete_ui.force_open = true;
+                                rcx.autocomplete_ui.history_browsing = false;
                                 rcx.autocomplete_ui.dismissed_query = None;
                                 rcx.autocomplete_ui.selected_idx = Some(0);
                                 rcx.autocomplete_ui.last_input_pane = Some((rcx.tab_idx, pane_idx));
                                 rcx.autocomplete_ui.last_input_at = Some(std::time::Instant::now());
+                                text_edited_this_frame = true;
                                 continue;
                             }
                             if let Some(ctrl_byte) = key_to_ctrl_byte(logic_or_phys) {
@@ -873,15 +891,40 @@ fn render_single_pane(
 
                         let is_alt = ev_mods.alt;
 // === END: [2026-12-01] Учёт восстановленных модификаторов (Ctrl/Alt/Shift/⌘) при вводе в терминал на Android ===
-// === START: [2026-12-08] Интерактивное управление автодополнением (Esc, →, ↑/↓, Enter/Tab при выборе) ===
-                        if !ac_suggestions.is_empty() && !ev_mods.ctrl && !ev_mods.alt && !ev_mods.mac_cmd && !ev_mods.command {
-                            if *key == Key::Escape && (popup_visible || rcx.autocomplete_ui.force_open) {
+// === START: [2026-12-13] Стрелки при пустом вводе / листании истории уходят в shell, а при введённом тексте работают с popup ===
+                        if (*key == Key::ArrowUp || *key == Key::ArrowDown)
+                            && !ev_mods.ctrl
+                            && !ev_mods.mac_cmd
+                            && !ev_mods.command
+                            && (typed_now.trim().is_empty() || rcx.autocomplete_ui.history_browsing)
+                            && !rcx.autocomplete_ui.force_open
+                        {
+                            rcx.autocomplete_ui.history_browsing = true;
+                            rcx.autocomplete_ui.selected_idx = None;
+                        } else if (*key == Key::Backspace || *key == Key::Delete)
+                            && !ev_mods.ctrl
+                            && !ev_mods.alt
+                            && !ev_mods.mac_cmd
+                            && !ev_mods.command
+                        {
+                            rcx.autocomplete_ui.history_browsing = false;
+                            text_edited_this_frame = true;
+                        }
+
+                        if !ac_suggestions.is_empty()
+                            && !rcx.autocomplete_ui.history_browsing
+                            && !ev_mods.ctrl
+                            && !ev_mods.mac_cmd
+                            && !ev_mods.command
+                        {
+                            if !ev_mods.alt && *key == Key::Escape && (popup_visible || rcx.autocomplete_ui.force_open) {
                                 rcx.autocomplete_ui.dismissed_query = Some(typed_now.to_string());
                                 rcx.autocomplete_ui.force_open = false;
                                 rcx.autocomplete_ui.selected_idx = None;
                                 continue;
                             }
-                            if *key == Key::ArrowRight
+                            if !ev_mods.alt
+                                && *key == Key::ArrowRight
                                 && active_prompt
                                     .as_ref()
                                     .is_some_and(|a| a.tail_after_cursor.trim().is_empty())
@@ -913,7 +956,8 @@ fn render_single_pane(
                                     rcx.autocomplete_ui.selected_idx = Some(prev);
                                     continue;
                                 }
-                                if (*key == Key::Enter || *key == Key::Tab)
+                                if !ev_mods.alt
+                                    && (*key == Key::Enter || *key == Key::Tab)
                                     && rcx.autocomplete_ui.selected_idx.is_some()
                                 {
                                     let idx = rcx.autocomplete_ui.selected_idx.unwrap().min(ac_suggestions.len() - 1);
@@ -932,8 +976,9 @@ fn render_single_pane(
                             rcx.autocomplete_ui.force_open = false;
                             rcx.autocomplete_ui.selected_idx = None;
                             rcx.autocomplete_ui.dismissed_query = None;
+                            rcx.autocomplete_ui.history_browsing = false;
                         }
-// === END: [2026-12-08] Интерактивное управление автодополнением (Esc, →, ↑/↓, Enter/Tab при выборе) ===
+// === END: [2026-12-13] Стрелки при пустом вводе / листании истории уходят в shell, а при введённом тексте работают с popup ===
                         match key {
                             Key::Enter => rcx.pending_input.push(b'\r'),
                             Key::Backspace => rcx.pending_input.push(0x7f),
@@ -1009,7 +1054,7 @@ fn render_single_pane(
             }
         });
 // === START: [2026-12-08] Фиксация времени последнего пользовательского ввода в активной панели ===
-        if !rcx.pending_input.is_empty() {
+        if !rcx.pending_input.is_empty() && text_edited_this_frame {
             rcx.autocomplete_ui.last_input_pane = Some((rcx.tab_idx, pane_idx));
             rcx.autocomplete_ui.last_input_at = Some(std::time::Instant::now());
         }
@@ -1237,7 +1282,10 @@ fn render_single_pane(
                             );
                             run_text.clear();
                         }
-                        if !text.is_empty() && text != " " {
+                        if !text.is_empty()
+                            && text != " "
+                            && !draw_special_terminal_glyph(&painter, text, x, y, char_w, line_h, fg)
+                        {
                             painter.text(
                                 Pos2::new(x, y + line_h * 0.05),
                                 egui::Align2::LEFT_TOP,
@@ -1431,6 +1479,7 @@ fn render_single_pane(
             .extract_active_prompt_input(rcx.notify_prompt_exclude)
         {
             let recently_typed = rcx.autocomplete_ui.last_input_pane == Some((rcx.tab_idx, pane_idx))
+                && !rcx.autocomplete_ui.history_browsing
                 && rcx
                     .autocomplete_ui
                     .last_input_at
@@ -1438,6 +1487,7 @@ fn render_single_pane(
             let not_dismissed = rcx.autocomplete_ui.dismissed_query.as_deref()
                 != Some(ap.typed_before_cursor.as_str());
             if not_dismissed
+                && !rcx.autocomplete_ui.history_browsing
                 && (rcx.autocomplete_ui.force_open
                     || (!ap.typed_before_cursor.trim().is_empty() && recently_typed))
             {
@@ -1472,11 +1522,11 @@ fn render_single_pane(
                         }
                     }
 
+// === START: [2026-12-13] Безопасное позиционирование popup без перекрытия курсора и кнопка удаления команды ===
                     if rcx.autocomplete_mode == AutocompleteMode::PopupAndGhost {
-                        let row_h = (line_h * 1.15).max(20.0);
-                        let footer_h = 18.0f32;
-                        let popup_h = (suggestions.len() as f32) * row_h + footer_h + 8.0;
-                        let popup_w = (term_rect.width() - 16.0).clamp(220.0, 520.0);
+                        let row_h = (line_h * 1.18).max(20.0);
+                        let chrome_h = 34.0f32;
+                        let popup_w = (term_rect.width() - 16.0).clamp(220.0, 540.0);
                         let cursor_x = term_rect.min.x + (ap.cursor_col as f32) * char_w;
                         let popup_x = cursor_x.clamp(
                             term_rect.min.x + 4.0,
@@ -1484,91 +1534,232 @@ fn render_single_pane(
                         );
                         let cursor_top_y = term_rect.min.y + (ap.cursor_row as f32) * line_h;
                         let cursor_bot_y = cursor_top_y + line_h;
-                        let open_above = cursor_bot_y + popup_h + 4.0 > term_rect.max.y
-                            && cursor_top_y - popup_h - 4.0 >= term_rect.min.y;
-                        let popup_y = if open_above {
-                            cursor_top_y - popup_h - 3.0
-                        } else {
-                            (cursor_bot_y + 3.0).min((term_rect.max.y - popup_h - 2.0).max(term_rect.min.y))
-                        };
-                        let popup_rect = Rect::from_min_size(
-                            Pos2::new(popup_x, popup_y),
-                            Vec2::new(popup_w, popup_h),
-                        );
+                        let avail_below = (term_rect.max.y - cursor_bot_y - 6.0).max(0.0);
+                        let avail_above = (cursor_top_y - term_rect.min.y - 6.0).max(0.0);
+                        let full_h = (suggestions.len() as f32) * row_h + chrome_h;
 
-                        egui::Area::new(Id::unique(("ac_popup", rcx.tab_idx, pane_idx)))
-                            .order(egui::Order::Foreground)
-                            .fixed_pos(popup_rect.min)
-                            .show(rcx.ctx, |ui| {
-                                egui::Frame::NONE
-                                    .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 245))
-                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(56, 189, 248)))
-                                    .corner_radius(5.0)
-                                    .inner_margin(4.0)
-                                    .show(ui, |ui| {
-                                        ui.set_width(popup_w - 8.0);
-                                        for (idx, item) in suggestions.iter().enumerate() {
-                                            let is_sel = sel_idx == Some(idx);
-                                            let row_bg = if is_sel {
-                                                Color32::from_rgb(30, 58, 138)
-                                            } else {
-                                                Color32::TRANSPARENT
-                                            };
-                                            let row_resp = egui::Frame::NONE
-                                                .fill(row_bg)
-                                                .corner_radius(3.0)
-                                                .inner_margin(egui::Margin::symmetric(6, 2))
-                                                .show(ui, |ui| {
-                                                    ui.horizontal(|ui| {
-                                                        ui.label(
-                                                            RichText::new(&item.command)
-                                                                .monospace()
-                                                                .size((rcx.font_size * 0.90).clamp(11.0, 15.0))
-                                                                .color(if is_sel {
-                                                                    Color32::WHITE
-                                                                } else {
-                                                                    Color32::from_rgb(226, 232, 240)
-                                                                }),
-                                                        );
-                                                        ui.with_layout(
-                                                            egui::Layout::right_to_left(egui::Align::Center),
-                                                            |ui| {
-                                                                ui.label(
-                                                                    RichText::new(item.source.badge())
-                                                                        .small()
-                                                                        .color(Color32::from_rgb(100, 116, 139)),
+                        let open_above = if avail_below >= full_h {
+                            false
+                        } else if avail_above >= full_h {
+                            true
+                        } else {
+                            avail_above > avail_below
+                        };
+                        let avail_h = if open_above { avail_above } else { avail_below };
+                        let max_visible = (((avail_h - chrome_h) / row_h).floor() as isize)
+                            .clamp(0, suggestions.len() as isize) as usize;
+
+                        if max_visible > 0 {
+                            let visible_suggestions = &suggestions[..max_visible];
+                            let (pivot, anchor_pos) = if open_above {
+                                (egui::Align2::LEFT_BOTTOM, Pos2::new(popup_x, cursor_top_y - 4.0))
+                            } else {
+                                (egui::Align2::LEFT_TOP, Pos2::new(popup_x, cursor_bot_y + 4.0))
+                            };
+
+                            egui::Area::new(Id::unique(("ac_popup", rcx.tab_idx, pane_idx)))
+                                .order(egui::Order::Foreground)
+                                .pivot(pivot)
+                                .fixed_pos(anchor_pos)
+                                .show(rcx.ctx, |ui| {
+                                    egui::Frame::NONE
+                                        .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 245))
+                                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(56, 189, 248)))
+                                        .corner_radius(5.0)
+                                        .inner_margin(4.0)
+                                        .show(ui, |ui| {
+                                            ui.set_width(popup_w - 8.0);
+                                            for (idx, item) in visible_suggestions.iter().enumerate() {
+                                                let is_sel = sel_idx == Some(idx);
+                                                let row_bg = if is_sel {
+                                                    Color32::from_rgb(30, 58, 138)
+                                                } else {
+                                                    Color32::TRANSPARENT
+                                                };
+                                                egui::Frame::NONE
+                                                    .fill(row_bg)
+                                                    .corner_radius(3.0)
+                                                    .inner_margin(egui::Margin::symmetric(6, 2))
+                                                    .show(ui, |ui| {
+                                                        ui.horizontal(|ui| {
+                                                            let cmd_resp = ui.add(
+                                                                egui::Label::new(
+                                                                    RichText::new(&item.command)
+                                                                        .monospace()
+                                                                        .size((rcx.font_size * 0.90).clamp(11.0, 15.0))
+                                                                        .color(if is_sel {
+                                                                            Color32::WHITE
+                                                                        } else {
+                                                                            Color32::from_rgb(226, 232, 240)
+                                                                        }),
+                                                                )
+                                                                .sense(Sense::click()),
+                                                            );
+                                                            if cmd_resp.clicked() {
+                                                                let bytes = crate::autocomplete::build_completion_input_bytes(
+                                                                    &ap.typed_before_cursor,
+                                                                    &item.command,
                                                                 );
-                                                            },
-                                                        );
+                                                                rcx.pending_input.extend_from_slice(&bytes);
+                                                                rcx.autocomplete_ui.force_open = false;
+                                                                rcx.autocomplete_ui.selected_idx = None;
+                                                            }
+                                                            ui.with_layout(
+                                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                                |ui| {
+                                                                    if ui
+                                                                        .add(
+                                                                            egui::Button::new(
+                                                                                RichText::new("✕")
+                                                                                    .small()
+                                                                                    .color(Color32::from_rgb(148, 163, 184)),
+                                                                            )
+                                                                            .frame(false),
+                                                                        )
+                                                                        .on_hover_text("Удалить команду из подсказок")
+                                                                        .clicked()
+                                                                    {
+                                                                        crate::autocomplete::remove_suggested_command(&item.command);
+                                                                        rcx.autocomplete_ui.selected_idx = None;
+                                                                    }
+                                                                    ui.label(
+                                                                        RichText::new(item.source.badge())
+                                                                            .small()
+                                                                            .color(Color32::from_rgb(100, 116, 139)),
+                                                                    );
+                                                                },
+                                                            );
+                                                        });
                                                     });
-                                                })
-                                                .response
-                                                .interact(Sense::click());
-                                            if row_resp.clicked() {
-                                                let bytes = crate::autocomplete::build_completion_input_bytes(
-                                                    &ap.typed_before_cursor,
-                                                    &item.command,
-                                                );
-                                                rcx.pending_input.extend_from_slice(&bytes);
-                                                rcx.autocomplete_ui.force_open = false;
-                                                rcx.autocomplete_ui.selected_idx = None;
                                             }
-                                        }
-                                        ui.separator();
-                                        ui.label(
-                                            RichText::new("→ подставить  ·  ↑↓ выбор  ·  Esc скрыть")
-                                                .small()
-                                                .color(Color32::from_rgb(148, 163, 184)),
-                                        );
-                                    });
-                            });
+                                            ui.separator();
+                                            ui.label(
+                                                RichText::new("→ подставить  ·  ↑↓ выбор  ·  ✕ удалить  ·  Esc скрыть")
+                                                    .small()
+                                                    .color(Color32::from_rgb(148, 163, 184)),
+                                            );
+                                        });
+                                });
+                        }
                     }
+// === END: [2026-12-13] Безопасное позиционирование popup без перекрытия курсора и кнопка удаления команды ===
                 }
             }
         }
     }
 // === END: [2026-12-08] Отрисовка inline Ghost-подсказки и интерактивного меню автодополнения ===
 }
+
+// === START: [2026-12-13] Векторная отрисовка символов Braille (U+2800..U+28FF) и Block Elements (U+2580..U+259F) ===
+fn draw_special_terminal_glyph(
+    painter: &egui::Painter,
+    text: &str,
+    x: f32,
+    y: f32,
+    char_w: f32,
+    line_h: f32,
+    fg: Color32,
+) -> bool {
+    let mut chars = text.chars();
+    let Some(ch) = chars.next() else {
+        return false;
+    };
+    if chars.next().is_some() {
+        return false;
+    }
+
+    let cp = ch as u32;
+    if (0x2800..=0x28FF).contains(&cp) {
+        let bits = cp - 0x2800;
+        const DOT_BITS: [(u32, usize, usize); 8] = [
+            (0x01, 0, 0),
+            (0x02, 0, 1),
+            (0x04, 0, 2),
+            (0x40, 0, 3),
+            (0x08, 1, 0),
+            (0x10, 1, 1),
+            (0x20, 1, 2),
+            (0x80, 1, 3),
+        ];
+        let x0 = x + char_w * 0.30;
+        let x1 = x + char_w * 0.70;
+        let top = y + line_h * 0.16;
+        let step_y = (line_h * 0.68) / 3.0;
+        let radius = (char_w * 0.14).min(line_h * 0.075).max(1.0);
+        for (mask, col_i, row_i) in DOT_BITS {
+            if bits & mask != 0 {
+                let cx = if col_i == 0 { x0 } else { x1 };
+                let cy = top + (row_i as f32) * step_y;
+                painter.circle_filled(Pos2::new(cx, cy), radius, fg);
+            }
+        }
+        return true;
+    }
+
+    if (0x2580..=0x259F).contains(&cp) {
+        let cell_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(char_w, line_h));
+        let draw_rect = match cp {
+            0x2580 => Some(Rect::from_min_max(
+                Pos2::new(x, y),
+                Pos2::new(x + char_w, y + line_h * 0.5),
+            )),
+            0x2581..=0x2588 => {
+                let frac = ((cp - 0x2580) as f32) / 8.0;
+                Some(Rect::from_min_max(
+                    Pos2::new(x, y + line_h * (1.0 - frac)),
+                    Pos2::new(x + char_w, y + line_h),
+                ))
+            }
+            0x2589..=0x258F => {
+                let frac = ((0x2590 - cp) as f32) / 8.0;
+                Some(Rect::from_min_max(
+                    Pos2::new(x, y),
+                    Pos2::new(x + char_w * frac, y + line_h),
+                ))
+            }
+            0x2590 => Some(Rect::from_min_max(
+                Pos2::new(x + char_w * 0.5, y),
+                Pos2::new(x + char_w, y + line_h),
+            )),
+            0x2591 => {
+                let c = Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), (fg.a() / 4).max(40));
+                painter.rect_filled(cell_rect, 0.0, c);
+                return true;
+            }
+            0x2592 => {
+                let c = Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), (fg.a() / 2).max(80));
+                painter.rect_filled(cell_rect, 0.0, c);
+                return true;
+            }
+            0x2593 => {
+                let c = Color32::from_rgba_unmultiplied(
+                    fg.r(),
+                    fg.g(),
+                    fg.b(),
+                    ((fg.a() as u16 * 3) / 4) as u8,
+                );
+                painter.rect_filled(cell_rect, 0.0, c);
+                return true;
+            }
+            0x2594 => Some(Rect::from_min_max(
+                Pos2::new(x, y),
+                Pos2::new(x + char_w, y + line_h / 8.0),
+            )),
+            0x2595 => Some(Rect::from_min_max(
+                Pos2::new(x + char_w * (7.0 / 8.0), y),
+                Pos2::new(x + char_w, y + line_h),
+            )),
+            _ => None,
+        };
+        if let Some(r) = draw_rect {
+            painter.rect_filled(r, 0.0, fg);
+            return true;
+        }
+    }
+
+    false
+}
+// === END: [2026-12-13] Векторная отрисовка символов Braille (U+2800..U+28FF) и Block Elements (U+2580..U+259F) ===
 
 // === START: [2026-12-04] Unit-тест адаптивного ускорения тач-скролла ===
 #[cfg(test)]
