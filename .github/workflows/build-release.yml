@@ -13,7 +13,25 @@ permissions:
   contents: write
 
 jobs:
+# === START: [2026-12-14] Быстрая проверка test + clippy на main и тяжёлая сборка релиза только по тегам v* / workflow_dispatch ===
+  check:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config cmake \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libssl-dev libgtk-3-dev libusb-1.0-0-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo test
+      - run: cargo clippy --all-targets -- -D warnings
+
   linux-deb:
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -35,6 +53,7 @@ jobs:
             target/dist/*.tar.gz
 
   linux-rpm:
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-22.04
     container: almalinux:9
     steps:
@@ -56,6 +75,7 @@ jobs:
           path: target/dist/*.rpm
 
   windows-x64:
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -80,6 +100,7 @@ jobs:
             target/dist/Remote-Shell-windows-x86_64.zip
 
   macos-arm64:
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -95,6 +116,7 @@ jobs:
           path: target/dist/Remote-Shell-macos-arm64.zip
 
   android-arm64:
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -134,4 +156,5 @@ jobs:
         with:
           files: dist/*
           generate_release_notes: true
+# === END: [2026-12-14] Быстрая проверка test + clippy на main и тяжёлая сборка релиза только по тегам v* / workflow_dispatch ===
 # === END: [2026-12-09] CI/CD сборка и релиз Remote Shell (Windows, Linux DEB/RPM/tar.gz, macOS, Android) ===
