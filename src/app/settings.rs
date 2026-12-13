@@ -50,7 +50,7 @@ impl SshApp {
                 });
             }
             if let Some(rel) = &self.update_release_info {
-                if rel.tag_name.trim_start_matches('v') == env!("CARGO_PKG_VERSION") {
+                if !crate::sync::is_newer_version(&rel.tag_name, env!("CARGO_PKG_VERSION")) {
                     ui.label(
                         RichText::new("✓ Актуальная версия")
                             .small()

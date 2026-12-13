@@ -1397,6 +1397,36 @@ pub struct ReleaseInfo {
     pub assets: Vec<ReleaseAsset>,
 }
 
+// === START: [2026-12-14] Семантическое сравнение версий (исключение предложения даунгрейда) ===
+fn parse_semver_tuple(s: &str) -> Option<(u32, u32, u32)> {
+    let clean = s
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .split(['-', '+'])
+        .next()?
+        .trim();
+    let mut parts = clean.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u32>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u32>().ok()?;
+    Some((major, minor, patch))
+}
+
+pub fn is_newer_version(remote_tag: &str, current_version: &str) -> bool {
+    match (
+        parse_semver_tuple(remote_tag),
+        parse_semver_tuple(current_version),
+    ) {
+        (Some(rem), Some(cur)) => rem > cur,
+        _ => {
+            let r = remote_tag.trim().trim_start_matches(['v', 'V']);
+            let c = current_version.trim().trim_start_matches(['v', 'V']);
+            !r.is_empty() && r != c
+        }
+    }
+}
+// === END: [2026-12-14] Семантическое сравнение версий (исключение предложения даунгрейда) ===
+
 #[derive(Debug, Clone)]
 pub enum SelfUpdateOutcome {
     RestartRequired,
@@ -1885,5 +1915,16 @@ mod tests {
         assert!(plan2.needs_write_back());
     }
     // === END: [2026-12-09] Юнит-тесты 4-уровневой защиты авто-синхронизации ===
+
+// === START: [2026-12-14] Юнит-тест семантического сравнения версий ===
+    #[test]
+    fn version_comparison_prevents_downgrade() {
+        assert!(!is_newer_version("v0.2.2", "0.2.3"));
+        assert!(!is_newer_version("v0.2.3", "0.2.3"));
+        assert!(is_newer_version("v0.2.4", "0.2.3"));
+        assert!(is_newer_version("v0.3.0", "0.2.9"));
+        assert!(is_newer_version("v1.0.0", "0.9.9"));
+    }
+// === END: [2026-12-14] Юнит-тест семантического сравнения версий ===
 }
 // === END: [2026-12-08] Сквозная синхронизация настроек (PBKDF2-HMAC-SHA256 + AES-256-GCM, SFTP, Облака/Шары/SAF, Diff & Merge) ===
