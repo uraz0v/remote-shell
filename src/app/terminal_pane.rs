@@ -1610,100 +1610,123 @@ fn render_single_pane(
                                         .stroke(Stroke::new(1.0_f32, Color32::from_rgb(56, 189, 248)))
                                         .corner_radius(5.0)
                                         .inner_margin(4.0)
+// === START: [2026-12-14] Фиксированная геометрия строк popup автодополнения без растягивания по высоте ===
                                         .show(ui, |ui| {
                                             let inner_w = (popup_w - 8.0).max(120.0);
                                             ui.set_width(inner_w);
                                             ui.set_max_width(inner_w);
+                                            let cmd_font = FontId::monospace((rcx.font_size * 0.90).clamp(11.0, 15.0));
+                                            let badge_font = FontId::proportional(11.0);
                                             for (idx, item) in visible_suggestions.iter().enumerate() {
                                                 let is_sel = sel_idx == Some(idx);
+                                                let (row_rect, _) = ui.allocate_exact_size(
+                                                    Vec2::new(inner_w, row_h),
+                                                    Sense::hover(),
+                                                );
+                                                let del_rect = Rect::from_center_size(
+                                                    Pos2::new(row_rect.max.x - 13.0, row_rect.center().y),
+                                                    Vec2::splat(18.0),
+                                                );
+                                                let del_resp = ui.interact(
+                                                    del_rect,
+                                                    Id::unique(("ac_del", rcx.tab_idx, pane_idx, idx)),
+                                                    Sense::click(),
+                                                );
+                                                let badge_galley = ui.painter().layout_no_wrap(
+                                                    item.source.badge(),
+                                                    badge_font.clone(),
+                                                    Color32::from_rgb(100, 116, 139),
+                                                );
+                                                let badge_w = badge_galley.size().x;
+                                                let badge_x = (del_rect.min.x - 6.0 - badge_w)
+                                                    .max(row_rect.min.x + 40.0);
+                                                let cmd_hit_rect = Rect::from_min_max(
+                                                    row_rect.min,
+                                                    Pos2::new(del_rect.min.x - 2.0, row_rect.max.y),
+                                                );
+                                                let cmd_resp = ui.interact(
+                                                    cmd_hit_rect,
+                                                    Id::unique(("ac_cmd", rcx.tab_idx, pane_idx, idx)),
+                                                    Sense::click(),
+                                                );
                                                 let row_bg = if is_sel {
                                                     Color32::from_rgb(30, 58, 138)
+                                                } else if cmd_resp.hovered() {
+                                                    Color32::from_rgba_unmultiplied(51, 65, 85, 160)
                                                 } else {
                                                     Color32::TRANSPARENT
                                                 };
-                                                egui::Frame::NONE
-                                                    .fill(row_bg)
-                                                    .corner_radius(3.0)
-                                                    .inner_margin(egui::Margin::symmetric(6, 2))
-                                                    .show(ui, |ui| {
-                                                        let row_w = (inner_w - 12.0).max(100.0);
-                                                        ui.set_width(row_w);
-                                                        ui.with_layout(
-                                                            egui::Layout::right_to_left(egui::Align::Center),
-                                                            |ui| {
-                                                                let (del_rect, del_resp) = ui.allocate_exact_size(
-                                                                    Vec2::splat(18.0),
-                                                                    Sense::click(),
-                                                                );
-                                                                if ui.is_rect_visible(del_rect) {
-                                                                    if del_resp.hovered() {
-                                                                        ui.painter().rect_filled(
-                                                                            del_rect,
-                                                                            3.0,
-                                                                            Color32::from_rgba_unmultiplied(239, 68, 68, 60),
-                                                                        );
-                                                                    }
-                                                                    let x_col = if del_resp.hovered() {
-                                                                        Color32::from_rgb(248, 113, 113)
-                                                                    } else {
-                                                                        Color32::from_rgb(148, 163, 184)
-                                                                    };
-                                                                    ui.painter().text(
-                                                                        del_rect.center(),
-                                                                        egui::Align2::CENTER_CENTER,
-                                                                        "✕",
-                                                                        FontId::proportional(11.0),
-                                                                        x_col,
-                                                                    );
-                                                                }
-                                                                if del_resp
-                                                                    .on_hover_text(format!("Удалить команду ({del_hotkey})"))
-                                                                    .clicked()
-                                                                {
-                                                                    crate::autocomplete::remove_suggested_command(&item.command);
-                                                                    rcx.autocomplete_ui.selected_idx = None;
-                                                                }
+                                                ui.painter().rect_filled(row_rect, 3.0, row_bg);
 
-                                                                ui.add_space(4.0);
-                                                                ui.label(
-                                                                    RichText::new(item.source.badge())
-                                                                        .small()
-                                                                        .color(Color32::from_rgb(100, 116, 139)),
-                                                                );
-                                                                ui.add_space(6.0);
+                                                let cmd_color = if is_sel {
+                                                    Color32::WHITE
+                                                } else {
+                                                    Color32::from_rgb(226, 232, 240)
+                                                };
+                                                let cmd_galley = ui.painter().layout_no_wrap(
+                                                    item.command.clone(),
+                                                    cmd_font.clone(),
+                                                    cmd_color,
+                                                );
+                                                let text_clip_rect = Rect::from_min_max(
+                                                    Pos2::new(row_rect.min.x + 6.0, row_rect.min.y),
+                                                    Pos2::new(
+                                                        (badge_x - 6.0).max(row_rect.min.x + 24.0),
+                                                        row_rect.max.y,
+                                                    ),
+                                                );
+                                                ui.painter().with_clip_rect(text_clip_rect).galley(
+                                                    Pos2::new(
+                                                        row_rect.min.x + 6.0,
+                                                        row_rect.center().y - cmd_galley.size().y * 0.5,
+                                                    ),
+                                                    cmd_galley,
+                                                    cmd_color,
+                                                );
+                                                ui.painter().galley(
+                                                    Pos2::new(
+                                                        badge_x,
+                                                        row_rect.center().y - badge_galley.size().y * 0.5,
+                                                    ),
+                                                    badge_galley,
+                                                    Color32::from_rgb(100, 116, 139),
+                                                );
 
-                                                                ui.with_layout(
-                                                                    egui::Layout::left_to_right(egui::Align::Center),
-                                                                    |ui| {
-                                                                        ui.set_max_width(ui.available_width().max(20.0));
-                                                                        let cmd_resp = ui.add(
-                                                                            egui::Label::new(
-                                                                                RichText::new(&item.command)
-                                                                                    .monospace()
-                                                                                    .size((rcx.font_size * 0.90).clamp(11.0, 15.0))
-                                                                                    .color(if is_sel {
-                                                                                        Color32::WHITE
-                                                                                    } else {
-                                                                                        Color32::from_rgb(226, 232, 240)
-                                                                                    }),
-                                                                            )
-                                                                            .truncate()
-                                                                            .sense(Sense::click()),
-                                                                        );
-                                                                        if cmd_resp.clicked() {
-                                                                            let bytes = crate::autocomplete::build_completion_input_bytes(
-                                                                                &ap.typed_before_cursor,
-                                                                                &item.command,
-                                                                            );
-                                                                            rcx.pending_input.extend_from_slice(&bytes);
-                                                                            rcx.autocomplete_ui.force_open = false;
-                                                                            rcx.autocomplete_ui.selected_idx = None;
-                                                                        }
-                                                                    },
-                                                                );
-                                                            },
-                                                        );
-                                                    });
+                                                if del_resp.hovered() {
+                                                    ui.painter().rect_filled(
+                                                        del_rect,
+                                                        3.0,
+                                                        Color32::from_rgba_unmultiplied(239, 68, 68, 70),
+                                                    );
+                                                }
+                                                let x_col = if del_resp.hovered() {
+                                                    Color32::from_rgb(248, 113, 113)
+                                                } else {
+                                                    Color32::from_rgb(148, 163, 184)
+                                                };
+                                                ui.painter().text(
+                                                    del_rect.center(),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    "✕",
+                                                    FontId::proportional(11.0),
+                                                    x_col,
+                                                );
+
+                                                if del_resp
+                                                    .on_hover_text(format!("Удалить команду ({del_hotkey})"))
+                                                    .clicked()
+                                                {
+                                                    crate::autocomplete::remove_suggested_command(&item.command);
+                                                    rcx.autocomplete_ui.selected_idx = None;
+                                                } else if cmd_resp.clicked() {
+                                                    let bytes = crate::autocomplete::build_completion_input_bytes(
+                                                        &ap.typed_before_cursor,
+                                                        &item.command,
+                                                    );
+                                                    rcx.pending_input.extend_from_slice(&bytes);
+                                                    rcx.autocomplete_ui.force_open = false;
+                                                    rcx.autocomplete_ui.selected_idx = None;
+                                                }
                                             }
                                             ui.separator();
                                             ui.add(
@@ -1717,6 +1740,7 @@ fn render_single_pane(
                                                 .truncate(),
                                             );
                                         });
+// === END: [2026-12-14] Фиксированная геометрия строк popup автодополнения без растягивания по высоте ===
                                 });
                         }
                     }

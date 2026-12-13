@@ -1632,20 +1632,23 @@ pub fn install_github_release(info: &ReleaseInfo) -> Result<SelfUpdateOutcome, S
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| std::path::PathBuf::from("/Applications/Remote Shell.app"));
 
+// === START: [2026-12-14] Надёжная замена .app через ditto, снятие xattr и запуск на том же значке Dock ===
         let pid = std::process::id();
         let script = format!(
             "while kill -0 {pid} 2>/dev/null; do sleep 0.2; done; \
              rm -rf \"{bak}\" && \
              (if [ -e \"{dst}\" ]; then mv \"{dst}\" \"{bak}\"; fi) && \
-             mv \"{src}\" \"{dst}\" && \
+             ditto \"{src}\" \"{dst}\" && \
+             xattr -cr \"{dst}\" && \
              rm -rf \"{bak}\" \"{tmp}\" && \
-             open -n \"{dst}\"",
+             open \"{dst}\"",
             pid = pid,
             src = new_app.display(),
             dst = target_app.display(),
             bak = format!("{}.old", target_app.display()),
             tmp = tmp_root.display(),
         );
+// === END: [2026-12-14] Надёжная замена .app через ditto, снятие xattr и запуск на том же значке Dock ===
         std::process::Command::new("sh")
             .args(["-c", &script])
             .spawn()

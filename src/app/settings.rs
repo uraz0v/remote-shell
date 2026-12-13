@@ -20,6 +20,101 @@ use crate::terminal::set_global_scrollback;
 use eframe::egui::{self, Color32, RichText, Vec2};
 
 impl SshApp {
+// === START: [2026-12-14] Компактная панель проверки и установки обновлений в шапке Настроек ===
+    fn render_update_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!("Версия: v{}", env!("CARGO_PKG_VERSION")))
+                    .small()
+                    .color(Color32::from_rgb(148, 163, 184)),
+            );
+            if ui
+                .add_enabled(
+                    !self.sync_busy,
+                    egui::Button::new("🔍 Проверить обновления (GitHub)").small(),
+                )
+                .clicked()
+            {
+                let repo = self.profile_store.sync_config.github_repo.clone();
+                let egui_ctx = self.egui_ctx.clone();
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.sync_busy = true;
+                self.sync_rx = Some(rx);
+                std::thread::spawn(move || {
+                    let ev = match crate::sync::check_github_latest_release(&repo) {
+                        Ok(info) => super::SyncBgEvent::ReleaseChecked(info),
+                        Err(e) => super::SyncBgEvent::Error(e),
+                    };
+                    let _ = tx.send(ev);
+                    egui_ctx.request_repaint();
+                });
+            }
+            if let Some(rel) = &self.update_release_info {
+                if rel.tag_name.trim_start_matches('v') == env!("CARGO_PKG_VERSION") {
+                    ui.label(
+                        RichText::new("✓ Актуальная версия")
+                            .small()
+                            .color(Color32::from_rgb(74, 222, 128)),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(format!("⬆ Доступен релиз {}", rel.tag_name))
+                            .small()
+                            .color(Color32::from_rgb(250, 204, 21)),
+                    );
+                    if !rel.assets.is_empty()
+                        && ui
+                            .add_enabled(
+                                !self.sync_busy,
+                                egui::Button::new("⬇ Обновить и перезапустить").small(),
+                            )
+                            .on_hover_text(
+                                "Скачать релиз с GitHub и обновить текущее приложение на месте",
+                            )
+                            .clicked()
+                    {
+                        let rel_clone = rel.clone();
+                        let egui_ctx = self.egui_ctx.clone();
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        self.sync_busy = true;
+                        self.sync_status = Some((
+                            "⏳ Загрузка и установка обновления...".to_string(),
+                            false,
+                        ));
+                        self.sync_rx = Some(rx);
+                        std::thread::spawn(move || {
+                            let ev = match crate::sync::install_github_release(&rel_clone) {
+                                Ok(out) => super::SyncBgEvent::UpdateFinished(out),
+                                Err(e) => super::SyncBgEvent::Error(e),
+                            };
+                            let _ = tx.send(ev);
+                            egui_ctx.request_repaint();
+                        });
+                    }
+                    if !rel.html_url.is_empty() {
+                        ui.hyperlink_to("GitHub", &rel.html_url);
+                    }
+                }
+            }
+            if self.settings_tab != SettingsTab::Sync {
+                if self.sync_busy {
+                    ui.label(
+                        RichText::new("⏳ Обновление...")
+                            .small()
+                            .color(Color32::from_rgb(56, 189, 248)),
+                    );
+                } else if let Some((msg, is_err)) = &self.sync_status {
+                    ui.label(RichText::new(msg).small().color(if *is_err {
+                        Color32::from_rgb(248, 113, 113)
+                    } else {
+                        Color32::from_rgb(74, 222, 128)
+                    }));
+                }
+            }
+        });
+    }
+// === END: [2026-12-14] Компактная панель проверки и установки обновлений в шапке Настроек ===
+
     pub(super) fn open_profile_editor(&mut self, profile: Profile) {
         self.editing_port_str = profile.port.to_string();
         self.editing_delay_str = profile.paste_line_delay_ms.to_string();
@@ -142,6 +237,10 @@ impl SshApp {
                     }
                 });
                 ui.separator();
+// === START: [2026-12-14] Панель проверки и установки обновлений в шапке окна Настроек ===
+                self.render_update_bar(ui);
+                ui.separator();
+// === END: [2026-12-14] Панель проверки и установки обновлений в шапке окна Настроек ===
 
                 match self.settings_tab {
                     SettingsTab::Appearance => {
@@ -1602,70 +1701,7 @@ impl SshApp {
                                     );
                                 }
                                 ui.add_space(4.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(RichText::new(format!("Версия: v{}", env!("CARGO_PKG_VERSION"))).small());
-                                    if ui
-                                        .add_enabled(!self.sync_busy, egui::Button::new("🔍 Проверить обновления (GitHub)").small())
-                                        .clicked()
-                                    {
-                                        let repo = self.profile_store.sync_config.github_repo.clone();
-                                        let egui_ctx = self.egui_ctx.clone();
-                                        let (tx, rx) = std::sync::mpsc::channel();
-                                        self.sync_busy = true;
-                                        self.sync_rx = Some(rx);
-                                        std::thread::spawn(move || {
-                                            let ev = match crate::sync::check_github_latest_release(&repo) {
-                                                Ok(info) => super::SyncBgEvent::ReleaseChecked(info),
-                                                Err(e) => super::SyncBgEvent::Error(e),
-                                            };
-                                            let _ = tx.send(ev);
-                                            egui_ctx.request_repaint();
-                                        });
-                                    }
-                                    if let Some(rel) = &self.update_release_info {
-                                        if rel.tag_name.trim_start_matches('v') == env!("CARGO_PKG_VERSION") {
-                                            ui.label(
-                                                RichText::new("✓ Актуальная версия")
-                                                    .small()
-                                                    .color(Color32::from_rgb(74, 222, 128)),
-                                            );
-                                        } else {
-                                            ui.label(
-                                                RichText::new(format!("⬆ Доступен релиз {}", rel.tag_name))
-                                                    .small()
-                                                    .color(Color32::from_rgb(250, 204, 21)),
-                                            );
-                                            if !rel.assets.is_empty()
-                                                && ui
-                                                    .add_enabled(
-                                                        !self.sync_busy,
-                                                        egui::Button::new("⬇ Обновить и перезапустить").small(),
-                                                    )
-                                                    .on_hover_text("Скачать релиз с GitHub и обновить текущее приложение на месте")
-                                                    .clicked()
-                                            {
-                                                let rel_clone = rel.clone();
-                                                let egui_ctx = self.egui_ctx.clone();
-                                                let (tx, rx) = std::sync::mpsc::channel();
-                                                self.sync_busy = true;
-                                                self.sync_status = Some(("⏳ Загрузка и установка обновления...".to_string(), false));
-                                                self.sync_rx = Some(rx);
-                                                std::thread::spawn(move || {
-                                                    let ev = match crate::sync::install_github_release(&rel_clone) {
-                                                        Ok(out) => super::SyncBgEvent::UpdateFinished(out),
-                                                        Err(e) => super::SyncBgEvent::Error(e),
-                                                    };
-                                                    let _ = tx.send(ev);
-                                                    egui_ctx.request_repaint();
-                                                });
-                                            }
-                                            if !rel.html_url.is_empty() {
-                                                ui.hyperlink_to("GitHub", &rel.html_url);
-                                            }
-                                        }
-                                    }
-                                });
-                                // === END: [2026-12-09] Авто-синхронизация и проверка обновлений GitHub Releases ===
+                                // Панель обновлений перенесена в шапку окна Настроек (render_update_bar)
 
                                 if self.sync_busy {
                                     ui.label(RichText::new("⏳ Выполняется синхронизация...").color(Color32::from_rgb(56, 189, 248)));

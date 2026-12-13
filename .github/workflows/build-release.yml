@@ -106,14 +106,16 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test
-      - run: chmod +x scripts/bundle_macos.sh && ./scripts/bundle_macos.sh
+      - run: chmod +x scripts/bundle_macos.sh scripts/package_macos_pkg.sh && ./scripts/bundle_macos.sh && ./scripts/package_macos_pkg.sh
       - run: |
           mkdir -p target/dist
           ditto -c -k --sequesterRsrc --keepParent "target/release/Remote Shell.app" target/dist/Remote-Shell-macos-arm64.zip
       - uses: actions/upload-artifact@v4
         with:
           name: macos-arm64
-          path: target/dist/Remote-Shell-macos-arm64.zip
+          path: |
+            target/dist/Remote-Shell-macos-arm64.zip
+            target/dist/Remote-Shell-macos-arm64.pkg
 
   android-arm64:
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
