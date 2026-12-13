@@ -1,5 +1,8 @@
 // === START: [2026-12-08] Сквозная синхронизация настроек (PBKDF2-HMAC-SHA256 + AES-256-GCM, SFTP, Облака/Шары/SAF, Diff & Merge) ===
-use crate::autocomplete::{count_new_sync_entries, export_all_entries, merge_sync_entries, CommandHistoryEntry};
+use crate::autocomplete::{
+    count_new_deleted_commands, count_new_sync_entries, export_all_entries,
+    export_deleted_commands, merge_sync_deleted_commands, merge_sync_entries, CommandHistoryEntry,
+};
 use crate::profile::{
     app_data_dir, load_all_vault_entries, merge_vault_entries, ssh_keys_dir, AutocompleteMode,
     DefaultSshKeyMode, HighlightSettings, Profile, ProfileStore, SavedCredential, TerminalTheme,
@@ -172,6 +175,10 @@ pub struct SyncBundle {
     pub vault_entries: HashMap<String, String>,
     pub ssh_keys: Vec<SyncedSshKey>,
     pub command_history: Vec<CommandHistoryEntry>,
+// === START: [2026-12-14] Синхронизация списка удалённых команд автодополнения ===
+    #[serde(default)]
+    pub deleted_commands: Vec<String>,
+// === END: [2026-12-14] Синхронизация списка удалённых команд автодополнения ===
 }
 
 // === Криптография: PBKDF2-HMAC-SHA256 + AES-256-GCM ===
@@ -377,6 +384,7 @@ pub fn build_local_bundle(store: &ProfileStore, include_secrets: bool) -> SyncBu
         vault_entries,
         ssh_keys,
         command_history: export_all_entries(),
+        deleted_commands: export_deleted_commands(),
     }
 }
 
@@ -470,11 +478,16 @@ impl SyncMergePlan {
             }
             ProfileDiffKind::NewRemote => d.action != ProfileMergeAction::TakeRemote,
         });
+        let local_deleted = export_deleted_commands();
+        let has_new_local_deleted = local_deleted
+            .iter()
+            .any(|c| !self.remote_bundle.deleted_commands.contains(c));
         has_local_profiles
             || self.new_credentials.iter().any(|(_, take)| !*take)
             || self.vault_diffs.iter().any(|v| !v.take_remote)
             || self.key_diffs.iter().any(|k| !k.take_remote)
             || self.setting_diffs.iter().any(|s| !s.take_remote)
+            || has_new_local_deleted
     }
     // === END: [2026-12-09] Определение необходимости обратной записи после слияния ===
 }
@@ -824,6 +837,10 @@ pub fn apply_merge_plan(store: &mut ProfileStore, plan: &SyncMergePlan) {
             }
             _ => {}
         }
+    }
+
+    if count_new_deleted_commands(&plan.remote_bundle.deleted_commands) > 0 {
+        merge_sync_deleted_commands(&plan.remote_bundle.deleted_commands);
     }
 
     if plan.merge_commands && plan.new_commands_count > 0 {

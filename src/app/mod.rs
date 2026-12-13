@@ -1748,6 +1748,7 @@ impl eframe::App for SshApp {
         let mut dup_ssh_after: Option<(Profile, bool)> = None;
         let mut save_rdp_stretch_after: Option<(String, bool)> = None;
         let mut save_rdp_quality_after: Option<(String, RdpQuality)> = None;
+        let mut sync_dirty_after = false;
 
         let total_tabs = self.tabs.len();
         if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
@@ -1810,6 +1811,7 @@ impl eframe::App for SshApp {
                     rdp_pressed_keys: &mut self.rdp_pressed_keys,
                     touch_scroll_accum_y: &mut self.touch_scroll_accum_y,
                     touch_scroll_vel_y: &mut self.touch_scroll_vel_y,
+                    sync_dirty_req: &mut sync_dirty_after,
                 };
 
                 render_split_node(
@@ -1913,6 +1915,10 @@ impl eframe::App for SshApp {
             self.close_current_tab();
         } else if save_tabs_after {
             self.save_tabs_state();
+        }
+        if sync_dirty_after {
+            self.save_tabs_state();
+            self.mark_sync_dirty();
         }
         if let Some(horiz) = split_local_after {
             self.split_active_with_local(horiz);

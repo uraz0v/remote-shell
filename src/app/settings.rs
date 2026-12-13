@@ -447,22 +447,36 @@ impl SshApp {
 
 // === START: [2026-12-08] Выбор режима интерактивного автодополнения команд ===
                                 ui.label("Автодополнение команд:");
-                                egui::ComboBox::from_id_salt("autocomplete_mode_combo")
-                                    .selected_text(self.profile_store.autocomplete_mode.label())
-                                    .show_ui(ui, |ui| {
-                                        for &mode in AutocompleteMode::all() {
-                                            if ui
-                                                .selectable_label(
-                                                    self.profile_store.autocomplete_mode == mode,
-                                                    mode.label(),
-                                                )
-                                                .clicked()
-                                            {
-                                                self.profile_store.autocomplete_mode = mode;
-                                                save_now = true;
+                                ui.horizontal_wrapped(|ui| {
+                                    egui::ComboBox::from_id_salt("autocomplete_mode_combo")
+                                        .selected_text(self.profile_store.autocomplete_mode.label())
+                                        .show_ui(ui, |ui| {
+                                            for &mode in AutocompleteMode::all() {
+                                                if ui
+                                                    .selectable_label(
+                                                        self.profile_store.autocomplete_mode == mode,
+                                                        mode.label(),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.profile_store.autocomplete_mode = mode;
+                                                    save_now = true;
+                                                }
                                             }
-                                        }
-                                    });
+                                        });
+                                    let hidden_n = crate::autocomplete::deleted_commands_count();
+                                    if hidden_n > 0
+                                        && ui
+                                            .small_button(format!("Сбросить удалённые ({hidden_n})"))
+                                            .on_hover_text(
+                                                "Разрешить ранее удалённым командам снова появляться в подсказках",
+                                            )
+                                            .clicked()
+                                        && crate::autocomplete::clear_deleted_commands()
+                                    {
+                                        self.mark_sync_dirty();
+                                    }
+                                });
                                 ui.end_row();
 // === END: [2026-12-08] Выбор режима интерактивного автодополнения команд ===
 

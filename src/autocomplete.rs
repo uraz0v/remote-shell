@@ -1,5 +1,5 @@
 // === START: [2026-12-08] Модуль интерактивного автодополнения команд (command_history.json, импорт shell, фильтр секретов) ===
-use crate::profile::{app_data_dir, SavedHistoryLine};
+use crate::profile::{app_data_dir, SavedHistoryLine, SavedTabsStore};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -50,6 +50,10 @@ pub struct CommandHistoryStore {
     #[serde(default)]
     pub hidden_builtins: HashSet<String>,
 // === END: [2026-12-13] Список скрытых встроенных шаблонов при удалении подсказки ===
+// === START: [2026-12-14] Постоянный реестр удалённых команд (защита от повторного импорта) ===
+    #[serde(default)]
+    pub deleted_commands: HashSet<String>,
+// === END: [2026-12-14] Постоянный реестр удалённых команд (защита от повторного импорта) ===
 }
 
 static GLOBAL_CMD_HISTORY: OnceLock<Mutex<CommandHistoryStore>> = OnceLock::new();
@@ -97,6 +101,23 @@ impl CommandHistoryStore {
         let path = Self::path();
         if let Ok(bytes) = fs::read(&path) {
             if let Ok(mut parsed) = serde_json::from_slice::<Self>(&bytes) {
+// === START: [2026-12-14] Миграция hidden_builtins и очистка entries от удалённых команд при загрузке ===
+                for b in parsed.hidden_builtins.iter() {
+                    let t = b.trim();
+                    if !t.is_empty() {
+                        parsed.deleted_commands.insert(t.to_string());
+                    }
+                }
+                let deleted = parsed.deleted_commands.clone();
+                let hidden = parsed.hidden_builtins.clone();
+                parsed.entries.retain(|e| {
+                    let t = e.command.trim();
+                    !t.is_empty()
+                        && !deleted.contains(t)
+                        && !hidden.contains(e.command.as_str())
+                        && !hidden.contains(t)
+                });
+// === END: [2026-12-14] Миграция hidden_builtins и очистка entries от удалённых команд при загрузке ===
                 parsed.trim_to_limit();
                 return parsed;
             }
@@ -124,9 +145,17 @@ impl CommandHistoryStore {
         }
     }
 
+    pub fn is_deleted(&self, cmd: &str) -> bool {
+        let t = cmd.trim();
+        !t.is_empty()
+            && (self.deleted_commands.contains(t)
+                || self.hidden_builtins.contains(cmd)
+                || self.hidden_builtins.contains(t))
+    }
+
     pub fn record(&mut self, host_tag: &str, cmd: &str, ts: i64, increment_count: bool) -> bool {
         let trimmed = cmd.trim();
-        if !is_safe_command_to_record("", trimmed) {
+        if !is_safe_command_to_record("", trimmed) || self.is_deleted(trimmed) {
             return false;
         }
         let host = if host_tag.trim().is_empty() {
@@ -161,7 +190,7 @@ impl CommandHistoryStore {
         let mut added = 0usize;
         for item in incoming {
             let trimmed = item.command.trim();
-            if !is_safe_command_to_record("", trimmed) {
+            if !is_safe_command_to_record("", trimmed) || self.is_deleted(trimmed) {
                 continue;
             }
             if let Some(existing) = self
@@ -187,32 +216,110 @@ impl CommandHistoryStore {
         added
     }
 
-// === START: [2026-12-13] Удаление предлагаемой команды из истории и скрытие встроенного шаблона ===
+// === START: [2026-12-14] Сквозное удаление команды и синхронизация deleted_commands ===
     pub fn remove_command(&mut self, command: &str) -> bool {
+        let trimmed = command.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
         let before = self.entries.len();
-        self.entries.retain(|e| e.command != command);
+        self.entries.retain(|e| e.command.trim() != trimmed);
         let removed_entry = self.entries.len() < before;
+        let added_deleted = self.deleted_commands.insert(trimmed.to_string());
         let hid_builtin = if BUILTIN_COMMANDS.contains(&command) {
             self.hidden_builtins.insert(command.to_string())
         } else {
             false
         };
-        removed_entry || hid_builtin
+        removed_entry || added_deleted || hid_builtin
     }
-// === END: [2026-12-13] Удаление предлагаемой команды из истории и скрытие встроенного шаблона ===
+
+    pub fn merge_deleted(&mut self, cmds: &[String]) -> bool {
+        let mut changed = false;
+        for c in cmds {
+            let t = c.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if self.deleted_commands.insert(t.to_string()) {
+                changed = true;
+            }
+            let before = self.entries.len();
+            self.entries.retain(|e| e.command.trim() != t);
+            if self.entries.len() < before {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn clear_deleted(&mut self) -> bool {
+        if self.deleted_commands.is_empty() && self.hidden_builtins.is_empty() {
+            return false;
+        }
+        self.deleted_commands.clear();
+        self.hidden_builtins.clear();
+        true
+    }
+// === END: [2026-12-14] Сквозное удаление команды и синхронизация deleted_commands ===
 }
 
-// === START: [2026-12-13] Публичный вызов удаления команды из автодополнения ===
-pub fn remove_suggested_command(command: &str) -> bool {
-    if let Ok(mut store) = store_lock().lock() {
-        if store.remove_command(command) {
-            let _ = store.save();
-            return true;
+fn purge_command_from_saved_tabs_file(command: &str) {
+    let target = command.trim();
+    if target.is_empty() {
+        return;
+    }
+    let path = SavedTabsStore::path();
+    let Ok(bytes) = fs::read(&path) else {
+        return;
+    };
+    let Ok(mut saved) = serde_json::from_slice::<SavedTabsStore>(&bytes) else {
+        return;
+    };
+    let mut changed = false;
+    let mut clear_lines = |lines: &mut [SavedHistoryLine]| {
+        for line in lines.iter_mut() {
+            if !line.cmd {
+                continue;
+            }
+            for sep in ["# ", "$ ", "% ", "> "] {
+                if let Some(pos) = line.text.find(sep) {
+                    if line.text[pos + sep.len()..].trim() == target {
+                        line.cmd = false;
+                        changed = true;
+                    }
+                    break;
+                }
+            }
+        }
+    };
+    for tab in &mut saved.saved_tabs {
+        clear_lines(&mut tab.history);
+        for pane in &mut tab.panes {
+            clear_lines(&mut pane.history);
         }
     }
-    false
+    if changed {
+        let _ = saved.save();
+    }
 }
-// === END: [2026-12-13] Публичный вызов удаления команды из автодополнения ===
+
+pub fn remove_suggested_command(command: &str) -> bool {
+    let removed = if let Ok(mut store) = store_lock().lock() {
+        if store.remove_command(command) {
+            let _ = store.save();
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if removed {
+        purge_command_from_saved_tabs_file(command);
+    }
+    removed
+}
 
 pub fn record_command(host_tag: &str, prompt_prefix: &str, cmd: &str) {
     if !is_safe_command_to_record(prompt_prefix, cmd) {
@@ -342,9 +449,78 @@ pub fn merge_remote_shell_history(host_tag: &str, bytes: &[u8]) {
 pub fn export_all_entries() -> Vec<CommandHistoryEntry> {
     store_lock()
         .lock()
-        .map(|s| s.entries.clone())
+        .map(|s| {
+            s.entries
+                .iter()
+                .filter(|e| !s.is_deleted(&e.command))
+                .cloned()
+                .collect()
+        })
         .unwrap_or_default()
 }
+
+// === START: [2026-12-14] Публичные функции для синхронизации и сброса удалённых команд ===
+pub fn export_deleted_commands() -> Vec<String> {
+    let mut out: Vec<String> = store_lock()
+        .lock()
+        .map(|s| s.deleted_commands.iter().cloned().collect())
+        .unwrap_or_default();
+    out.sort();
+    out
+}
+
+pub fn merge_sync_deleted_commands(incoming: &[String]) -> bool {
+    if incoming.is_empty() {
+        return false;
+    }
+    let changed = if let Ok(mut store) = store_lock().lock() {
+        if store.merge_deleted(incoming) {
+            let _ = store.save();
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if changed {
+        for c in incoming {
+            purge_command_from_saved_tabs_file(c);
+        }
+    }
+    changed
+}
+
+pub fn count_new_deleted_commands(incoming: &[String]) -> usize {
+    let Ok(store) = store_lock().lock() else {
+        return 0;
+    };
+    incoming
+        .iter()
+        .filter(|c| {
+            let t = c.trim();
+            !t.is_empty() && !store.deleted_commands.contains(t)
+        })
+        .count()
+}
+
+pub fn deleted_commands_count() -> usize {
+    store_lock()
+        .lock()
+        .map(|s| s.deleted_commands.len())
+        .unwrap_or(0)
+}
+
+pub fn clear_deleted_commands() -> bool {
+    if let Ok(mut store) = store_lock().lock() {
+        if store.clear_deleted() {
+            let _ = store.save();
+            return true;
+        }
+    }
+    false
+}
+// === END: [2026-12-14] Публичные функции для синхронизации и сброса удалённых команд ===
 
 pub fn merge_sync_entries(incoming: &[CommandHistoryEntry]) -> usize {
     if incoming.is_empty() {
@@ -372,7 +548,10 @@ pub fn count_new_sync_entries(incoming: &[CommandHistoryEntry]) -> usize {
         .collect();
     incoming
         .iter()
-        .filter(|e| !existing.contains(&(e.host_tag.as_str(), e.command.as_str())))
+        .filter(|e| {
+            !store.is_deleted(&e.command)
+                && !existing.contains(&(e.host_tag.as_str(), e.command.as_str()))
+        })
         .count()
 }
 
@@ -444,15 +623,21 @@ pub fn suggest_commands(
         host_tag.trim()
     };
 
-    let (entries, hidden_builtins) = store_lock()
+    let (entries, hidden_builtins, deleted_commands) = store_lock()
         .lock()
-        .map(|s| (s.entries.clone(), s.hidden_builtins.clone()))
+        .map(|s| {
+            (
+                s.entries.clone(),
+                s.hidden_builtins.clone(),
+                s.deleted_commands.clone(),
+            )
+        })
         .unwrap_or_default();
 
     // (tier, last_used, run_count, command, source)
     let mut candidates: Vec<(u8, i64, u32, String, SuggestionSource)> = Vec::new();
     for e in &entries {
-        if e.command == q {
+        if e.command == q || deleted_commands.contains(e.command.trim()) {
             continue;
         }
         let cmd_lower = e.command.to_lowercase();
@@ -505,6 +690,7 @@ pub fn suggest_commands(
         for &b in BUILTIN_COMMANDS {
             if b != q
                 && !hidden_builtins.contains(b)
+                && !deleted_commands.contains(b.trim())
                 && b.to_lowercase().starts_with(&q_lower)
                 && !seen.contains_key(b)
             {
@@ -578,17 +764,27 @@ mod tests {
         );
     }
 
-// === START: [2026-12-13] Unit-тест удаления команды и скрытия встроенного шаблона ===
+// === START: [2026-12-14] Unit-тест защиты от повторного импорта удалённых команд ===
     #[test]
-    fn remove_command_deletes_history_and_hides_builtin() {
+    fn remove_command_deletes_history_and_blocks_reimport() {
         let mut store = CommandHistoryStore::default();
-        store.record("srv1", "docker ps -a", 100, true);
-        store.record("local", "docker ps -a", 150, true);
-        assert!(store.remove_command("docker ps -a"));
+        store.record("srv1", "firewall-cmd --list-all", 100, true);
+        store.record("local", "firewall-cmd --list-all", 150, true);
+        assert!(store.remove_command("firewall-cmd --list-all"));
         assert!(store.entries.is_empty());
-        assert!(store.hidden_builtins.contains("docker ps -a"));
-        assert!(!store.remove_command("docker ps -a"));
+        assert!(store.deleted_commands.contains("firewall-cmd --list-all"));
+
+        // Повторный импорт (из .zsh_history / saved_tabs / SFTP) не должен возвращать команду
+        assert!(!store.record("srv1", "firewall-cmd --list-all", 300, true));
+        let incoming = vec![super::CommandHistoryEntry {
+            command: "firewall-cmd --list-all".to_string(),
+            host_tag: "local".to_string(),
+            last_used: 400,
+            run_count: 3,
+        }];
+        assert_eq!(store.merge_entries(&incoming), 0);
+        assert!(store.entries.is_empty());
     }
-// === END: [2026-12-13] Unit-тест удаления команды и скрытия встроенного шаблона ===
+// === END: [2026-12-14] Unit-тест защиты от повторного импорта удалённых команд ===
 }
 // === END: [2026-12-08] Модуль интерактивного автодополнения команд (command_history.json, импорт shell, фильтр секретов) ===

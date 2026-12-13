@@ -82,6 +82,9 @@ pub(super) struct PaneRenderCtx<'a> {
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub touch_scroll_vel_y: &'a mut f32,
 // === END: [2026-12-04] Поля аккумулятора и скорости тач-скролла в PaneRenderCtx ===
+// === START: [2026-12-14] Флаг отметки синхронизации при удалении команды автодополнения ===
+    pub sync_dirty_req: &'a mut bool,
+// === END: [2026-12-14] Флаг отметки синхронизации при удалении команды автодополнения ===
 }
 
 // === START: [2026-12-04] Адаптивное ускорение и пошаговый аккумулятор тач-скролла ===
@@ -825,9 +828,11 @@ fn render_single_pane(
                                 .selected_idx
                                 .unwrap_or(0)
                                 .min(ac_suggestions.len() - 1);
-                            crate::autocomplete::remove_suggested_command(
+                            if crate::autocomplete::remove_suggested_command(
                                 &ac_suggestions[idx].command,
-                            );
+                            ) {
+                                *rcx.sync_dirty_req = true;
+                            }
                             rcx.autocomplete_ui.selected_idx = None;
                             continue;
                         }
@@ -1716,7 +1721,9 @@ fn render_single_pane(
                                                     .on_hover_text(format!("Удалить команду ({del_hotkey})"))
                                                     .clicked()
                                                 {
-                                                    crate::autocomplete::remove_suggested_command(&item.command);
+                                                    if crate::autocomplete::remove_suggested_command(&item.command) {
+                                                        *rcx.sync_dirty_req = true;
+                                                    }
                                                     rcx.autocomplete_ui.selected_idx = None;
                                                 } else if cmd_resp.clicked() {
                                                     let bytes = crate::autocomplete::build_completion_input_bytes(
