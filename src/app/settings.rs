@@ -1635,8 +1635,32 @@ impl SshApp {
                                                     .small()
                                                     .color(Color32::from_rgb(250, 204, 21)),
                                             );
+                                            if !rel.assets.is_empty()
+                                                && ui
+                                                    .add_enabled(
+                                                        !self.sync_busy,
+                                                        egui::Button::new("⬇ Обновить и перезапустить").small(),
+                                                    )
+                                                    .on_hover_text("Скачать релиз с GitHub и обновить текущее приложение на месте")
+                                                    .clicked()
+                                            {
+                                                let rel_clone = rel.clone();
+                                                let egui_ctx = self.egui_ctx.clone();
+                                                let (tx, rx) = std::sync::mpsc::channel();
+                                                self.sync_busy = true;
+                                                self.sync_status = Some(("⏳ Загрузка и установка обновления...".to_string(), false));
+                                                self.sync_rx = Some(rx);
+                                                std::thread::spawn(move || {
+                                                    let ev = match crate::sync::install_github_release(&rel_clone) {
+                                                        Ok(out) => super::SyncBgEvent::UpdateFinished(out),
+                                                        Err(e) => super::SyncBgEvent::Error(e),
+                                                    };
+                                                    let _ = tx.send(ev);
+                                                    egui_ctx.request_repaint();
+                                                });
+                                            }
                                             if !rel.html_url.is_empty() {
-                                                ui.hyperlink_to("Открыть на GitHub", &rel.html_url);
+                                                ui.hyperlink_to("GitHub", &rel.html_url);
                                             }
                                         }
                                     }

@@ -802,6 +802,37 @@ fn render_single_pane(
                             continue;
                         }
 
+// === START: [2026-12-14] Удаление выбранной подсказки автодополнения по primary_mod + Backspace/Delete ===
+                        let primary_pressed = match primary_mod {
+                            crate::profile::PrimaryHotkeyModifier::Command => {
+                                ev_mods.mac_cmd || ev_mods.command
+                            }
+                            crate::profile::PrimaryHotkeyModifier::Ctrl => {
+                                ev_mods.ctrl && !ev_mods.alt && !ev_mods.mac_cmd
+                            }
+                            crate::profile::PrimaryHotkeyModifier::Alt => {
+                                ev_mods.alt && !ev_mods.ctrl && !ev_mods.mac_cmd
+                            }
+                        };
+                        if primary_pressed
+                            && (*key == Key::Backspace || *key == Key::Delete)
+                            && popup_visible
+                            && !ac_suggestions.is_empty()
+                            && !rcx.autocomplete_ui.history_browsing
+                        {
+                            let idx = rcx
+                                .autocomplete_ui
+                                .selected_idx
+                                .unwrap_or(0)
+                                .min(ac_suggestions.len() - 1);
+                            crate::autocomplete::remove_suggested_command(
+                                &ac_suggestions[idx].command,
+                            );
+                            rcx.autocomplete_ui.selected_idx = None;
+                            continue;
+                        }
+// === END: [2026-12-14] Удаление выбранной подсказки автодополнения по primary_mod + Backspace/Delete ===
+
                         // Вставка из системного буфера обмена по Alt+V (в режиме Alt) или Ctrl+Shift+V (в режиме Ctrl)
                         let kb_paste = logic_or_phys == Key::V
                             && ((alt_is_primary && ev_mods.alt && !ev_mods.ctrl && !ev_mods.mac_cmd)
@@ -1522,11 +1553,12 @@ fn render_single_pane(
                         }
                     }
 
-// === START: [2026-12-13] Безопасное позиционирование popup без перекрытия курсора и кнопка удаления команды ===
+// === START: [2026-12-14] Адаптивная ширина popup автодополнения, обрезка длинных строк и hover-подсветка ✕ ===
                     if rcx.autocomplete_mode == AutocompleteMode::PopupAndGhost {
                         let row_h = (line_h * 1.18).max(20.0);
                         let chrome_h = 34.0f32;
-                        let popup_w = (term_rect.width() - 16.0).clamp(220.0, 540.0);
+                        let max_fit_w = (term_rect.width() - 8.0).max(140.0);
+                        let popup_w = (term_rect.width() - 16.0).min(520.0).clamp(140.0, max_fit_w);
                         let cursor_x = term_rect.min.x + (ap.cursor_col as f32) * char_w;
                         let popup_x = cursor_x.clamp(
                             term_rect.min.x + 4.0,
@@ -1556,6 +1588,17 @@ fn render_single_pane(
                             } else {
                                 (egui::Align2::LEFT_TOP, Pos2::new(popup_x, cursor_bot_y + 4.0))
                             };
+                            let del_hotkey = match rcx.hotkeys.primary_modifier {
+                                crate::profile::PrimaryHotkeyModifier::Command => {
+                                    if cfg!(target_os = "macos") {
+                                        "⌘⌫"
+                                    } else {
+                                        "Ctrl+⌫"
+                                    }
+                                }
+                                crate::profile::PrimaryHotkeyModifier::Ctrl => "Ctrl+⌫",
+                                crate::profile::PrimaryHotkeyModifier::Alt => "Alt+⌫",
+                            };
 
                             egui::Area::new(Id::unique(("ac_popup", rcx.tab_idx, pane_idx)))
                                 .order(egui::Order::Foreground)
@@ -1568,7 +1611,9 @@ fn render_single_pane(
                                         .corner_radius(5.0)
                                         .inner_margin(4.0)
                                         .show(ui, |ui| {
-                                            ui.set_width(popup_w - 8.0);
+                                            let inner_w = (popup_w - 8.0).max(120.0);
+                                            ui.set_width(inner_w);
+                                            ui.set_max_width(inner_w);
                                             for (idx, item) in visible_suggestions.iter().enumerate() {
                                                 let is_sel = sel_idx == Some(idx);
                                                 let row_bg = if is_sel {
@@ -1581,68 +1626,101 @@ fn render_single_pane(
                                                     .corner_radius(3.0)
                                                     .inner_margin(egui::Margin::symmetric(6, 2))
                                                     .show(ui, |ui| {
-                                                        ui.horizontal(|ui| {
-                                                            let cmd_resp = ui.add(
-                                                                egui::Label::new(
-                                                                    RichText::new(&item.command)
-                                                                        .monospace()
-                                                                        .size((rcx.font_size * 0.90).clamp(11.0, 15.0))
-                                                                        .color(if is_sel {
-                                                                            Color32::WHITE
-                                                                        } else {
-                                                                            Color32::from_rgb(226, 232, 240)
-                                                                        }),
-                                                                )
-                                                                .sense(Sense::click()),
-                                                            );
-                                                            if cmd_resp.clicked() {
-                                                                let bytes = crate::autocomplete::build_completion_input_bytes(
-                                                                    &ap.typed_before_cursor,
-                                                                    &item.command,
+                                                        let row_w = (inner_w - 12.0).max(100.0);
+                                                        ui.set_width(row_w);
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(egui::Align::Center),
+                                                            |ui| {
+                                                                let (del_rect, del_resp) = ui.allocate_exact_size(
+                                                                    Vec2::splat(18.0),
+                                                                    Sense::click(),
                                                                 );
-                                                                rcx.pending_input.extend_from_slice(&bytes);
-                                                                rcx.autocomplete_ui.force_open = false;
-                                                                rcx.autocomplete_ui.selected_idx = None;
-                                                            }
-                                                            ui.with_layout(
-                                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                                |ui| {
-                                                                    if ui
-                                                                        .add(
-                                                                            egui::Button::new(
-                                                                                RichText::new("✕")
-                                                                                    .small()
-                                                                                    .color(Color32::from_rgb(148, 163, 184)),
-                                                                            )
-                                                                            .frame(false),
-                                                                        )
-                                                                        .on_hover_text("Удалить команду из подсказок")
-                                                                        .clicked()
-                                                                    {
-                                                                        crate::autocomplete::remove_suggested_command(&item.command);
-                                                                        rcx.autocomplete_ui.selected_idx = None;
+                                                                if ui.is_rect_visible(del_rect) {
+                                                                    if del_resp.hovered() {
+                                                                        ui.painter().rect_filled(
+                                                                            del_rect,
+                                                                            3.0,
+                                                                            Color32::from_rgba_unmultiplied(239, 68, 68, 60),
+                                                                        );
                                                                     }
-                                                                    ui.label(
-                                                                        RichText::new(item.source.badge())
-                                                                            .small()
-                                                                            .color(Color32::from_rgb(100, 116, 139)),
+                                                                    let x_col = if del_resp.hovered() {
+                                                                        Color32::from_rgb(248, 113, 113)
+                                                                    } else {
+                                                                        Color32::from_rgb(148, 163, 184)
+                                                                    };
+                                                                    ui.painter().text(
+                                                                        del_rect.center(),
+                                                                        egui::Align2::CENTER_CENTER,
+                                                                        "✕",
+                                                                        FontId::proportional(11.0),
+                                                                        x_col,
                                                                     );
-                                                                },
-                                                            );
-                                                        });
+                                                                }
+                                                                if del_resp
+                                                                    .on_hover_text(format!("Удалить команду ({del_hotkey})"))
+                                                                    .clicked()
+                                                                {
+                                                                    crate::autocomplete::remove_suggested_command(&item.command);
+                                                                    rcx.autocomplete_ui.selected_idx = None;
+                                                                }
+
+                                                                ui.add_space(4.0);
+                                                                ui.label(
+                                                                    RichText::new(item.source.badge())
+                                                                        .small()
+                                                                        .color(Color32::from_rgb(100, 116, 139)),
+                                                                );
+                                                                ui.add_space(6.0);
+
+                                                                ui.with_layout(
+                                                                    egui::Layout::left_to_right(egui::Align::Center),
+                                                                    |ui| {
+                                                                        ui.set_max_width(ui.available_width().max(20.0));
+                                                                        let cmd_resp = ui.add(
+                                                                            egui::Label::new(
+                                                                                RichText::new(&item.command)
+                                                                                    .monospace()
+                                                                                    .size((rcx.font_size * 0.90).clamp(11.0, 15.0))
+                                                                                    .color(if is_sel {
+                                                                                        Color32::WHITE
+                                                                                    } else {
+                                                                                        Color32::from_rgb(226, 232, 240)
+                                                                                    }),
+                                                                            )
+                                                                            .truncate()
+                                                                            .sense(Sense::click()),
+                                                                        );
+                                                                        if cmd_resp.clicked() {
+                                                                            let bytes = crate::autocomplete::build_completion_input_bytes(
+                                                                                &ap.typed_before_cursor,
+                                                                                &item.command,
+                                                                            );
+                                                                            rcx.pending_input.extend_from_slice(&bytes);
+                                                                            rcx.autocomplete_ui.force_open = false;
+                                                                            rcx.autocomplete_ui.selected_idx = None;
+                                                                        }
+                                                                    },
+                                                                );
+                                                            },
+                                                        );
                                                     });
                                             }
                                             ui.separator();
-                                            ui.label(
-                                                RichText::new("→ подставить  ·  ↑↓ выбор  ·  ✕ удалить  ·  Esc скрыть")
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format!(
+                                                        "→ подставить · ↑↓ выбор · {del_hotkey}/✕ удалить · Esc"
+                                                    ))
                                                     .small()
                                                     .color(Color32::from_rgb(148, 163, 184)),
+                                                )
+                                                .truncate(),
                                             );
                                         });
                                 });
                         }
                     }
-// === END: [2026-12-13] Безопасное позиционирование popup без перекрытия курсора и кнопка удаления команды ===
+// === END: [2026-12-14] Адаптивная ширина popup автодополнения, обрезка длинных строк и hover-подсветка ✕ ===
                 }
             }
         }

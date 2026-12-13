@@ -69,6 +69,7 @@ pub enum SyncBgEvent {
     NoRemoteFile(String),
     GistRevisions(Vec<crate::sync::GistRevision>),
     ReleaseChecked(crate::sync::ReleaseInfo),
+    UpdateFinished(crate::sync::SelfUpdateOutcome),
     Error(String),
 }
 // === END: [2026-12-09] Фоновые события синхронизации, ревизий Gist и проверки релизов ===
@@ -242,6 +243,7 @@ pub struct SshApp {
 
 impl SshApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        crate::sync::cleanup_old_update_artifacts();
         let store = ProfileStore::load();
         set_global_scrollback(store.scrollback_lines);
 // === START: [2026-11-30] Инициализация глобального интервала SSH Keepalive из настроек ===
@@ -1671,6 +1673,16 @@ impl eframe::App for SshApp {
                     SyncBgEvent::ReleaseChecked(info) => {
                         self.update_release_info = Some(info);
                     }
+                    SyncBgEvent::UpdateFinished(outcome) => match outcome {
+                        crate::sync::SelfUpdateOutcome::RestartRequired => {
+                            self.save_config_now();
+                            self.save_tabs_state();
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        crate::sync::SelfUpdateOutcome::DownloadedTo(path) => {
+                            self.sync_status = Some((format!("✓ Пакет обновления сохранён: {path}"), false));
+                        }
+                    },
                     SyncBgEvent::Error(err) => {
                         self.sync_status = Some((format!("⚠ {err}"), true));
                     }

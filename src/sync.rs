@@ -1195,7 +1195,8 @@ fn https_request(
 
     let payload = body.unwrap_or("");
     let mut req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: remote-shell/0.2.0\r\nAccept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\nConnection: close\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: remote-shell/{}\r\nAccept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\nConnection: close\r\n",
+        env!("CARGO_PKG_VERSION")
     );
     if let Some(tok) = token {
         let t = tok.trim();
@@ -1384,9 +1385,22 @@ fn extract_gist_file_bytes(json_body: &str, filename: &str) -> Result<Vec<u8>, S
 }
 
 #[derive(Debug, Clone)]
+pub struct ReleaseAsset {
+    pub name: String,
+    pub download_url: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct ReleaseInfo {
     pub tag_name: String,
     pub html_url: String,
+    pub assets: Vec<ReleaseAsset>,
+}
+
+#[derive(Debug, Clone)]
+pub enum SelfUpdateOutcome {
+    RestartRequired,
+    DownloadedTo(String),
 }
 
 pub fn check_github_latest_release(repo: &str) -> Result<ReleaseInfo, String> {
@@ -1412,8 +1426,300 @@ pub fn check_github_latest_release(repo: &str) -> Result<ReleaseInfo, String> {
         .and_then(|x| x.as_str())
         .unwrap_or("")
         .to_string();
-    Ok(ReleaseInfo { tag_name, html_url })
+    let assets = v
+        .get("assets")
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|a| {
+                    let name = a.get("name").and_then(|x| x.as_str())?.to_string();
+                    let download_url = a
+                        .get("browser_download_url")
+                        .and_then(|x| x.as_str())?
+                        .to_string();
+                    Some(ReleaseAsset { name, download_url })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(ReleaseInfo {
+        tag_name,
+        html_url,
+        assets,
+    })
 }
+
+// === START: [2026-12-14] Скачивание бинарных файлов по HTTPS с поддержкой редиректов и автообновление из GitHub Releases ===
+fn decode_chunked_bytes(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < input.len() {
+        let Some(rel_crlf) = input[pos..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let len_line = String::from_utf8_lossy(&input[pos..pos + rel_crlf]);
+        let len_hex = len_line.split(';').next().unwrap_or("").trim();
+        let Ok(chunk_len) = usize::from_str_radix(len_hex, 16) else {
+            break;
+        };
+        pos += rel_crlf + 2;
+        if chunk_len == 0 || pos + chunk_len > input.len() {
+            break;
+        }
+        out.extend_from_slice(&input[pos..pos + chunk_len]);
+        pos += chunk_len;
+        if input[pos..].starts_with(b"\r\n") {
+            pos += 2;
+        }
+    }
+    out
+}
+
+pub fn https_download_bytes(url: &str, max_redirects: u8) -> Result<Vec<u8>, String> {
+    let trimmed = url.trim();
+    let rest = trimmed
+        .strip_prefix("https://")
+        .ok_or_else(|| format!("Ожидался HTTPS URL: {trimmed}"))?;
+    let (host_port, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = match host_port.split_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().unwrap_or(443)),
+        None => (host_port, 443),
+    };
+
+    let root_store = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
+        .map_err(|_| format!("Некорректный хост: {host}"))?;
+    let conn = rustls::ClientConnection::new(std::sync::Arc::new(config), server_name)
+        .map_err(|e| format!("TLS init error: {e}"))?;
+
+    let tcp = std::net::TcpStream::connect((host, port))
+        .map_err(|e| format!("Ошибка подключения к {host}:{port}: {e}"))?;
+    let _ = tcp.set_read_timeout(Some(std::time::Duration::from_secs(120)));
+    let _ = tcp.set_write_timeout(Some(std::time::Duration::from_secs(30)));
+    let mut tls = rustls::StreamOwned::new(conn, tcp);
+
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: remote-shell/{}\r\nAccept: application/octet-stream\r\nConnection: close\r\n\r\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    tls.write_all(req.as_bytes())
+        .map_err(|e| format!("Ошибка отправки запроса: {e}"))?;
+    tls.flush().ok();
+
+    let mut raw = Vec::new();
+    tls.read_to_end(&mut raw)
+        .map_err(|e| format!("Ошибка скачивания: {e}"))?;
+    let hdr_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "Некорректный HTTP-ответ при скачивании".to_string())?;
+    let head = String::from_utf8_lossy(&raw[..hdr_end]);
+    let body = &raw[hdr_end + 4..];
+
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+
+    if matches!(status, 301 | 302 | 303 | 307 | 308) {
+        if max_redirects == 0 {
+            return Err("Слишком много редиректов при скачивании релиза".to_string());
+        }
+        let loc = head
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim().eq_ignore_ascii_case("location").then(|| v.trim().to_string())
+            })
+            .ok_or_else(|| "Отсутствует заголовок Location при редиректе".to_string())?;
+        return https_download_bytes(&loc, max_redirects - 1);
+    }
+
+    if !(200..300).contains(&status) {
+        return Err(format!("Ошибка загрузки файла (HTTP {status})"));
+    }
+
+    let is_chunked = head
+        .lines()
+        .any(|l| l.to_ascii_lowercase().contains("transfer-encoding: chunked"));
+    if is_chunked {
+        Ok(decode_chunked_bytes(body))
+    } else {
+        Ok(body.to_vec())
+    }
+}
+
+pub fn cleanup_old_update_artifacts() {
+    #[cfg(target_os = "windows")]
+    if let Ok(exe) = std::env::current_exe() {
+        let old = exe.with_extension("exe.old");
+        if old.exists() {
+            let _ = std::fs::remove_file(old);
+        }
+    }
+}
+
+pub fn install_github_release(info: &ReleaseInfo) -> Result<SelfUpdateOutcome, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let asset = info
+            .assets
+            .iter()
+            .find(|a| {
+                let n = a.name.to_lowercase();
+                n.contains("macos") && n.ends_with(".zip")
+            })
+            .ok_or_else(|| "В релизе не найден архив для macOS (.zip)".to_string())?;
+
+        let bytes = https_download_bytes(&asset.download_url, 6)?;
+        let tmp_root = std::env::temp_dir().join(format!("rs_update_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&tmp_root)
+            .map_err(|e| format!("Не удалось создать временный каталог: {e}"))?;
+
+        let zip_path = tmp_root.join("update.zip");
+        std::fs::write(&zip_path, &bytes)
+            .map_err(|e| format!("Ошибка записи архива обновления: {e}"))?;
+
+        let stage_dir = tmp_root.join("stage");
+        std::fs::create_dir_all(&stage_dir)
+            .map_err(|e| format!("Ошибка создания каталога распаковки: {e}"))?;
+        let unzip_st = std::process::Command::new("ditto")
+            .args([
+                "-x",
+                "-k",
+                &zip_path.to_string_lossy(),
+                &stage_dir.to_string_lossy(),
+            ])
+            .status()
+            .map_err(|e| format!("Не удалось запустить ditto: {e}"))?;
+        if !unzip_st.success() {
+            return Err("Не удалось распаковать архив обновления macOS".to_string());
+        }
+
+        let new_app = std::fs::read_dir(&stage_dir)
+            .ok()
+            .and_then(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .map(|e| e.path())
+                    .find(|p| p.extension().and_then(|s| s.to_str()) == Some("app"))
+            })
+            .ok_or_else(|| "В архиве не найден пакет .app".to_string())?;
+
+        // Снимаем quarantine и подписываем ad-hoc, чтобы macOS не блокировала обновление
+        let _ = std::process::Command::new("xattr")
+            .args(["-cr", &new_app.to_string_lossy()])
+            .status();
+        let _ = std::process::Command::new("codesign")
+            .args(["--force", "--deep", "--sign", "-", &new_app.to_string_lossy()])
+            .status();
+
+        let cur_exe = std::env::current_exe()
+            .map_err(|e| format!("Не удалось определить путь к приложению: {e}"))?;
+        let target_app = cur_exe
+            .ancestors()
+            .find(|p| p.extension().and_then(|s| s.to_str()) == Some("app"))
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| std::path::PathBuf::from("/Applications/Remote Shell.app"));
+
+        let pid = std::process::id();
+        let script = format!(
+            "while kill -0 {pid} 2>/dev/null; do sleep 0.2; done; \
+             rm -rf \"{bak}\" && \
+             (if [ -e \"{dst}\" ]; then mv \"{dst}\" \"{bak}\"; fi) && \
+             mv \"{src}\" \"{dst}\" && \
+             rm -rf \"{bak}\" \"{tmp}\" && \
+             open -n \"{dst}\"",
+            pid = pid,
+            src = new_app.display(),
+            dst = target_app.display(),
+            bak = format!("{}.old", target_app.display()),
+            tmp = tmp_root.display(),
+        );
+        std::process::Command::new("sh")
+            .args(["-c", &script])
+            .spawn()
+            .map_err(|e| format!("Не удалось запустить установщик обновления: {e}"))?;
+
+        Ok(SelfUpdateOutcome::RestartRequired)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let asset = info
+            .assets
+            .iter()
+            .find(|a| {
+                let n = a.name.to_lowercase();
+                n.contains("windows") && n.ends_with(".exe")
+            })
+            .ok_or_else(|| "В релизе не найден файл для Windows (.exe)".to_string())?;
+
+        let bytes = https_download_bytes(&asset.download_url, 6)?;
+        let cur_exe = std::env::current_exe()
+            .map_err(|e| format!("Не удалось определить путь к exe: {e}"))?;
+        let new_exe = cur_exe.with_extension("exe.new");
+        let old_exe = cur_exe.with_extension("exe.old");
+        let _ = std::fs::remove_file(&new_exe);
+        let _ = std::fs::remove_file(&old_exe);
+        std::fs::write(&new_exe, &bytes)
+            .map_err(|e| format!("Ошибка записи нового exe: {e}"))?;
+        std::fs::rename(&cur_exe, &old_exe)
+            .map_err(|e| format!("Не удалось заменить текущий exe (проверьте права): {e}"))?;
+        if let Err(e) = std::fs::rename(&new_exe, &cur_exe) {
+            let _ = std::fs::rename(&old_exe, &cur_exe);
+            return Err(format!("Ошибка перемещения нового exe: {e}"));
+        }
+        std::process::Command::new(&cur_exe)
+            .spawn()
+            .map_err(|e| format!("Обновлено, но не удалось перезапустить: {e}"))?;
+        Ok(SelfUpdateOutcome::RestartRequired)
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let is_rpm = std::path::Path::new("/usr/bin/rpm").exists()
+            && !std::path::Path::new("/usr/bin/dpkg").exists();
+        let pkg_ext = if is_rpm { ".rpm" } else { ".deb" };
+        if let Some(asset) = info.assets.iter().find(|a| a.name.to_lowercase().ends_with(pkg_ext)) {
+            let bytes = https_download_bytes(&asset.download_url, 6)?;
+            let dl_dir = dirs::download_dir().unwrap_or_else(std::env::temp_dir);
+            let _ = std::fs::create_dir_all(&dl_dir);
+            let out_path = dl_dir.join(&asset.name);
+            std::fs::write(&out_path, &bytes)
+                .map_err(|e| format!("Ошибка сохранения пакета: {e}"))?;
+            return Ok(SelfUpdateOutcome::DownloadedTo(out_path.to_string_lossy().to_string()));
+        }
+        Err("В релизе не найден пакет для Linux".to_string())
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        let asset = info
+            .assets
+            .iter()
+            .find(|a| a.name.to_lowercase().ends_with(".apk"))
+            .ok_or_else(|| "В релизе не найден APK-файл".to_string())?;
+        let bytes = https_download_bytes(&asset.download_url, 6)?;
+        let dl_dir = std::path::PathBuf::from("/sdcard/Download/UrazovSSH");
+        let _ = std::fs::create_dir_all(&dl_dir);
+        let out_path = dl_dir.join(&asset.name);
+        std::fs::write(&out_path, &bytes)
+            .map_err(|e| format!("Ошибка сохранения APK: {e}"))?;
+        Ok(SelfUpdateOutcome::DownloadedTo(out_path.to_string_lossy().to_string()))
+    }
+}
+// === END: [2026-12-14] Скачивание бинарных файлов по HTTPS с поддержкой редиректов и автообновление из GitHub Releases ===
 // === END: [2026-12-09] 4-уровневая защита авто-синхронизации, бэкапы, GitHub Gist и проверка релизов ===
 
 #[cfg(test)]
