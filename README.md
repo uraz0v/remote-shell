@@ -26,7 +26,9 @@
 
 Готовые сборки для всех платформ доступны на странице [Releases](https://github.com/uraz0v/remote-shell/releases):
 
-- **macOS (Apple Silicon):** `Remote-Shell-macos-arm64.zip` — распаковать и перенести `Remote Shell.app` в `/Applications`.
+<!-- === START: [2026-12-14] Документация установки macOS .dmg и снятия карантина при первом запуске === -->
+- **macOS (Apple Silicon):** `Remote-Shell-macos-arm64.dmg` (или `.zip`) — перенести `Remote Shell.app` в `/Applications`. При первом запуске без подписи Apple Developer ID разрешить открытие в *Системные настройки → Конфиденциальность и безопасность* или выполнить `xattr -cr "/Applications/Remote Shell.app"` (дальнейшие обновления из настроек проходят без предупреждений).
+<!-- === END: [2026-12-14] Документация установки macOS .dmg и снятия карантина при первом запуске === -->
 - **Windows (x64):** `Remote-Shell-windows-x86_64.exe` или `Remote-Shell-windows-x86_64.zip` — не требует внешних DLL (использует встроенный `WinCNG`).
 - **Linux (Debian / Ubuntu):** `remote-shell_<version>_amd64.deb`:
   ```bash
@@ -67,7 +69,9 @@ cargo build --release
 ```
 
 Скрипты упаковки по платформам:
-- macOS `.app`: `./scripts/bundle_macos.sh`
+<!-- === START: [2026-12-14] Скрипт сборки macOS .dmg === -->
+- macOS `.app` и `.dmg`: `./scripts/bundle_macos.sh && ./scripts/package_macos_dmg.sh`
+<!-- === END: [2026-12-14] Скрипт сборки macOS .dmg === -->
 - Linux `.deb` и `.tar.gz`: `./scripts/package_linux_deb.sh`
 - Linux `.rpm` (RHEL 9 / Fedora): `./scripts/package_linux_rpm.sh`
 - Android `.apk` (`cargo-ndk` + Android SDK/NDK): `./scripts/build_android.sh`
