@@ -111,12 +111,14 @@ impl SshApp {
             } else {
                 hotkey_matches(input, &hk.copy_selection, primary)
             };
-            if !active_is_rdp
-                && (copy_hotkey_ok
-                    || input.events.iter().any(|e| matches!(e, egui::Event::Copy)))
-            {
+            // === START: [2026-12-14] Не перехватывать Event::Copy от Ctrl+C без выделения (и в режиме Alt) ===
+            let event_copy_allowed = input.events.iter().any(|e| matches!(e, egui::Event::Copy))
+                && has_selection
+                && (cfg!(target_os = "macos") || primary == PrimaryHotkeyModifier::Ctrl);
+            if !active_is_rdp && (copy_hotkey_ok || event_copy_allowed) {
                 list.push(ShortcutAction::CopySelection);
             }
+            // === END: [2026-12-14] Не перехватывать Event::Copy от Ctrl+C без выделения (и в режиме Alt) ===
             if hotkey_matches(input, &hk.move_tab_left, primary) {
                 list.push(ShortcutAction::MoveTabLeft);
             }
@@ -199,7 +201,12 @@ impl SshApp {
                     }
                 }
                 ShortcutAction::ClosePaneOrTab => self.close_active_pane_or_tab(),
-                ShortcutAction::CopySelection => self.copy_selection_to_clipboard(ctx),
+                ShortcutAction::CopySelection => {
+                    self.copy_selection_to_clipboard(ctx);
+                    if primary == PrimaryHotkeyModifier::Ctrl {
+                        self.clear_selection();
+                    }
+                }
                 ShortcutAction::MoveTabLeft => {
                     if self.active_tab_index > 0 {
                         self.tabs.swap(self.active_tab_index, self.active_tab_index - 1);

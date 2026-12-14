@@ -2,9 +2,9 @@
 [package]
 # === START: [2026-12-09] Актуализация метаданных пакета remote-shell ===
 name = "remote-shell"
-# === START: [2026-12-14] Обновление версии до 0.2.4 ===
-version = "0.2.4"
-# === END: [2026-12-14] Обновление версии до 0.2.4 ===
+# === START: [2026-12-14] Обновление версии до 0.2.5 ===
+version = "0.2.5"
+# === END: [2026-12-14] Обновление версии до 0.2.5 ===
 edition = "2021"
 authors = ["uraz0v"]
 repository = "https://github.com/uraz0v/remote-shell"
@@ -84,13 +84,13 @@ winit = { version = "0.30", default-features = false, features = ["android-nativ
 eframe = { version = "0.37", default-features = false, features = ["default_fonts", "wgpu", "android-native-activity"] }
 # === END: [2026-12-01] Десктопные зависимости (arboard, rfd, ssh2, openh264-bundled, rdpdr-native, USB-проброс RDPEUSB) ===
 
-# === START: [2026-11-30] Нативный Metal (wgpu) на macOS + clipboard/links (и x11/wayland на Linux) для eframe 0.37 ===
-[target.'cfg(target_os = "macos")'.dependencies]
+# === START: [2026-12-14] Нативный wgpu (Metal на macOS, DX12/WARP на Windows для устойчивости в RDP) и glow на Linux ===
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 eframe = { version = "0.37", default-features = false, features = ["default_fonts", "clipboard", "links", "wgpu"] }
 
-[target.'cfg(not(any(target_os = "macos", target_os = "android")))'.dependencies]
+[target.'cfg(not(any(target_os = "macos", target_os = "windows", target_os = "android")))'.dependencies]
 eframe = { version = "0.37", default-features = false, features = ["default_fonts", "clipboard", "links", "x11", "wayland", "glow"] }
-# === END: [2026-11-30] Нативный Metal (wgpu) на macOS + clipboard/links (и x11/wayland на Linux) для eframe 0.37 ===
+# === END: [2026-12-14] Нативный wgpu (Metal на macOS, DX12/WARP на Windows для устойчивости в RDP) и glow на Linux ===
 
 [profile.release]
 opt-level = 3

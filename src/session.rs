@@ -2283,6 +2283,14 @@ impl Session {
                         }
                     }
                 }
+                if line.contains(":\\") {
+                    if let Some(pos) = line.find('>') {
+                        let after = line[pos + 1..].trim().to_string();
+                        if !after.is_empty() {
+                            return Some(after);
+                        }
+                    }
+                }
                 None
             });
             let typed = self.input_line_buf.trim().to_string();
@@ -2345,6 +2353,8 @@ fn is_shell_prompt(line: &str, exclude_csv: &str) -> bool {
         || t.contains(']')
         || t.contains('~')
         || t.contains(":/")
+        || t.contains(":\\")
+        || t.starts_with("PS ")
         || t.starts_with("bash-")
         || (t.chars().count() <= 40 && !t.contains(' '))
 }
@@ -2654,7 +2664,147 @@ fn send_system_notification(title: &str, body: &str) {
             crate::android_show_notification(&_title_owned, &_body_owned);
         }
 // === END: [2026-12-01] Нативные уведомления Android о завершении команды ===
+// === START: [2026-12-14] Нативные уведомления Windows (Shell_NotifyIconW NIF_INFO) о завершении команды ===
+        #[cfg(target_os = "windows")]
+        {
+            send_windows_balloon_notification(&_title_owned, &_body_owned);
+        }
+// === END: [2026-12-14] Нативные уведомления Windows (Shell_NotifyIconW NIF_INFO) о завершении команды ===
     });
+}
+
+#[cfg(target_os = "windows")]
+fn send_windows_balloon_notification(title: &str, body: &str) {
+    use std::ffi::{c_void, OsStr};
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    #[repr(C)]
+    struct GUID {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    #[repr(C)]
+    struct NOTIFYICONDATAW {
+        cb_size: u32,
+        h_wnd: *mut c_void,
+        u_id: u32,
+        u_flags: u32,
+        u_callback_message: u32,
+        h_icon: *mut c_void,
+        sz_tip: [u16; 128],
+        dw_state: u32,
+        dw_state_mask: u32,
+        sz_info: [u16; 256],
+        u_timeout_or_version: u32,
+        sz_info_title: [u16; 64],
+        dw_info_flags: u32,
+        guid_item: GUID,
+        h_balloon_icon: *mut c_void,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn LoadIconW(h_instance: *mut c_void, lp_icon_name: *const u16) -> *mut c_void;
+        fn CreateWindowExW(
+            dw_ex_style: u32,
+            lp_class_name: *const u16,
+            lp_window_name: *const u16,
+            dw_style: u32,
+            x: i32,
+            y: i32,
+            n_width: i32,
+            n_height: i32,
+            h_wnd_parent: *mut c_void,
+            h_menu: *mut c_void,
+            h_instance: *mut c_void,
+            lp_param: *mut c_void,
+        ) -> *mut c_void;
+        fn DestroyWindow(h_wnd: *mut c_void) -> i32;
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn Shell_NotifyIconW(dw_message: u32, lp_data: *mut NOTIFYICONDATAW) -> i32;
+    }
+
+    fn write_utf16_buf(dst: &mut [u16], text: &str) {
+        let mut i = 0usize;
+        for u in OsStr::new(text).encode_wide() {
+            if i + 1 >= dst.len() {
+                break;
+            }
+            dst[i] = u;
+            i += 1;
+        }
+        dst[i] = 0;
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    unsafe {
+        let h_inst = GetModuleHandleW(ptr::null());
+        let app_icon = LoadIconW(h_inst, 1usize as *const u16);
+        let custom_icon = !app_icon.is_null();
+        let h_icon = if custom_icon {
+            app_icon
+        } else {
+            LoadIconW(ptr::null_mut(), 32516usize as *const u16)
+        };
+
+        let cls = to_wide_null("STATIC");
+        let name = to_wide_null("RemoteShellNotify");
+        let hwnd = CreateWindowExW(
+            0,
+            cls.as_ptr(),
+            name.as_ptr(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            (-3isize) as *mut c_void,
+            ptr::null_mut(),
+            h_inst,
+            ptr::null_mut(),
+        );
+        if hwnd.is_null() {
+            return;
+        }
+
+        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+        nid.cb_size = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.h_wnd = hwnd;
+        nid.u_id = 1;
+        nid.u_flags = 0x01 | 0x04 | 0x10; // NIF_ICON | NIF_TIP | NIF_INFO
+        nid.h_icon = h_icon;
+        nid.h_balloon_icon = h_icon;
+        nid.dw_info_flags = if custom_icon { 0x04 | 0x20 } else { 0x01 };
+        write_utf16_buf(&mut nid.sz_tip, "Remote Shell");
+        write_utf16_buf(&mut nid.sz_info_title, title);
+        let msg = if body.trim().is_empty() {
+            "Команда завершена"
+        } else {
+            body
+        };
+        write_utf16_buf(&mut nid.sz_info, msg);
+
+        if Shell_NotifyIconW(0 /* NIM_ADD */, &mut nid) != 0 {
+            thread::sleep(Duration::from_secs(6));
+            let _ = Shell_NotifyIconW(2 /* NIM_DELETE */, &mut nid);
+        }
+        let _ = DestroyWindow(hwnd);
+    }
 }
 // === END: [2026-11-27] Нативная отправка уведомлений macOS из .app-бандла (с иконкой приложения) и fallback на osascript ===
 // === END: [2026-11-27] Системное уведомление с подзаголовком команды и кратким выводом ===
@@ -2671,6 +2821,12 @@ mod tests {
         assert!(is_rdp_auth_error("Неверный пароль"));
         assert!(!is_rdp_auth_error("Разрыв соединения: Operation timed out (os error 60)"));
         assert!(!is_rdp_auth_error("Соединение разорвано при отправке"));
+    }
+
+    #[test]
+    fn windows_powershell_and_cmd_prompts_detected() {
+        assert!(Session::is_shell_prompt("PS C:\\Users\\Administrator>", "->,=>,>>"));
+        assert!(Session::is_shell_prompt("C:\\Program Files\\App>", "->,=>,>>"));
     }
 
     #[test]

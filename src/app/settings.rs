@@ -779,10 +779,18 @@ impl SshApp {
                         });
                         let mod_hint = match self.profile_store.hotkeys.primary_modifier {
                             PrimaryHotkeyModifier::Alt => {
-                                "Alt работает как Cmd на Mac: не перехватывается Android и не мешает Ctrl+C / Ctrl+D в терминале. F1–F12 на планшете: Ctrl+Alt+1..0/-/+"
+                                if cfg!(target_os = "android") {
+                                    "Alt работает как Cmd на Mac: не перехватывается Android и не мешает Ctrl+C / Ctrl+D в терминале. F1–F12 на планшете: Ctrl+Alt+1..0/-/+"
+                                } else {
+                                    "Alt работает как Cmd на Mac и не мешает Ctrl+C / Ctrl+D / Ctrl+Z в терминале (рекомендуется для Windows/Linux)."
+                                }
                             }
                             PrimaryHotkeyModifier::Ctrl => {
-                                "Ctrl+C без выделения отправляет ^C в терминал (копирование при выделении или Ctrl+Shift+C). F1–F12 на планшете: Alt+1..0/-/+"
+                                if cfg!(target_os = "android") {
+                                    "Ctrl+C без выделения отправляет ^C в терминал (копирование при выделении или Ctrl+Shift+C). F1–F12 на планшете: Alt+1..0/-/+"
+                                } else {
+                                    "Ctrl+C без выделения отправляет ^C в терминал (копирование при выделении или Ctrl+Shift+C)."
+                                }
                             }
                             PrimaryHotkeyModifier::Command => {
                                 "Стандарт для macOS. На Android система сама перехватывает многие сочетания ⌘+буква — для планшета лучше выбрать Alt или Ctrl."
@@ -1658,7 +1666,7 @@ impl SshApp {
                                         }
                                     }
                                     if ui
-                                        .add_enabled(pw_ok, egui::Button::new("🗂 Локальные бэкапы"))
+                                        .add_enabled(pw_ok, egui::Button::new("📦 Локальные бэкапы"))
                                         .clicked()
                                     {
                                         self.sync_show_backups_modal = true;
@@ -2692,7 +2700,7 @@ impl SshApp {
     pub(super) fn render_sync_backups_modal(&mut self, ctx: &egui::Context) {
         let mut open = true;
         let snaps = crate::sync::list_local_sync_snapshots();
-        egui::Window::new("🗂 Локальные бэкапы синхронизации")
+        egui::Window::new("📦 Локальные бэкапы синхронизации")
             .open(&mut open)
             .collapsible(false)
             .resizable(true)

@@ -745,20 +745,31 @@ pub enum PrimaryHotkeyModifier {
     Alt,
 }
 
+// === START: [2026-12-14] По умолчанию Command на macOS, Ctrl на Android, Alt на Windows/Linux; скрытие Command на Windows/Linux ===
 impl Default for PrimaryHotkeyModifier {
     fn default() -> Self {
         if cfg!(target_os = "macos") {
             Self::Command
-        } else {
+        } else if cfg!(target_os = "android") {
             Self::Ctrl
+        } else {
+            Self::Alt
         }
     }
 }
 
 impl PrimaryHotkeyModifier {
     pub fn all() -> &'static [Self] {
-        &[Self::Command, Self::Ctrl, Self::Alt]
+        #[cfg(any(target_os = "macos", target_os = "android"))]
+        {
+            &[Self::Command, Self::Ctrl, Self::Alt]
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "android")))]
+        {
+            &[Self::Alt, Self::Ctrl]
+        }
     }
+// === END: [2026-12-14] По умолчанию Command на macOS, Ctrl на Android, Alt на Windows/Linux; скрытие Command на Windows/Linux ===
 
     pub fn label(self) -> &'static str {
         match self {
@@ -868,6 +879,10 @@ pub struct HotkeySettings {
     pub toggle_broadcast: HotkeyBinding,
     #[serde(default = "default_rdp_fullscreen")]
     pub rdp_fullscreen: HotkeyBinding,
+    // === START: [2026-12-14] Флаг однократной миграции дефолта Alt на Windows/Linux ===
+    #[serde(default)]
+    pub desktop_alt_default_migrated: bool,
+    // === END: [2026-12-14] Флаг однократной миграции дефолта Alt на Windows/Linux ===
 }
 
 fn default_rdp_fullscreen() -> HotkeyBinding {
@@ -894,6 +909,7 @@ impl Default for HotkeySettings {
             reconnect_pane: HotkeyBinding::new(true, false, false, "R"),
             toggle_broadcast: HotkeyBinding::new(true, true, false, "B"),
             rdp_fullscreen: default_rdp_fullscreen(),
+            desktop_alt_default_migrated: true,
         }
     }
 }
@@ -1047,6 +1063,16 @@ impl ProfileStore {
                     store.scrollback_lines = default_scrollback_lines();
                 }
                 store.window_state = store.window_state.sanitized();
+                // === START: [2026-12-14] Однократная миграция основного модификатора на Alt для Windows/Linux ===
+                #[cfg(not(any(target_os = "macos", target_os = "android")))]
+                if !store.hotkeys.desktop_alt_default_migrated
+                    || store.hotkeys.primary_modifier == PrimaryHotkeyModifier::Command
+                {
+                    store.hotkeys.primary_modifier = PrimaryHotkeyModifier::Alt;
+                    store.hotkeys.desktop_alt_default_migrated = true;
+                    let _ = store.save();
+                }
+                // === END: [2026-12-14] Однократная миграция основного модификатора на Alt для Windows/Linux ===
                 return store;
             }
         }

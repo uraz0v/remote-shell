@@ -731,7 +731,7 @@ impl SshApp {
             }
         }
 
-        let (outer_rect, inner_rect, maximized_opt, fullscreen_opt, monitor_size) =
+        let (outer_rect, inner_rect, maximized_opt, fullscreen_opt, minimized_opt, monitor_size) =
             ctx.input(|i| {
                 let vp = i.viewport();
                 (
@@ -739,9 +739,14 @@ impl SshApp {
                     vp.inner_rect,
                     vp.maximized,
                     vp.fullscreen,
+                    vp.minimized,
                     vp.monitor_size,
                 )
             });
+
+        if minimized_opt == Some(true) {
+            return;
+        }
 
         if !self.checked_monitor_bounds {
             if let (Some(mon), Some(rect)) = (monitor_size, outer_rect) {
@@ -789,6 +794,8 @@ impl SshApp {
                 let y = rect.min.y * zoom;
                 if x.is_finite()
                     && y.is_finite()
+                    && x > -16000.0
+                    && y > -16000.0
                     && ((self.profile_store.window_state.x - x).abs() > 2.0
                         || (self.profile_store.window_state.y - y).abs() > 2.0)
                 {
@@ -1394,21 +1401,21 @@ impl eframe::App for SshApp {
     }
 // === END: [2026-12-01] Перехват и нормализация ввода Android (IME, Cmd+Space EN/RU, Esc в полях, F1-F12) ===
 
-// === START: [2026-11-30] Адаптация App::on_exit под wgpu на macOS/Android и glow на остальных ОС ===
-    #[cfg(any(target_os = "macos", target_os = "android"))]
+// === START: [2026-12-14] Адаптация App::on_exit под wgpu на macOS/Windows/Android и glow на Linux ===
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "android"))]
     fn on_exit(&mut self) {
         self.save_tabs_state();
         self.flush_pending_config_save(true);
         self.flush_auto_sync_on_exit();
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "android")))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "android")))]
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_tabs_state();
         self.flush_pending_config_save(true);
         self.flush_auto_sync_on_exit();
     }
-// === END: [2026-11-30] Адаптация App::on_exit под wgpu на macOS/Android и glow на остальных ОС ===
+// === END: [2026-12-14] Адаптация App::on_exit под wgpu на macOS/Windows/Android и glow на Linux ===
 
 // === START: [2026-11-30] Адаптация eframe::App::ui под egui/eframe 0.37 ===
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {

@@ -771,6 +771,29 @@ fn render_single_pane(
                         text_edited_this_frame = true;
                         rcx.autocomplete_ui.history_browsing = false;
                     }
+                    // === START: [2026-12-14] Отправка ^C (0x03) и ^X (0x18) в терминал на Windows/Linux при перехвате Ctrl+C/X в Event::Copy/Cut ===
+                    egui::Event::Copy => {
+                        #[cfg(not(target_os = "macos"))]
+                        if !is_ssh_disconnected
+                            && eff_mods.ctrl
+                            && !eff_mods.mac_cmd
+                            && !(alt_is_primary && eff_mods.alt)
+                        {
+                            rcx.pending_input.push(0x03);
+                        }
+                    }
+                    egui::Event::Cut => {
+                        #[cfg(not(target_os = "macos"))]
+                        if !is_ssh_disconnected
+                            && eff_mods.ctrl
+                            && !eff_mods.shift
+                            && !eff_mods.mac_cmd
+                            && !(alt_is_primary && eff_mods.alt)
+                        {
+                            rcx.pending_input.push(0x18);
+                        }
+                    }
+                    // === END: [2026-12-14] Отправка ^C (0x03) и ^X (0x18) в терминал на Windows/Linux при перехвате Ctrl+C/X в Event::Copy/Cut ===
                     egui::Event::Text(text) => {
                         let skip_alt_text = alt_is_primary && eff_mods.alt;
                         if !is_ssh_disconnected

@@ -251,7 +251,55 @@ pub fn run_desktop() -> Result<(), eframe::Error> {
         }
     };
 
-    #[cfg(not(target_os = "macos"))]
+    // === START: [2026-12-14] Нативный wgpu (DX12/Vulkan/WARP) на Windows для устойчивости при реконнекте RDP ===
+    #[cfg(target_os = "windows")]
+    let native_options = {
+        let mut create_new =
+            eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+        create_new.instance_descriptor.backends =
+            eframe::wgpu::Backends::DX12 | eframe::wgpu::Backends::VULKAN;
+        create_new.power_preference = eframe::wgpu::PowerPreference::LowPower;
+        create_new.device_descriptor = Arc::new(|adapter| {
+            let max_tex = adapter.limits().max_texture_dimension_2d.min(8192);
+            eframe::wgpu::DeviceDescriptor {
+                label: Some("remote-shell-dx12"),
+                required_features: eframe::wgpu::Features::default(),
+                required_limits: eframe::wgpu::Limits {
+                    max_texture_dimension_2d: max_tex,
+                    ..eframe::wgpu::Limits::default()
+                },
+                memory_hints: eframe::wgpu::MemoryHints::MemoryUsage,
+                experimental_features: eframe::wgpu::ExperimentalFeatures::default(),
+                trace: eframe::wgpu::Trace::default(),
+            }
+        });
+
+        eframe::NativeOptions {
+            viewport,
+            persist_window: false,
+            wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
+                surface: eframe::egui_wgpu::SurfaceConfig {
+                    present_mode: eframe::wgpu::PresentMode::AutoVsync,
+                    desired_maximum_frame_latency: Some(1),
+                },
+                wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(create_new),
+                on_surface_status: Arc::new(|status| match status {
+                    eframe::wgpu::CurrentSurfaceTexture::Outdated => {
+                        eframe::egui_wgpu::SurfaceErrorAction::Reconfigure
+                    }
+                    eframe::wgpu::CurrentSurfaceTexture::Lost
+                    | eframe::wgpu::CurrentSurfaceTexture::Validation => {
+                        eframe::egui_wgpu::SurfaceErrorAction::RecreateSurface
+                    }
+                    _ => eframe::egui_wgpu::SurfaceErrorAction::SkipFrame,
+                }),
+            },
+            ..Default::default()
+        }
+    };
+    // === END: [2026-12-14] Нативный wgpu (DX12/Vulkan/WARP) на Windows для устойчивости при реконнекте RDP ===
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let native_options = eframe::NativeOptions {
         viewport,
         persist_window: false,
