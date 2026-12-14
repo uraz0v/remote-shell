@@ -1932,6 +1932,9 @@ mod tests {
             profile: p,
             portable_key_name: None,
         });
+        // === START: [2026-12-14] Изоляция теста от локального deleted_commands на диске разработчика ===
+        remote.deleted_commands = export_deleted_commands();
+        // === END: [2026-12-14] Изоляция теста от локального deleted_commands на диске разработчика ===
         let plan = build_merge_plan(&local, remote, true);
         assert!(!plan.needs_write_back());
 
