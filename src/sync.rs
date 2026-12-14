@@ -1175,6 +1175,21 @@ pub fn check_safe_auto_overwrite(
 
 // === HTTPS клиент на базе rustls + webpki-roots для GitHub API ===
 
+// === START: [2026-12-14] Явный выбор провайдера aws_lc_rs в rustls::ClientConfig::builder_with_provider ===
+fn build_rustls_client_config() -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
+    let root_store = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS protocol config error: {e}"))?
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    Ok(std::sync::Arc::new(config))
+}
+// === END: [2026-12-14] Явный выбор провайдера aws_lc_rs в rustls::ClientConfig::builder_with_provider ===
+
 fn https_request(
     method: &str,
     url: &str,
@@ -1193,16 +1208,13 @@ fn https_request(
         None => (host_port, 443),
     };
 
-    let root_store = rustls::RootCertStore {
-        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-    };
-    let config = rustls::ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
+    // === START: [2026-12-14] Использование build_rustls_client_config вместо устаревшего builder() ===
+    let config = build_rustls_client_config()?;
     let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
         .map_err(|_| format!("Некорректный хост: {host}"))?;
-    let conn = rustls::ClientConnection::new(std::sync::Arc::new(config), server_name)
+    let conn = rustls::ClientConnection::new(config, server_name)
         .map_err(|e| format!("TLS init error: {e}"))?;
+    // === END: [2026-12-14] Использование build_rustls_client_config вместо устаревшего builder() ===
 
     let tcp = std::net::TcpStream::connect((host, port))
         .map_err(|e| format!("Ошибка подключения к {host}:{port}: {e}"))?;
@@ -1536,16 +1548,13 @@ pub fn https_download_bytes(url: &str, max_redirects: u8) -> Result<Vec<u8>, Str
         None => (host_port, 443),
     };
 
-    let root_store = rustls::RootCertStore {
-        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-    };
-    let config = rustls::ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
+    // === START: [2026-12-14] Использование build_rustls_client_config вместо устаревшего builder() ===
+    let config = build_rustls_client_config()?;
     let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
         .map_err(|_| format!("Некорректный хост: {host}"))?;
-    let conn = rustls::ClientConnection::new(std::sync::Arc::new(config), server_name)
+    let conn = rustls::ClientConnection::new(config, server_name)
         .map_err(|e| format!("TLS init error: {e}"))?;
+    // === END: [2026-12-14] Использование build_rustls_client_config вместо устаревшего builder() ===
 
     let tcp = std::net::TcpStream::connect((host, port))
         .map_err(|e| format!("Ошибка подключения к {host}:{port}: {e}"))?;

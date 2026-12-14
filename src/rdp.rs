@@ -168,16 +168,12 @@ pub struct RdpSession {
 }
 
 impl RdpSession {
+    // === START: [2026-12-14] Компиляция current_pasteboard_count только на macOS (фикс clippy dead_code на Linux/Windows) ===
+    #[cfg(target_os = "macos")]
     fn current_pasteboard_count() -> i64 {
-        #[cfg(target_os = "macos")]
-        {
-            unsafe { urazov_pasteboard_change_count() }
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            0
-        }
+        unsafe { urazov_pasteboard_change_count() }
     }
+    // === END: [2026-12-14] Компиляция current_pasteboard_count только на macOS (фикс clippy dead_code на Linux/Windows) ===
 
     fn resolve_initial_geometry(
         profile: &Profile,
