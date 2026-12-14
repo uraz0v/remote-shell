@@ -155,9 +155,17 @@ impl CommandHistoryStore {
 
     pub fn record(&mut self, host_tag: &str, cmd: &str, ts: i64, increment_count: bool) -> bool {
         let trimmed = cmd.trim();
-        if !is_safe_command_to_record("", trimmed) || self.is_deleted(trimmed) {
+        if !is_safe_command_to_record("", trimmed) {
             return false;
         }
+        // === START: [2026-12-14] Авто-разблокировка команды при ручном вводе в терминале и блокировка фонового импорта ===
+        if increment_count {
+            self.deleted_commands.remove(trimmed);
+            self.hidden_builtins.retain(|b| b.trim() != trimmed);
+        } else if self.is_deleted(trimmed) {
+            return false;
+        }
+        // === END: [2026-12-14] Авто-разблокировка команды при ручном вводе в терминале и блокировка фонового импорта ===
         let host = if host_tag.trim().is_empty() {
             "local"
         } else {
@@ -253,14 +261,6 @@ impl CommandHistoryStore {
         changed
     }
 
-    pub fn clear_deleted(&mut self) -> bool {
-        if self.deleted_commands.is_empty() && self.hidden_builtins.is_empty() {
-            return false;
-        }
-        self.deleted_commands.clear();
-        self.hidden_builtins.clear();
-        true
-    }
 // === END: [2026-12-14] Сквозное удаление команды и синхронизация deleted_commands ===
 }
 
@@ -504,22 +504,6 @@ pub fn count_new_deleted_commands(incoming: &[String]) -> usize {
         .count()
 }
 
-pub fn deleted_commands_count() -> usize {
-    store_lock()
-        .lock()
-        .map(|s| s.deleted_commands.len())
-        .unwrap_or(0)
-}
-
-pub fn clear_deleted_commands() -> bool {
-    if let Ok(mut store) = store_lock().lock() {
-        if store.clear_deleted() {
-            let _ = store.save();
-            return true;
-        }
-    }
-    false
-}
 // === END: [2026-12-14] Публичные функции для синхронизации и сброса удалённых команд ===
 
 pub fn merge_sync_entries(incoming: &[CommandHistoryEntry]) -> usize {
@@ -774,8 +758,8 @@ mod tests {
         assert!(store.entries.is_empty());
         assert!(store.deleted_commands.contains("firewall-cmd --list-all"));
 
-        // Повторный импорт (из .zsh_history / saved_tabs / SFTP) не должен возвращать команду
-        assert!(!store.record("srv1", "firewall-cmd --list-all", 300, true));
+        // Фоновый импорт (saved_tabs / .zsh_history / SFTP) не должен возвращать команду
+        assert!(!store.record("srv1", "firewall-cmd --list-all", 300, false));
         let incoming = vec![super::CommandHistoryEntry {
             command: "firewall-cmd --list-all".to_string(),
             host_tag: "local".to_string(),
@@ -784,6 +768,11 @@ mod tests {
         }];
         assert_eq!(store.merge_entries(&incoming), 0);
         assert!(store.entries.is_empty());
+
+        // Живой ручной ввод команды в терминале (increment_count = true) автоматически разблокирует её
+        assert!(store.record("srv1", "firewall-cmd --list-all", 500, true));
+        assert!(!store.deleted_commands.contains("firewall-cmd --list-all"));
+        assert_eq!(store.entries.len(), 1);
     }
 // === END: [2026-12-14] Unit-тест защиты от повторного импорта удалённых команд ===
 }

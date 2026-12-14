@@ -1636,10 +1636,18 @@ impl eframe::App for SshApp {
                             write_back,
                         );
                         if plan.is_empty() {
-                            self.sync_status = Some((
-                                "✓ Все данные идентичны, изменений не требуется".to_string(),
-                                false,
-                            ));
+                            // === START: [2026-12-14] Обратная выгрузка локальных удалений команд при пустом входящем diff ===
+                            if plan.needs_write_back()
+                                && !self.profile_store.sync_config.linked_file_readonly
+                            {
+                                self.start_sync_push();
+                            } else {
+                                self.sync_status = Some((
+                                    "✓ Все данные идентичны, изменений не требуется".to_string(),
+                                    false,
+                                ));
+                            }
+                            // === END: [2026-12-14] Обратная выгрузка локальных удалений команд при пустом входящем diff ===
                         } else {
                             self.sync_merge_plan = Some(plan);
                         }

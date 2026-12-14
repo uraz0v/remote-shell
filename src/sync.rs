@@ -452,6 +452,9 @@ pub struct SyncMergePlan {
     pub key_diffs: Vec<SshKeyDiffItem>,
     pub setting_diffs: Vec<SettingDiffItem>,
     pub new_commands_count: usize,
+    // === START: [2026-12-14] Счётчик новых удалённых команд в плане слияния ===
+    pub new_deleted_commands_count: usize,
+    // === END: [2026-12-14] Счётчик новых удалённых команд в плане слияния ===
     pub merge_commands: bool,
     pub write_back_to_target: bool,
 }
@@ -464,6 +467,7 @@ impl SyncMergePlan {
             && self.key_diffs.is_empty()
             && self.setting_diffs.is_empty()
             && self.new_commands_count == 0
+            && self.new_deleted_commands_count == 0
     }
 
     // === START: [2026-12-09] Определение необходимости обратной записи после слияния ===
@@ -737,6 +741,7 @@ pub fn build_merge_plan(
     }
 
     let new_commands_count = count_new_sync_entries(&remote.command_history);
+    let new_deleted_commands_count = count_new_deleted_commands(&remote.deleted_commands);
 
     SyncMergePlan {
         remote_device: remote.device_name.clone(),
@@ -748,6 +753,7 @@ pub fn build_merge_plan(
         key_diffs,
         setting_diffs,
         new_commands_count,
+        new_deleted_commands_count,
         merge_commands: true,
         write_back_to_target,
     }
@@ -839,13 +845,18 @@ pub fn apply_merge_plan(store: &mut ProfileStore, plan: &SyncMergePlan) {
         }
     }
 
-    if count_new_deleted_commands(&plan.remote_bundle.deleted_commands) > 0 {
-        merge_sync_deleted_commands(&plan.remote_bundle.deleted_commands);
+    // === START: [2026-12-14] Применение удалённых и новых команд автодополнения при слиянии ===
+    if plan.merge_commands {
+        if plan.new_deleted_commands_count > 0
+            || count_new_deleted_commands(&plan.remote_bundle.deleted_commands) > 0
+        {
+            merge_sync_deleted_commands(&plan.remote_bundle.deleted_commands);
+        }
+        if plan.new_commands_count > 0 {
+            merge_sync_entries(&plan.remote_bundle.command_history);
+        }
     }
-
-    if plan.merge_commands && plan.new_commands_count > 0 {
-        merge_sync_entries(&plan.remote_bundle.command_history);
-    }
+    // === END: [2026-12-14] Применение удалённых и новых команд автодополнения при слиянии ===
 
     store.sync_config.last_synced_at = Some(chrono::Local::now().timestamp());
     let _ = store.save();
@@ -1955,5 +1966,23 @@ mod tests {
         assert!(is_newer_version("v1.0.0", "0.9.9"));
     }
 // === END: [2026-12-14] Юнит-тест семантического сравнения версий ===
+
+// === START: [2026-12-14] Юнит-тест обнаружения удалённых команд в плане слияния ===
+    #[test]
+    fn merge_plan_detects_remote_deleted_commands() {
+        let local = ProfileStore::default();
+        let mut remote = SyncBundle {
+            deleted_commands: export_deleted_commands(),
+            ..Default::default()
+        };
+        remote
+            .deleted_commands
+            .push("__unit_test_deleted_cmd_v024__".to_string());
+
+        let plan = build_merge_plan(&local, remote, false);
+        assert_eq!(plan.new_deleted_commands_count, 1);
+        assert!(!plan.is_empty());
+    }
+// === END: [2026-12-14] Юнит-тест обнаружения удалённых команд в плане слияния ===
 }
 // === END: [2026-12-08] Сквозная синхронизация настроек (PBKDF2-HMAC-SHA256 + AES-256-GCM, SFTP, Облака/Шары/SAF, Diff & Merge) ===

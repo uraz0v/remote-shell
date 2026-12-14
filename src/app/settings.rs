@@ -447,36 +447,22 @@ impl SshApp {
 
 // === START: [2026-12-08] Выбор режима интерактивного автодополнения команд ===
                                 ui.label("Автодополнение команд:");
-                                ui.horizontal_wrapped(|ui| {
-                                    egui::ComboBox::from_id_salt("autocomplete_mode_combo")
-                                        .selected_text(self.profile_store.autocomplete_mode.label())
-                                        .show_ui(ui, |ui| {
-                                            for &mode in AutocompleteMode::all() {
-                                                if ui
-                                                    .selectable_label(
-                                                        self.profile_store.autocomplete_mode == mode,
-                                                        mode.label(),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    self.profile_store.autocomplete_mode = mode;
-                                                    save_now = true;
-                                                }
+                                egui::ComboBox::from_id_salt("autocomplete_mode_combo")
+                                    .selected_text(self.profile_store.autocomplete_mode.label())
+                                    .show_ui(ui, |ui| {
+                                        for &mode in AutocompleteMode::all() {
+                                            if ui
+                                                .selectable_label(
+                                                    self.profile_store.autocomplete_mode == mode,
+                                                    mode.label(),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.profile_store.autocomplete_mode = mode;
+                                                save_now = true;
                                             }
-                                        });
-                                    let hidden_n = crate::autocomplete::deleted_commands_count();
-                                    if hidden_n > 0
-                                        && ui
-                                            .small_button(format!("Сбросить удалённые ({hidden_n})"))
-                                            .on_hover_text(
-                                                "Разрешить ранее удалённым командам снова появляться в подсказках",
-                                            )
-                                            .clicked()
-                                        && crate::autocomplete::clear_deleted_commands()
-                                    {
-                                        self.mark_sync_dirty();
-                                    }
-                                });
+                                        }
+                                    });
                                 ui.end_row();
 // === END: [2026-12-08] Выбор режима интерактивного автодополнения команд ===
 
@@ -2659,15 +2645,22 @@ impl SshApp {
                             ui.add_space(6.0);
                         }
 
-                        if plan.new_commands_count > 0 {
-                            ui.checkbox(
-                                &mut plan.merge_commands,
-                                format!(
-                                    "⌨ Объединить историю автодополнения (+{} новых команд)",
-                                    plan.new_commands_count
+                        // === START: [2026-12-14] Отображение новых и удалённых команд автодополнения в окне Diff & Merge ===
+                        if plan.new_commands_count > 0 || plan.new_deleted_commands_count > 0 {
+                            let label = match (plan.new_commands_count, plan.new_deleted_commands_count) {
+                                (add, del) if add > 0 && del > 0 => format!(
+                                    "⌨ Синхронизировать автодополнение (+{add} новых, −{del} удалённых команд)"
                                 ),
-                            );
+                                (add, _) if add > 0 => {
+                                    format!("⌨ Объединить историю автодополнения (+{add} новых команд)")
+                                }
+                                (_, del) => {
+                                    format!("⌨ Синхронизировать удаление команд автодополнения (−{del} удалённых)")
+                                }
+                            };
+                            ui.checkbox(&mut plan.merge_commands, label);
                         }
+                        // === END: [2026-12-14] Отображение новых и удалённых команд автодополнения в окне Diff & Merge ===
                     });
 
                 ui.separator();
