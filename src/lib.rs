@@ -1011,6 +1011,24 @@ pub fn android_main(app: winit::platform::android::activity::AndroidApp) {
 // === END: [2026-12-01] Общая библиотека Urazov SSH с точками входа для Desktop и Android (NativeActivity) ===
 
 
+// === START: [2026-12-15] Кроссплатформенная проверка аппаратного wgpu-адаптера без InstanceDescriptor::default() (wgpu 30) ===
+#[cfg(any(target_os = "windows", all(test, target_os = "macos")))]
+fn has_hardware_wgpu_adapter(backends: eframe::wgpu::Backends) -> bool {
+    let mut desc = eframe::wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = backends;
+    let instance = eframe::wgpu::Instance::new(desc);
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .map(|rt| {
+            let adapters = rt.block_on(instance.enumerate_adapters(backends));
+            adapters
+                .iter()
+                .any(|a| !matches!(a.get_info().device_type, eframe::wgpu::DeviceType::Cpu))
+        })
+        .unwrap_or(false)
+}
+// === END: [2026-12-15] Кроссплатформенная проверка аппаратного wgpu-адаптера без InstanceDescriptor::default() (wgpu 30) ===
+
 // === START: [2026-12-15] Выбор рендерера Windows (glow в RDP/WARP, wgpu на аппаратном GPU) и watcher WM_WTSSESSION_CHANGE ===
 #[cfg(target_os = "windows")]
 mod win_rdp_gfx {
@@ -1131,24 +1149,11 @@ mod win_rdp_gfx {
         if unsafe { GetSystemMetrics(0x1000 /* SM_REMOTESESSION */) } != 0 {
             return true;
         }
-        let instance = eframe::wgpu::Instance::new(eframe::wgpu::InstanceDescriptor {
-            backends: eframe::wgpu::Backends::DX12 | eframe::wgpu::Backends::VULKAN,
-            ..Default::default()
-        });
-        let has_hw_gpu = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .map(|rt| {
-                let adapters = rt.block_on(
-                    instance.enumerate_adapters(
-                        eframe::wgpu::Backends::DX12 | eframe::wgpu::Backends::VULKAN,
-                    ),
-                );
-                adapters
-                    .iter()
-                    .any(|a| !matches!(a.get_info().device_type, eframe::wgpu::DeviceType::Cpu))
-            })
-            .unwrap_or(false);
-        !has_hw_gpu
+        // === START: [2026-12-15] Использование общего хелпера has_hardware_wgpu_adapter (wgpu 30) ===
+        !super::has_hardware_wgpu_adapter(
+            eframe::wgpu::Backends::DX12 | eframe::wgpu::Backends::VULKAN,
+        )
+        // === END: [2026-12-15] Использование общего хелпера has_hardware_wgpu_adapter (wgpu 30) ===
     }
 
     pub fn start_watcher() {
@@ -1219,3 +1224,13 @@ pub fn mark_windows_gl_restarting() {
     win_rdp_gfx::WINDOWS_GL_RESTARTING.store(true, std::sync::atomic::Ordering::Release);
 }
 // === END: [2026-12-15] Выбор рендерера Windows (glow в RDP/WARP, wgpu на аппаратном GPU) и watcher WM_WTSSESSION_CHANGE ===
+
+// === START: [2026-12-15] Тест компиляции и вызова has_hardware_wgpu_adapter на macOS (Metal) ===
+#[cfg(all(test, target_os = "macos"))]
+mod wgpu_probe_tests {
+    #[test]
+    fn metal_wgpu_adapter_probe_runs_cleanly() {
+        let _ = super::has_hardware_wgpu_adapter(eframe::wgpu::Backends::METAL);
+    }
+}
+// === END: [2026-12-15] Тест компиляции и вызова has_hardware_wgpu_adapter на macOS (Metal) ===
