@@ -1634,6 +1634,29 @@ pub fn cleanup_old_update_artifacts() {
             let _ = std::fs::remove_file(old);
         }
     }
+    // === START: [2026-12-15] Очистка старых временных папок rs_update_* на macOS ===
+    #[cfg(target_os = "macos")]
+    if let Ok(rd) = std::fs::read_dir(std::env::temp_dir()) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let is_upd = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.starts_with("rs_update_"));
+            if is_upd && p.is_dir() {
+                let stale = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age > std::time::Duration::from_secs(600));
+                if stale {
+                    let _ = std::fs::remove_dir_all(p);
+                }
+            }
+        }
+    }
+    // === END: [2026-12-15] Очистка старых временных папок rs_update_* на macOS ===
 }
 
 pub fn install_github_release(info: &ReleaseInfo) -> Result<SelfUpdateOutcome, String> {
@@ -1699,23 +1722,28 @@ pub fn install_github_release(info: &ReleaseInfo) -> Result<SelfUpdateOutcome, S
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| std::path::PathBuf::from("/Applications/Remote Shell.app"));
 
-// === START: [2026-12-14] Надёжная замена .app через ditto, снятие xattr и запуск на том же значке Dock ===
+// === START: [2026-12-15] Надёжная замена .app на macOS (без сбоя на root:wheel .old и с авто-запросом прав при необходимости) ===
         let pid = std::process::id();
+        let bak_path = tmp_root.join(format!("prev_{pid}.app"));
+        let legacy_old = format!("{}.old", target_app.display());
         let script = format!(
             "while kill -0 {pid} 2>/dev/null; do sleep 0.2; done; \
-             rm -rf \"{bak}\" && \
-             (if [ -e \"{dst}\" ]; then mv \"{dst}\" \"{bak}\"; fi) && \
-             ditto \"{src}\" \"{dst}\" && \
-             xattr -cr \"{dst}\" && \
-             rm -rf \"{bak}\" \"{tmp}\" && \
+             rm -rf \"{legacy_old}\" 2>/dev/null || true; \
+             if ! ((if [ -e \"{dst}\" ]; then mv \"{dst}\" \"{bak}\"; fi) && ditto \"{src}\" \"{dst}\"); then \
+                 osascript -e 'do shell script \"rm -rf \\\"{dst}\\\" \\\"{legacy_old}\\\" && ditto \\\"{src}\\\" \\\"{dst}\\\" && xattr -cr \\\"{dst}\\\"\" with administrator privileges' >/dev/null 2>&1 || true; \
+             fi; \
+             xattr -cr \"{dst}\" 2>/dev/null || true; \
+             codesign --force --deep --sign - \"{dst}\" 2>/dev/null || true; \
+             rm -rf \"{bak}\" \"{tmp}\" 2>/dev/null || true; \
              open \"{dst}\"",
             pid = pid,
             src = new_app.display(),
             dst = target_app.display(),
-            bak = format!("{}.old", target_app.display()),
+            bak = bak_path.display(),
+            legacy_old = legacy_old,
             tmp = tmp_root.display(),
         );
-// === END: [2026-12-14] Надёжная замена .app через ditto, снятие xattr и запуск на том же значке Dock ===
+// === END: [2026-12-15] Надёжная замена .app на macOS (без сбоя на root:wheel .old и с авто-запросом прав при необходимости) ===
         std::process::Command::new("sh")
             .args(["-c", &script])
             .spawn()

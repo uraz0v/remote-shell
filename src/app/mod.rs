@@ -237,6 +237,12 @@ pub struct SshApp {
     pub sync_show_backups_modal: bool,
     pub sync_gist_revisions: Vec<crate::sync::GistRevision>,
     pub update_release_info: Option<crate::sync::ReleaseInfo>,
+    // === START: [2026-12-15] Разделение статуса обновления от синхронизации и флаг быстрого рестарта ===
+    pub update_busy: bool,
+    pub update_status: Option<(String, bool)>,
+    pub update_rx: Option<std::sync::mpsc::Receiver<SyncBgEvent>>,
+    pub restarting_immediately: bool,
+    // === END: [2026-12-15] Разделение статуса обновления от синхронизации и флаг быстрого рестарта ===
     // === END: [2026-12-09] Поля авто-синхронизации, GitHub Gist и проверки релизов ===
 // === END: [2026-12-08] Состояние автодополнения команд и синхронизации в SshApp ===
 }
@@ -372,6 +378,10 @@ impl SshApp {
             sync_show_backups_modal: false,
             sync_gist_revisions: Vec::new(),
             update_release_info: None,
+            update_busy: false,
+            update_status: None,
+            update_rx: None,
+            restarting_immediately: false,
         };
 
         let tabs_store = SavedTabsStore::load_with_legacy(&mut app.profile_store);
@@ -1401,25 +1411,43 @@ impl eframe::App for SshApp {
     }
 // === END: [2026-12-01] Перехват и нормализация ввода Android (IME, Cmd+Space EN/RU, Esc в полях, F1-F12) ===
 
-// === START: [2026-12-14] Адаптация App::on_exit под wgpu на macOS/Windows/Android и glow на Linux ===
-    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "android"))]
+// === START: [2026-12-15] Адаптация App::on_exit под wgpu на macOS/Android и glow на Windows/Linux ===
+    #[cfg(any(target_os = "macos", target_os = "android"))]
     fn on_exit(&mut self) {
         self.save_tabs_state();
         self.flush_pending_config_save(true);
-        self.flush_auto_sync_on_exit();
+        if !self.restarting_immediately {
+            self.flush_auto_sync_on_exit();
+        }
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "android")))]
+    #[cfg(not(any(target_os = "macos", target_os = "android")))]
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_tabs_state();
         self.flush_pending_config_save(true);
-        self.flush_auto_sync_on_exit();
+        if !self.restarting_immediately {
+            self.flush_auto_sync_on_exit();
+        }
     }
-// === END: [2026-12-14] Адаптация App::on_exit под wgpu на macOS/Windows/Android и glow на Linux ===
+// === END: [2026-12-15] Адаптация App::on_exit под wgpu на macOS/Android и glow на Windows/Linux ===
 
 // === START: [2026-11-30] Адаптация eframe::App::ui под egui/eframe 0.37 ===
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = &ui.ctx().clone();
+        // === START: [2026-12-15] Прозрачный рестарт Windows OpenGL (glow) при реконнекте RDP ===
+        #[cfg(target_os = "windows")]
+        if crate::take_windows_gl_restart_req() {
+            self.save_tabs_state();
+            self.flush_pending_config_save(true);
+            crate::mark_windows_gl_restarting();
+            self.restarting_immediately = true;
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::process::Command::new(exe).spawn();
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        // === END: [2026-12-15] Прозрачный рестарт Windows OpenGL (glow) при реконнекте RDP ===
 // === START: [2026-12-01] Приём Esc и результата системного выбора ключа Android в начале кадра ===
         #[cfg(target_os = "android")]
         {
@@ -1540,7 +1568,12 @@ impl eframe::App for SshApp {
             })
             .unwrap_or(false);
 
-        if !modal_open && !wants_kb_elsewhere && !active_rdp_auth && !self.tabs.is_empty() {
+        if !modal_open
+            && !wants_kb_elsewhere
+            && !active_rdp_auth
+            && !self.tabs.is_empty()
+            && ctx.memory(|m| m.focused() != Some(term_id))
+        {
             ctx.memory_mut(|m| {
                 m.request_focus(term_id);
                 m.set_focus_lock_filter(
@@ -1622,6 +1655,36 @@ impl eframe::App for SshApp {
                 self.start_sync_pull_and_diff(true);
             }
         }
+
+        // === START: [2026-12-15] Опрос отдельного канала update_rx для проверки/установки обновлений ===
+        if let Some(rx) = &self.update_rx {
+            if let Ok(ev) = rx.try_recv() {
+                self.update_busy = false;
+                self.update_rx = None;
+                match ev {
+                    SyncBgEvent::ReleaseChecked(info) => {
+                        self.update_release_info = Some(info);
+                    }
+                    SyncBgEvent::UpdateFinished(outcome) => match outcome {
+                        crate::sync::SelfUpdateOutcome::RestartRequired => {
+                            self.restarting_immediately = true;
+                            self.save_config_now();
+                            self.save_tabs_state();
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        crate::sync::SelfUpdateOutcome::DownloadedTo(path) => {
+                            self.update_status =
+                                Some((format!("✓ Пакет обновления сохранён: {path}"), false));
+                        }
+                    },
+                    SyncBgEvent::Error(err) => {
+                        self.update_status = Some((format!("⚠ {err}"), true));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // === END: [2026-12-15] Опрос отдельного канала update_rx для проверки/установки обновлений ===
 
         if let Some(rx) = &self.sync_rx {
             if let Ok(ev) = rx.try_recv() {
@@ -1978,28 +2041,19 @@ impl eframe::App for SshApp {
             }
         }
 
-        let recently_active_output = self.tabs.iter().any(|t| {
-            t.panes
-                .iter()
-                .any(|p| p.terminal.last_output_elapsed_ms() < 1500)
-        });
+        // === START: [2026-12-15] Убран холостой 25мс таймер при простое и модалках (снижение нагрузки CPU в RDP) ===
         let has_input_events = ctx.input(|i| !i.events.is_empty());
-        let mut repaint_ms = if recently_active_output || has_input_events || modal_open {
-            25
-        } else {
-            1000
-        };
-        if self.config_dirty_since.is_some() {
+        let mut repaint_ms = if has_input_events { 25 } else { 2500 };
+        if self.config_dirty_since.is_some() || self.rdp_notice.is_some() {
             repaint_ms = repaint_ms.min(250);
         }
-        if self.sync_auto_dirty_since.is_some() {
+        if self.sync_auto_dirty_since.is_some()
+            || self.pending_wake_probe_at.is_some()
+            || !self.sync_startup_checked
+        {
             repaint_ms = repaint_ms.min(500);
         }
-// === START: [2026-12-01] Экономный repaint: не учащаем кадры в фоне при ожидании авто-реконнекта ===
-        if self.pending_wake_probe_at.is_some() {
-            repaint_ms = repaint_ms.min(500);
-        }
-// === END: [2026-12-01] Экономный repaint: не учащаем кадры в фоне при ожидании авто-реконнекта ===
+        // === END: [2026-12-15] Убран холостой 25мс таймер при простое и модалках (снижение нагрузки CPU в RDP) ===
         ctx.request_repaint_after(Duration::from_millis(repaint_ms));
     }
 }

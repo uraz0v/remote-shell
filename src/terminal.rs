@@ -612,6 +612,10 @@ struct LineTimestamps {
     total_scrolled: u64,
     stamps: BTreeMap<u64, LineStamp>,
     last_raw_ts_sec: i64,
+    // === START: [2026-12-15] Сохранение восстановленной истории при стартовом \x1b[2J (Windows ConPTY) ===
+    restored_preview_lines: usize,
+    restored_pushed_to_sb: bool,
+    // === END: [2026-12-15] Сохранение восстановленной истории при стартовом \x1b[2J (Windows ConPTY) ===
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -680,6 +684,172 @@ fn next_safe_subchunk(chunk: &[u8], start: usize, max_newlines: usize) -> usize 
     chunk.len()
 }
 
+// === START: [2026-12-15] Прокрутка живых строк в scrollback при \x1b[2J и очистка пустых меток времени ===
+fn last_non_empty_live_row(parser: &mut Parser) -> Option<u16> {
+    let old_sb = parser.screen().scrollback();
+    parser.screen_mut().set_scrollback(0);
+    let screen = parser.screen();
+    let (rows_nz, cols_nz) = screen.size();
+    let (rows, cols) = (rows_nz.get(), cols_nz.get());
+    let mut found = None;
+    for r in (0..rows).rev() {
+        let has_text = (0..cols).any(|c| {
+            screen
+                .cell(r, c)
+                .is_some_and(|cell| cell.has_contents() && cell.contents() != " ")
+        });
+        if has_text {
+            found = Some(r);
+            break;
+        }
+    }
+    parser.screen_mut().set_scrollback(old_sb);
+    found
+}
+
+fn scroll_live_rows_to_scrollback(
+    parser: &mut Parser,
+    ts: &mut LineTimestamps,
+    lines_to_scroll: usize,
+) {
+    if lines_to_scroll == 0 || parser.screen().alternate_screen() {
+        return;
+    }
+    let rows = parser.screen().size().0.get();
+    parser.screen_mut().set_scrollback(usize::MAX);
+    let prev_max_sb = parser.screen().scrollback();
+    parser
+        .screen_mut()
+        .set_scrollback(if prev_max_sb > 0 { 1 } else { 0 });
+
+    let mut feed = format!("\x1b[{rows};1H");
+    for _ in 0..lines_to_scroll {
+        feed.push('\n');
+    }
+    parser.process(feed.as_bytes());
+
+    let scrolled = if prev_max_sb > 0 {
+        parser.screen().scrollback().saturating_sub(1)
+    } else {
+        parser.screen_mut().set_scrollback(usize::MAX);
+        parser.screen().scrollback()
+    };
+    parser.screen_mut().set_scrollback(0);
+    ts.total_scrolled += scrolled as u64;
+}
+
+fn find_csi_clear_screen(buf: &[u8]) -> Option<(usize, u8)> {
+    let mut i = 0usize;
+    while i + 3 < buf.len() {
+        if buf[i] == 0x1b && buf[i + 1] == b'[' && buf[i + 3] == b'J' {
+            if buf[i + 2] == b'2' {
+                return Some((i, b'2'));
+            }
+            if buf[i + 2] == b'3' {
+                return Some((i, b'3'));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn process_subchunk_no_clear(
+    parser: &mut Parser,
+    ts: &mut LineTimestamps,
+    sub: &[u8],
+    now_sec: i64,
+    sb_cap: usize,
+) {
+    if sub.is_empty() {
+        return;
+    }
+    if parser.screen().alternate_screen() {
+        parser.process(sub);
+        return;
+    }
+
+    let saved_sb = parser.screen().scrollback();
+    let prev_row = parser.screen().cursor_position().0;
+    parser.screen_mut().set_scrollback(usize::MAX);
+    let prev_max_sb = parser.screen().scrollback();
+    parser
+        .screen_mut()
+        .set_scrollback(if prev_max_sb > 0 { 1 } else { 0 });
+
+    parser.process(sub);
+
+    if parser.screen().alternate_screen() {
+        return;
+    }
+
+    let scrolled = if prev_max_sb > 0 {
+        parser.screen().scrollback().saturating_sub(1)
+    } else {
+        parser.screen_mut().set_scrollback(usize::MAX);
+        parser.screen().scrollback()
+    };
+
+    parser.screen_mut().set_scrollback(usize::MAX);
+    let new_max_sb = parser.screen().scrollback();
+    let restore_sb = if saved_sb == 0 {
+        0
+    } else {
+        (saved_sb + scrolled).min(new_max_sb)
+    };
+    parser.screen_mut().set_scrollback(restore_sb);
+
+    let prev_base = ts.total_scrolled;
+    ts.total_scrolled += scrolled as u64;
+    let cur_row = parser.screen().cursor_position().0;
+    let start_abs = prev_base + prev_row as u64;
+    let end_abs = ts.total_scrolled + cur_row as u64;
+
+    if end_abs >= start_abs {
+        let from_abs = if end_abs - start_abs <= 512 {
+            start_abs
+        } else {
+            end_abs.saturating_sub(512)
+        };
+        for abs_r in from_abs..=end_abs {
+            if now_sec > 0 {
+                ts.stamps
+                    .entry(abs_r)
+                    .and_modify(|st| {
+                        if !st.is_command {
+                            st.unix_secs = now_sec;
+                        }
+                    })
+                    .or_insert(LineStamp {
+                        unix_secs: now_sec,
+                        is_command: false,
+                    });
+            } else if ts.stamps.get(&abs_r).is_some_and(|s| !s.is_command) {
+                ts.stamps.remove(&abs_r);
+            }
+        }
+    } else if now_sec > 0 {
+        ts.stamps
+            .entry(end_abs)
+            .and_modify(|st| {
+                if !st.is_command {
+                    st.unix_secs = now_sec;
+                }
+            })
+            .or_insert(LineStamp {
+                unix_secs: now_sec,
+                is_command: false,
+            });
+    } else if ts.stamps.get(&end_abs).is_some_and(|s| !s.is_command) {
+        ts.stamps.remove(&end_abs);
+    }
+
+    let keep_from = ts.total_scrolled.saturating_sub(sb_cap as u64 + 64);
+    if ts.stamps.keys().next().is_some_and(|&k| k < keep_from) {
+        ts.stamps = ts.stamps.split_off(&keep_from);
+    }
+}
+
 fn process_chunk_tracking_scroll(
     parser: &mut Parser,
     ts: &mut LineTimestamps,
@@ -694,95 +864,81 @@ fn process_chunk_tracking_scroll(
     let mut pos = 0usize;
     while pos < chunk.len() {
         let end = next_safe_subchunk(chunk, pos, max_newlines);
-        let sub = &chunk[pos..end];
+        let mut sub = &chunk[pos..end];
         pos = end;
 
-        if parser.screen().alternate_screen() {
-            parser.process(sub);
-            continue;
-        }
-
-        let saved_sb = parser.screen().scrollback();
-        let prev_row = parser.screen().cursor_position().0;
-        parser.screen_mut().set_scrollback(usize::MAX);
-        let prev_max_sb = parser.screen().scrollback();
-        parser
-            .screen_mut()
-            .set_scrollback(if prev_max_sb > 0 { 1 } else { 0 });
-
-        parser.process(sub);
-
-        if parser.screen().alternate_screen() {
-            continue;
-        }
-
-        let scrolled = if prev_max_sb > 0 {
-            parser.screen().scrollback().saturating_sub(1)
-        } else {
-            parser.screen_mut().set_scrollback(usize::MAX);
-            parser.screen().scrollback()
-        };
-
-        parser.screen_mut().set_scrollback(usize::MAX);
-        let new_max_sb = parser.screen().scrollback();
-        let restore_sb = if saved_sb == 0 {
-            0
-        } else {
-            (saved_sb + scrolled).min(new_max_sb)
-        };
-        parser.screen_mut().set_scrollback(restore_sb);
-
-        let prev_base = ts.total_scrolled;
-        ts.total_scrolled += scrolled as u64;
-        let cur_row = parser.screen().cursor_position().0;
-        let start_abs = prev_base + prev_row as u64;
-        let end_abs = ts.total_scrolled + cur_row as u64;
-
-        if end_abs >= start_abs {
-            let from_abs = if end_abs - start_abs <= 512 {
-                start_abs
-            } else {
-                end_abs.saturating_sub(512)
-            };
-            for abs_r in from_abs..=end_abs {
-                if now_sec > 0 {
-                    ts.stamps
-                        .entry(abs_r)
-                        .and_modify(|st| {
-                            if !st.is_command {
-                                st.unix_secs = now_sec;
+        while !sub.is_empty() {
+            if let Some((seq_idx, kind)) = find_csi_clear_screen(sub) {
+                process_subchunk_no_clear(parser, ts, &sub[..seq_idx], now_sec, sb_cap);
+                if !parser.screen().alternate_screen() {
+                    if kind == b'2' {
+                        if ts.restored_preview_lines > 0 {
+                            if !ts.restored_pushed_to_sb {
+                                if let Some(last_r) = last_non_empty_live_row(parser) {
+                                    scroll_live_rows_to_scrollback(
+                                        parser,
+                                        ts,
+                                        (last_r as usize) + 1,
+                                    );
+                                }
+                                ts.restored_pushed_to_sb = true;
                             }
-                        })
-                        .or_insert(LineStamp {
-                            unix_secs: now_sec,
-                            is_command: false,
-                        });
-                } else if ts.stamps.get(&abs_r).is_some_and(|s| !s.is_command) {
-                    ts.stamps.remove(&abs_r);
-                }
-            }
-        } else if now_sec > 0 {
-            ts.stamps
-                .entry(end_abs)
-                .and_modify(|st| {
-                    if !st.is_command {
-                        st.unix_secs = now_sec;
+                            parser.process(b"\x1b[2J");
+                            let _ = ts.stamps.split_off(&ts.total_scrolled);
+                            parser.screen_mut().set_scrollback(usize::MAX);
+                            let max_sb = parser.screen().scrollback();
+                            let rows = parser.screen().size().0.get() as usize;
+                            let preview_sb = ts
+                                .restored_preview_lines
+                                .min(max_sb)
+                                .min(rows.saturating_sub(4));
+                            parser.screen_mut().set_scrollback(preview_sb);
+                        } else {
+                            if let Some(last_r) = last_non_empty_live_row(parser) {
+                                scroll_live_rows_to_scrollback(
+                                    parser,
+                                    ts,
+                                    (last_r as usize) + 1,
+                                );
+                            }
+                            parser.process(b"\x1b[2J");
+                            let _ = ts.stamps.split_off(&ts.total_scrolled);
+                        }
+                    } else {
+                        parser.process(b"\x1b[3J");
+                        ts.total_scrolled = 0;
+                        ts.stamps.clear();
+                        ts.restored_preview_lines = 0;
+                        ts.restored_pushed_to_sb = false;
                     }
-                })
-                .or_insert(LineStamp {
-                    unix_secs: now_sec,
-                    is_command: false,
-                });
-        } else if ts.stamps.get(&end_abs).is_some_and(|s| !s.is_command) {
-            ts.stamps.remove(&end_abs);
+                } else {
+                    parser.process(&sub[seq_idx..seq_idx + 4]);
+                }
+                sub = &sub[seq_idx + 4..];
+            } else {
+                process_subchunk_no_clear(parser, ts, sub, now_sec, sb_cap);
+                break;
+            }
         }
+    }
 
-        let keep_from = ts.total_scrolled.saturating_sub(sb_cap as u64 + 64);
-        if ts.stamps.keys().next().is_some_and(|&k| k < keep_from) {
-            ts.stamps = ts.stamps.split_off(&keep_from);
+    if !parser.screen().alternate_screen()
+        && ts.restored_preview_lines > 0
+        && ts.restored_pushed_to_sb
+    {
+        let cur_row = parser.screen().cursor_position().0 as usize;
+        let rows = parser.screen().size().0.get() as usize;
+        let cur_sb = parser.screen().scrollback();
+        if cur_row + cur_sb >= rows {
+            let new_sb = (rows.saturating_sub(1)).saturating_sub(cur_row);
+            parser.screen_mut().set_scrollback(new_sb);
+            if new_sb == 0 {
+                ts.restored_preview_lines = 0;
+            }
         }
     }
 }
+// === END: [2026-12-15] Прокрутка живых строк в scrollback при \x1b[2J и очистка пустых меток времени ===
 
 fn mark_command_on_parser(parser: &Parser, ts: &mut LineTimestamps, now_sec: i64) -> bool {
     let screen = parser.screen();
@@ -1635,9 +1791,12 @@ impl SharedTerminal {
             hist.extend(&buf);
             trim_raw_history(&mut hist, max_raw_history_bytes());
         }
+        let restored_count = filtered.len() + 2;
         let sb_cap = GLOBAL_SCROLLBACK_LINES.load(Ordering::Relaxed);
         if let (Ok(mut parser), Ok(mut ts)) = (self.parser.lock(), self.timestamps.lock()) {
             replay_history_with_timestamps(&buf, &mut parser, &mut ts, 0, sb_cap);
+            ts.restored_preview_lines = restored_count;
+            ts.restored_pushed_to_sb = false;
         }
         self.output_seq.fetch_add(1, Ordering::Relaxed);
         self.request_repaint();
@@ -1648,15 +1807,18 @@ impl SharedTerminal {
             return None;
         };
         let screen = parser.screen();
-        if screen.alternate_screen() || screen.scrollback() > 0 || screen.hide_cursor() {
+        let sb = screen.scrollback();
+        if screen.alternate_screen() || screen.hide_cursor() {
             return None;
         }
         let (rows_nz, cols_nz) = screen.size();
         let (rows, cols) = (rows_nz.get(), cols_nz.get());
         let (cur_row, cur_col) = screen.cursor_position();
-        if cur_row >= rows || cur_col >= cols {
+        let vis_cur_row = (cur_row as usize) + sb;
+        if vis_cur_row >= (rows as usize) || cur_col >= cols {
             return None;
         }
+        let sb_u16 = sb as u16;
 
         let mut start_r = cur_row;
         while start_r > 0 && screen.row_wrapped(start_r - 1) {
@@ -1672,7 +1834,7 @@ impl SharedTerminal {
         for r in start_r..=end_r {
             for c in 0..cols {
                 let ch_str = screen
-                    .cell(r, c)
+                    .cell(r + sb_u16, c)
                     .filter(|cell| !cell.is_wide_continuation())
                     .map(|cell| {
                         if cell.has_contents() {
@@ -1712,6 +1874,11 @@ impl SharedTerminal {
                 }
             }
         }
+        if best_split.is_none() && before_cursor.contains(":\\") {
+            if let Some(pos) = before_cursor.find('>') {
+                best_split = Some(pos + 1);
+            }
+        }
         let split_idx = best_split?;
         let prompt_prefix = before_cursor[..split_idx].to_string();
         let typed_before_cursor = before_cursor[split_idx..].to_string();
@@ -1721,7 +1888,7 @@ impl SharedTerminal {
             prompt_prefix,
             typed_before_cursor,
             tail_after_cursor,
-            cursor_row: cur_row,
+            cursor_row: cur_row + sb_u16,
             cursor_col: cur_col,
         })
     }
@@ -2945,6 +3112,42 @@ mod tests {
         assert!(!re_saved.iter().any(|e| super::is_history_banner_line(&e.text)));
     }
 // === END: [2026-12-08] Unit-тест сохранения и восстановления истории с точными метками времени и reflow ===
+
+// === START: [2026-12-15] Тест сохранения восстановленной истории и очистки пустых меток при стартовом \x1b[2J (ConPTY) ===
+    #[test]
+    fn conpty_clear_screen_preserves_restored_history_and_clears_blank_stamps() {
+        let term = SharedTerminal::new(80, 24);
+        term.load_saved_history(&[
+            crate::profile::SavedHistoryLine {
+                text: "PS C:\\Users\\USER> ping 1.1.1.1".to_string(),
+                fmt: None,
+                ts: Some(1_700_000_100),
+                cmd: true,
+            },
+            crate::profile::SavedHistoryLine {
+                text: "PS C:\\Users\\USER> ipconfig".to_string(),
+                fmt: None,
+                ts: Some(1_700_000_200),
+                cmd: true,
+            },
+        ]);
+
+        let _ = term.write_bytes_with_replies(b"\x1b[2J\x1b[HPS C:\\Users\\USER> ");
+        let _ = term.write_bytes_with_replies(b"\x1b[2J\x1b[HPS C:\\Users\\USER> ");
+
+        let lines = term.get_history_entries(100);
+        let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+        assert!(texts.iter().any(|t| t.contains("ping 1.1.1.1")));
+        assert!(texts.iter().any(|t| t.contains("ipconfig")));
+        assert!(texts.iter().any(|t| t.contains("PS C:\\Users\\USER>")));
+
+        let sb = term.parser.lock().unwrap().screen().scrollback();
+        let stamps = term.visible_line_stamps(24, sb);
+        assert!(stamps.iter().flatten().any(|s| s.unix_secs == 1_700_000_100));
+        assert!(stamps[23].is_none());
+        assert!(stamps[20].is_none());
+    }
+// === END: [2026-12-15] Тест сохранения восстановленной истории и очистки пустых меток при стартовом \x1b[2J (ConPTY) ===
 }
 // === END: [2026-11-30] Unit-тесты подсветки, прогресса и безопасной обрезки raw_history ===
 // === END: [2026-11-27] Семантическая подсветка вывода терминала (IPv4, IPv6, MAC, URL, ошибки и статусы) ===

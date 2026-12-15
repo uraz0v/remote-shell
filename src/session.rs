@@ -2254,7 +2254,10 @@ impl Session {
 // === START: [2026-11-27] Сброс scrollback в 0 при вводе с клавиатуры ===
     pub fn send_input(&mut self, data: &[u8]) {
         if let Ok(mut p) = self.terminal.parser.lock() {
-            if p.screen().scrollback() > 0 {
+            let sb = p.screen().scrollback();
+            let rows = p.screen().size().0.get() as usize;
+            let cur_row = p.screen().cursor_position().0 as usize;
+            if sb > 0 && cur_row + sb >= rows {
                 p.screen_mut().set_scrollback(0);
             }
         }
@@ -2501,7 +2504,10 @@ fn has_error_keyword(text: &str, keywords_csv: &str) -> bool {
 
     pub fn send_paste_safe(&self, text: &str) {
         if let Ok(mut p) = self.terminal.parser.lock() {
-            if p.screen().scrollback() > 0 {
+            let sb = p.screen().scrollback();
+            let rows = p.screen().size().0.get() as usize;
+            let cur_row = p.screen().cursor_position().0 as usize;
+            if sb > 0 && cur_row + sb >= rows {
                 p.screen_mut().set_scrollback(0);
             }
         }

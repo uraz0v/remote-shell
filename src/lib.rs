@@ -251,53 +251,65 @@ pub fn run_desktop() -> Result<(), eframe::Error> {
         }
     };
 
-    // === START: [2026-12-14] Нативный wgpu (DX12/Vulkan/WARP) на Windows для устойчивости при реконнекте RDP ===
+    // === START: [2026-12-15] Гибридный выбор wgpu (DX12) / glow (OpenGL для RDP и WARP) + авто-рестарт glow при реконнекте RDP ===
     #[cfg(target_os = "windows")]
     let native_options = {
-        let mut create_new =
-            eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
-        create_new.instance_descriptor.backends =
-            eframe::wgpu::Backends::DX12 | eframe::wgpu::Backends::VULKAN;
-        create_new.power_preference = eframe::wgpu::PowerPreference::LowPower;
-        create_new.device_descriptor = Arc::new(|adapter| {
-            let max_tex = adapter.limits().max_texture_dimension_2d.min(8192);
-            eframe::wgpu::DeviceDescriptor {
-                label: Some("remote-shell-dx12"),
-                required_features: eframe::wgpu::Features::default(),
-                required_limits: eframe::wgpu::Limits {
-                    max_texture_dimension_2d: max_tex,
-                    ..eframe::wgpu::Limits::default()
-                },
-                memory_hints: eframe::wgpu::MemoryHints::MemoryUsage,
-                experimental_features: eframe::wgpu::ExperimentalFeatures::default(),
-                trace: eframe::wgpu::Trace::default(),
+        let use_glow = windows_should_use_glow();
+        if use_glow {
+            start_windows_rdp_session_watcher();
+            eframe::NativeOptions {
+                viewport,
+                persist_window: false,
+                renderer: eframe::Renderer::Glow,
+                ..Default::default()
             }
-        });
+        } else {
+            let mut create_new =
+                eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+            create_new.instance_descriptor.backends =
+                eframe::wgpu::Backends::DX12 | eframe::wgpu::Backends::VULKAN;
+            create_new.power_preference = eframe::wgpu::PowerPreference::HighPerformance;
+            create_new.device_descriptor = Arc::new(|adapter| {
+                let max_tex = adapter.limits().max_texture_dimension_2d.min(8192);
+                eframe::wgpu::DeviceDescriptor {
+                    label: Some("remote-shell-dx12"),
+                    required_features: eframe::wgpu::Features::default(),
+                    required_limits: eframe::wgpu::Limits {
+                        max_texture_dimension_2d: max_tex,
+                        ..eframe::wgpu::Limits::default()
+                    },
+                    memory_hints: eframe::wgpu::MemoryHints::MemoryUsage,
+                    experimental_features: eframe::wgpu::ExperimentalFeatures::default(),
+                    trace: eframe::wgpu::Trace::default(),
+                }
+            });
 
-        eframe::NativeOptions {
-            viewport,
-            persist_window: false,
-            wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
-                surface: eframe::egui_wgpu::SurfaceConfig {
-                    present_mode: eframe::wgpu::PresentMode::AutoVsync,
-                    desired_maximum_frame_latency: Some(1),
+            eframe::NativeOptions {
+                viewport,
+                persist_window: false,
+                renderer: eframe::Renderer::Wgpu,
+                wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
+                    surface: eframe::egui_wgpu::SurfaceConfig {
+                        present_mode: eframe::wgpu::PresentMode::AutoVsync,
+                        desired_maximum_frame_latency: Some(1),
+                    },
+                    wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(create_new),
+                    on_surface_status: Arc::new(|status| match status {
+                        eframe::wgpu::CurrentSurfaceTexture::Outdated => {
+                            eframe::egui_wgpu::SurfaceErrorAction::Reconfigure
+                        }
+                        eframe::wgpu::CurrentSurfaceTexture::Lost
+                        | eframe::wgpu::CurrentSurfaceTexture::Validation => {
+                            eframe::egui_wgpu::SurfaceErrorAction::RecreateSurface
+                        }
+                        _ => eframe::egui_wgpu::SurfaceErrorAction::SkipFrame,
+                    }),
                 },
-                wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(create_new),
-                on_surface_status: Arc::new(|status| match status {
-                    eframe::wgpu::CurrentSurfaceTexture::Outdated => {
-                        eframe::egui_wgpu::SurfaceErrorAction::Reconfigure
-                    }
-                    eframe::wgpu::CurrentSurfaceTexture::Lost
-                    | eframe::wgpu::CurrentSurfaceTexture::Validation => {
-                        eframe::egui_wgpu::SurfaceErrorAction::RecreateSurface
-                    }
-                    _ => eframe::egui_wgpu::SurfaceErrorAction::SkipFrame,
-                }),
-            },
-            ..Default::default()
+                ..Default::default()
+            }
         }
     };
-    // === END: [2026-12-14] Нативный wgpu (DX12/Vulkan/WARP) на Windows для устойчивости при реконнекте RDP ===
+    // === END: [2026-12-15] Гибридный выбор wgpu (DX12) / glow (OpenGL для RDP и WARP) + авто-рестарт glow при реконнекте RDP ===
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let native_options = eframe::NativeOptions {
@@ -997,3 +1009,213 @@ pub fn android_main(app: winit::platform::android::activity::AndroidApp) {
     );
 }
 // === END: [2026-12-01] Общая библиотека Urazov SSH с точками входа для Desktop и Android (NativeActivity) ===
+
+
+// === START: [2026-12-15] Выбор рендерера Windows (glow в RDP/WARP, wgpu на аппаратном GPU) и watcher WM_WTSSESSION_CHANGE ===
+#[cfg(target_os = "windows")]
+mod win_rdp_gfx {
+    use std::ffi::{c_void, OsStr};
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    pub static WINDOWS_GL_NEEDS_RESTART: AtomicBool = AtomicBool::new(false);
+    pub static WINDOWS_GL_RESTARTING: AtomicBool = AtomicBool::new(false);
+    static WINDOWS_WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
+    static WAS_DISCONNECTED: AtomicBool = AtomicBool::new(false);
+
+    #[repr(C)]
+    struct WNDCLASSW {
+        style: u32,
+        lpfn_wnd_proc: Option<unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize>,
+        cb_cls_extra: i32,
+        cb_wnd_extra: i32,
+        h_instance: *mut c_void,
+        h_icon: *mut c_void,
+        h_cursor: *mut c_void,
+        hbr_background: *mut c_void,
+        lpsz_menu_name: *const u16,
+        lpsz_class_name: *const u16,
+    }
+
+    #[repr(C)]
+    struct MSG {
+        hwnd: *mut c_void,
+        message: u32,
+        w_param: usize,
+        l_param: isize,
+        time: u32,
+        pt_x: i32,
+        pt_y: i32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetSystemMetrics(n_index: i32) -> i32;
+        fn RegisterClassW(lp_wnd_class: *const WNDCLASSW) -> u16;
+        fn CreateWindowExW(
+            dw_ex_style: u32,
+            lp_class_name: *const u16,
+            lp_window_name: *const u16,
+            dw_style: u32,
+            x: i32,
+            y: i32,
+            n_width: i32,
+            n_height: i32,
+            h_wnd_parent: *mut c_void,
+            h_menu: *mut c_void,
+            h_instance: *mut c_void,
+            lp_param: *mut c_void,
+        ) -> *mut c_void;
+        fn DefWindowProcW(h_wnd: *mut c_void, msg: u32, w_param: usize, l_param: isize) -> isize;
+        fn GetMessageW(lp_msg: *mut MSG, h_wnd: *mut c_void, w_min: u32, w_max: u32) -> i32;
+        fn TranslateMessage(lp_msg: *const MSG) -> i32;
+        fn DispatchMessageW(lp_msg: *const MSG) -> isize;
+    }
+
+    #[link(name = "wtsapi32")]
+    extern "system" {
+        fn WTSRegisterSessionNotification(h_wnd: *mut c_void, dw_flags: u32) -> i32;
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: *mut c_void,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize {
+        if msg == 0x02B1 {
+            // WM_WTSSESSION_CHANGE
+            if wparam == 0x2 || wparam == 0x4 {
+                // WTS_CONSOLE_DISCONNECT / WTS_REMOTE_DISCONNECT
+                WAS_DISCONNECTED.store(true, Ordering::Release);
+            } else if (wparam == 0x1 || wparam == 0x3)
+                && WAS_DISCONNECTED.swap(false, Ordering::AcqRel)
+            {
+                // WTS_CONSOLE_CONNECT / WTS_REMOTE_CONNECT
+                WINDOWS_GL_NEEDS_RESTART.store(true, Ordering::Release);
+                std::thread::spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                    if !WINDOWS_GL_RESTARTING.load(Ordering::Acquire) {
+                        if let Ok(exe) = std::env::current_exe() {
+                            let _ = std::process::Command::new(exe).spawn();
+                        }
+                        std::process::exit(0);
+                    }
+                });
+            }
+            return 0;
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    pub fn should_use_glow() -> bool {
+        if let Ok(v) = std::env::var("REMOTE_SHELL_RENDERER") {
+            let low = v.trim().to_ascii_lowercase();
+            if low == "glow" {
+                return true;
+            }
+            if low == "wgpu" {
+                return false;
+            }
+        }
+        if unsafe { GetSystemMetrics(0x1000 /* SM_REMOTESESSION */) } != 0 {
+            return true;
+        }
+        let instance = eframe::wgpu::Instance::new(eframe::wgpu::InstanceDescriptor {
+            backends: eframe::wgpu::Backends::DX12 | eframe::wgpu::Backends::VULKAN,
+            ..Default::default()
+        });
+        let has_hw_gpu = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .map(|rt| {
+                let adapters = rt.block_on(
+                    instance.enumerate_adapters(
+                        eframe::wgpu::Backends::DX12 | eframe::wgpu::Backends::VULKAN,
+                    ),
+                );
+                adapters
+                    .iter()
+                    .any(|a| !matches!(a.get_info().device_type, eframe::wgpu::DeviceType::Cpu))
+            })
+            .unwrap_or(false);
+        !has_hw_gpu
+    }
+
+    pub fn start_watcher() {
+        if WINDOWS_WATCHER_STARTED.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        std::thread::spawn(|| unsafe {
+            let h_inst = GetModuleHandleW(ptr::null());
+            let cls = to_wide_null("RemoteShellWtsWatcher");
+            let wc = WNDCLASSW {
+                style: 0,
+                lpfn_wnd_proc: Some(wnd_proc),
+                cb_cls_extra: 0,
+                cb_wnd_extra: 0,
+                h_instance: h_inst,
+                h_icon: ptr::null_mut(),
+                h_cursor: ptr::null_mut(),
+                hbr_background: ptr::null_mut(),
+                lpsz_menu_name: ptr::null(),
+                lpsz_class_name: cls.as_ptr(),
+            };
+            RegisterClassW(&wc);
+            let title = to_wide_null("RemoteShellWtsWatcher");
+            let hwnd = CreateWindowExW(
+                0,
+                cls.as_ptr(),
+                title.as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                h_inst,
+                ptr::null_mut(),
+            );
+            if hwnd.is_null() {
+                return;
+            }
+            let _ = WTSRegisterSessionNotification(hwnd, 0 /* NOTIFY_FOR_THIS_SESSION */);
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        });
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_should_use_glow() -> bool {
+    win_rdp_gfx::should_use_glow()
+}
+
+#[cfg(target_os = "windows")]
+fn start_windows_rdp_session_watcher() {
+    win_rdp_gfx::start_watcher();
+}
+
+#[cfg(target_os = "windows")]
+pub fn take_windows_gl_restart_req() -> bool {
+    win_rdp_gfx::WINDOWS_GL_NEEDS_RESTART.swap(false, std::sync::atomic::Ordering::AcqRel)
+}
+
+#[cfg(target_os = "windows")]
+pub fn mark_windows_gl_restarting() {
+    win_rdp_gfx::WINDOWS_GL_RESTARTING.store(true, std::sync::atomic::Ordering::Release);
+}
+// === END: [2026-12-15] Выбор рендерера Windows (glow в RDP/WARP, wgpu на аппаратном GPU) и watcher WM_WTSSESSION_CHANGE ===

@@ -30,7 +30,7 @@ impl SshApp {
             );
             if ui
                 .add_enabled(
-                    !self.sync_busy,
+                    !self.update_busy,
                     egui::Button::new("🔍 Проверить обновления (GitHub)").small(),
                 )
                 .clicked()
@@ -38,8 +38,9 @@ impl SshApp {
                 let repo = self.profile_store.sync_config.github_repo.clone();
                 let egui_ctx = self.egui_ctx.clone();
                 let (tx, rx) = std::sync::mpsc::channel();
-                self.sync_busy = true;
-                self.sync_rx = Some(rx);
+                self.update_busy = true;
+                self.update_status = None;
+                self.update_rx = Some(rx);
                 std::thread::spawn(move || {
                     let ev = match crate::sync::check_github_latest_release(&repo) {
                         Ok(info) => super::SyncBgEvent::ReleaseChecked(info),
@@ -65,7 +66,7 @@ impl SshApp {
                     if !rel.assets.is_empty()
                         && ui
                             .add_enabled(
-                                !self.sync_busy,
+                                !self.update_busy,
                                 egui::Button::new("⬇ Обновить и перезапустить").small(),
                             )
                             .on_hover_text(
@@ -76,12 +77,12 @@ impl SshApp {
                         let rel_clone = rel.clone();
                         let egui_ctx = self.egui_ctx.clone();
                         let (tx, rx) = std::sync::mpsc::channel();
-                        self.sync_busy = true;
-                        self.sync_status = Some((
-                            "⏳ Загрузка и установка обновления...".to_string(),
+                        self.update_busy = true;
+                        self.update_status = Some((
+                            "⏳ Скачивание и установка обновления...".to_string(),
                             false,
                         ));
-                        self.sync_rx = Some(rx);
+                        self.update_rx = Some(rx);
                         std::thread::spawn(move || {
                             let ev = match crate::sync::install_github_release(&rel_clone) {
                                 Ok(out) => super::SyncBgEvent::UpdateFinished(out),
@@ -96,20 +97,18 @@ impl SshApp {
                     }
                 }
             }
-            if self.settings_tab != SettingsTab::Sync {
-                if self.sync_busy {
-                    ui.label(
-                        RichText::new("⏳ Обновление...")
-                            .small()
-                            .color(Color32::from_rgb(56, 189, 248)),
-                    );
-                } else if let Some((msg, is_err)) = &self.sync_status {
-                    ui.label(RichText::new(msg).small().color(if *is_err {
-                        Color32::from_rgb(248, 113, 113)
-                    } else {
-                        Color32::from_rgb(74, 222, 128)
-                    }));
-                }
+            if self.update_busy {
+                ui.label(
+                    RichText::new("⏳ Обновление...")
+                        .small()
+                        .color(Color32::from_rgb(56, 189, 248)),
+                );
+            } else if let Some((msg, is_err)) = &self.update_status {
+                ui.label(RichText::new(msg).small().color(if *is_err {
+                    Color32::from_rgb(248, 113, 113)
+                } else {
+                    Color32::from_rgb(74, 222, 128)
+                }));
             }
         });
     }

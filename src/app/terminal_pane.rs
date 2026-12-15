@@ -1157,7 +1157,8 @@ fn render_single_pane(
         }
         let screen = parser.screen();
         let (cur_row, cur_col) = screen.cursor_position();
-        let hide_cursor = screen.hide_cursor() || scrollback_offset > 0;
+        let vis_cur_row = (cur_row as usize) + scrollback_offset;
+        let hide_cursor = screen.hide_cursor() || vis_cur_row >= (rows as usize);
 
         let sel_range = if is_active {
             match (*rcx.sel_start, *rcx.sel_end) {
@@ -1221,7 +1222,7 @@ fn render_single_pane(
             for c in 0..=cols as usize {
                 let cell_bg = if c < cols as usize {
                     let is_cursor =
-                        is_active && !hide_cursor && r == cur_row as usize && c == cur_col as usize;
+                        is_active && !hide_cursor && r == vis_cur_row && c == cur_col as usize;
                     let is_selected = if let Some((s, e)) = sel_range {
                         (abs_r, c) >= s && (abs_r, c) <= e
                     } else {
@@ -1291,7 +1292,7 @@ fn render_single_pane(
                     }
 
                     let is_cursor =
-                        is_active && !hide_cursor && r == cur_row as usize && c == cur_col as usize;
+                        is_active && !hide_cursor && r == vis_cur_row && c == cur_col as usize;
                     if is_cursor {
                         fg = palette.bg;
                     }
@@ -1394,7 +1395,7 @@ fn render_single_pane(
                     let is_hovered = hovered_row == Some(r);
                     let visible_for_mode = match rcx.timestamp_mode {
                         TimestampMode::CommandsAndHover => {
-                            stamp.is_command || (is_hovered && last_non_space_col.is_some())
+                            last_non_space_col.is_some() && (stamp.is_command || is_hovered)
                         }
                         TimestampMode::AllLines => last_non_space_col.is_some(),
                         TimestampMode::Off => false,
@@ -1468,7 +1469,7 @@ fn render_single_pane(
             }
 // === END: [2026-11-30] Отрисовка бейджа даты/времени справа от строки (не попадает в копирование) ===
         }
-        if scrollback_offset > 0 {
+        if scrollback_offset > 0 && vis_cur_row >= (rows as usize) {
             let badge_text = format!("↑ {}", scrollback_offset);
             let badge_pos = Pos2::new(term_rect.max.x - 16.0, term_rect.max.y - 8.0);
             let badge_rect = Rect::from_min_max(
