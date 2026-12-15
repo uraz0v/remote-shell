@@ -522,6 +522,10 @@ fn describe_profile_changes(local: &Profile, remote: &Profile) -> Vec<String> {
     if local.rdp_quality != remote.rdp_quality
         || local.rdp_stretch_to_fit != remote.rdp_stretch_to_fit
         || local.rdp_domain != remote.rdp_domain
+// === START: [2026-12-15] Учёт rdp_sharp_text и rdp_logical_scale при сравнении профилей ===
+        || local.rdp_sharp_text != remote.rdp_sharp_text
+        || local.rdp_logical_scale != remote.rdp_logical_scale
+// === END: [2026-12-15] Учёт rdp_sharp_text и rdp_logical_scale при сравнении профилей ===
     {
         diffs.push("Параметры RDP изменены".to_string());
     }

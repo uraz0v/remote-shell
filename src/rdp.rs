@@ -83,7 +83,23 @@ use crate::profile::{Profile, RdpQuality};
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn urazov_pasteboard_change_count() -> i64;
+// === START: [2026-12-15] FFI-проверка состояния CapsLock на macOS ===
+    fn urazov_is_caps_lock_on() -> std::os::raw::c_int;
+// === END: [2026-12-15] FFI-проверка состояния CapsLock на macOS ===
 }
+
+// === START: [2026-12-15] Кроссплатформенный запрос состояния CapsLock ===
+pub fn local_caps_lock_state() -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        Some(unsafe { urazov_is_caps_lock_on() != 0 })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+// === END: [2026-12-15] Кроссплатформенный запрос состояния CapsLock ===
 // === END: [2026-11-30] Импорт RdpQuality и FFI-счётчика буфера обмена macOS ===
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,6 +152,12 @@ pub enum RdpCmd {
 // === START: [2026-12-01] Однократный keepalive-пинг RDP при пробуждении macOS ===
     ProbeAlive,
 // === END: [2026-12-01] Однократный keepalive-пинг RDP при пробуждении macOS ===
+// === START: [2026-12-15] Синхронизация lock-клавиш RDP ===
+    SyncLocks {
+        caps_lock: bool,
+        num_lock: bool,
+    },
+// === END: [2026-12-15] Синхронизация lock-клавиш RDP ===
     CtrlAltDel,
     CtrlShiftEsc,
     Close,
@@ -157,6 +179,9 @@ pub struct RdpSession {
     tx: mpsc::UnboundedSender<RdpCmd>,
     last_sent_geom: (u16, u16, u32),
     last_actual_mismatch_retry: Option<(u16, u16)>,
+// === START: [2026-12-15] Защита от повторного ресайза при aspect-locked Linux PipeWire ===
+    aspect_adjusted_for: Option<(u16, u16)>,
+// === END: [2026-12-15] Защита от повторного ресайза при aspect-locked Linux PipeWire ===
     pending_resize: Option<((u16, u16, u32), Instant)>,
     last_clipboard_check: Instant,
     #[cfg(target_os = "macos")]
@@ -211,6 +236,7 @@ impl RdpSession {
             tx,
             last_sent_geom: (w, h, scale),
             last_actual_mismatch_retry: None,
+            aspect_adjusted_for: None,
             pending_resize: None,
             last_clipboard_check: Instant::now(),
             #[cfg(target_os = "macos")]
@@ -282,6 +308,7 @@ impl RdpSession {
             tx,
             last_sent_geom: (w, h, scale_pct),
             last_actual_mismatch_retry: None,
+            aspect_adjusted_for: None,
             pending_resize: None,
             last_clipboard_check: Instant::now(),
             #[cfg(target_os = "macos")]
@@ -406,6 +433,22 @@ impl RdpSession {
         self.send_ops(vec![op]);
     }
 
+// === START: [2026-12-15] Атомарное нажатие-отпускание сканкода и синхронизация lock-клавиш ===
+    pub fn send_scancode_tap(&self, scancode: Scancode) {
+        self.send_ops(vec![
+            InputOp::KeyPressed(scancode),
+            InputOp::KeyReleased(scancode),
+        ]);
+    }
+
+    pub fn send_sync_locks(&self, caps_lock: bool, num_lock: bool) {
+        let _ = self.tx.send(RdpCmd::SyncLocks {
+            caps_lock,
+            num_lock,
+        });
+    }
+// === END: [2026-12-15] Атомарное нажатие-отпускание сканкода и синхронизация lock-клавиш ===
+
     pub fn send_unicode_char(&self, ch: char) {
         self.send_ops(vec![
             InputOp::UnicodeKeyPressed(ch),
@@ -525,15 +568,30 @@ impl RdpSession {
                 let fb = self.frame.lock().unwrap();
                 (fb.width, fb.height)
             };
-            if actual.0 > 0 && actual != (tw, th) && self.last_actual_mismatch_retry != Some((tw, th)) {
-                self.last_actual_mismatch_retry = Some((tw, th));
-                self.pending_resize = Some((target, Instant::now()));
+// === START: [2026-12-15] Защита от серверного даунскейла PipeWire при фиксированных пропорциях экрана Linux RDP ===
+            if actual.0 > 0 && actual != (tw, th) {
+                if let Some((adj_w, adj_h)) =
+                    circumscribe_aspect_locked_size((tw, th), actual, self.profile.rdp_quality)
+                {
+                    if self.aspect_adjusted_for != Some((tw, th)) && (adj_w, adj_h) != (tw, th) {
+                        self.aspect_adjusted_for = Some((tw, th));
+                        self.last_actual_mismatch_retry = Some((adj_w, adj_h));
+                        self.pending_resize = Some(((adj_w, adj_h, ts), Instant::now()));
+                    }
+                    return;
+                }
+                if self.last_actual_mismatch_retry != Some((tw, th)) {
+                    self.last_actual_mismatch_retry = Some((tw, th));
+                    self.pending_resize = Some((target, Instant::now()));
+                }
             } else if actual == (tw, th) {
                 self.pending_resize = None;
             }
+// === END: [2026-12-15] Защита от серверного даунскейла PipeWire при фиксированных пропорциях экрана Linux RDP ===
             return;
         }
         self.last_actual_mismatch_retry = None;
+        self.aspect_adjusted_for = None;
         match self.pending_resize {
             Some((prev, _)) if prev == target => {}
             _ => {
@@ -699,9 +757,24 @@ pub fn compute_rdp_target_geometry(
     pixels_per_point: f32,
     quality: RdpQuality,
 ) -> RdpTargetGeometry {
+    compute_rdp_target_geometry_with_mode(logical_width, logical_height, pixels_per_point, quality, false)
+}
+
+// === START: [2026-12-15] Расчёт целевой геометрии RDP с режимом логического масштаба 1x и защитой от даунскейла PipeWire ===
+pub fn compute_rdp_target_geometry_with_mode(
+    logical_width: f32,
+    logical_height: f32,
+    pixels_per_point: f32,
+    quality: RdpQuality,
+    logical_scale_1x: bool,
+) -> RdpTargetGeometry {
     let lw = logical_width.max(320.0);
     let lh = logical_height.max(240.0);
-    let ppp = pixels_per_point.clamp(0.5, 4.0);
+    let ppp = if logical_scale_1x {
+        1.0
+    } else {
+        pixels_per_point.clamp(0.5, 4.0)
+    };
 
     let phys_w = (lw * ppp).max(320.0);
     let phys_h = (lh * ppp).max(240.0);
@@ -722,8 +795,12 @@ pub fn compute_rdp_target_geometry(
     let raw_h = (phys_h * scale).round().clamp(240.0, 8192.0) as u16;
     let (width, height) = adjust_rdp_dimensions(raw_w, raw_h);
 
-    let actual_ratio = (f32::from(width) / lw).min(f32::from(height) / lh);
-    let scale_pct = snap_windows_scale_pct(actual_ratio * 100.0);
+    let scale_pct = if logical_scale_1x {
+        100
+    } else {
+        let actual_ratio = (f32::from(width) / lw).min(f32::from(height) / lh);
+        snap_windows_scale_pct(actual_ratio * 100.0)
+    };
 
     RdpTargetGeometry {
         width,
@@ -731,6 +808,36 @@ pub fn compute_rdp_target_geometry(
         scale_pct,
     }
 }
+
+pub fn circumscribe_aspect_locked_size(
+    requested: (u16, u16),
+    actual: (u16, u16),
+    quality: RdpQuality,
+) -> Option<(u16, u16)> {
+    let (tw, th) = requested;
+    let (aw, ah) = actual;
+    if aw < 320 || ah < 240 || (aw == tw && ah == th) {
+        return None;
+    }
+    let max_dim = match quality {
+        RdpQuality::Low => 2560.0_f32,
+        RdpQuality::Balanced => 4096.0_f32,
+        RdpQuality::Ultra => 8192.0_f32,
+    };
+    let aspect = f32::from(aw) / f32::from(ah);
+    let w_matched = (i32::from(aw) - i32::from(tw)).abs() <= 2 && ah.saturating_add(8) < th;
+    let h_matched = (i32::from(ah) - i32::from(th)).abs() <= 2 && aw.saturating_add(8) < tw;
+    if w_matched {
+        let new_h = (f32::from(tw) / aspect).round().clamp(240.0, max_dim) as u16;
+        Some(adjust_rdp_dimensions(tw, new_h))
+    } else if h_matched {
+        let new_w = (f32::from(th) * aspect).round().clamp(320.0, max_dim) as u16;
+        Some(adjust_rdp_dimensions(new_w, th))
+    } else {
+        None
+    }
+}
+// === END: [2026-12-15] Расчёт целевой геометрии RDP с режимом логического масштаба 1x и защитой от даунскейла PipeWire ===
 // === END: [2026-11-30] Пропорциональный расчёт геометрии и Windows DPI для 34" и HiDPI экранов ===
 
 pub fn egui_key_to_scancode(key: egui::Key) -> Option<Scancode> {
@@ -810,6 +917,15 @@ pub fn egui_key_to_scancode(key: egui::Key) -> Option<Scancode> {
         Key::PageDown => 0xE051,
         Key::Insert => 0xE052,
         Key::Delete => 0xE053,
+// === START: [2026-12-15] Расширение таблицы сканкодов RDP (CapsLock, NumLock, ScrollLock, Plus, IntlBackslash, PrintScreen, Menu) ===
+        Key::CapsLock => 0x3A,
+        Key::NumLock => 0x45,
+        Key::ScrollLock => 0x46,
+        Key::Plus => 0x4E,
+        Key::IntlBackslash => 0x56,
+        Key::PrintScreen => 0xE037,
+        Key::Menu => 0xE05D,
+// === END: [2026-12-15] Расширение таблицы сканкодов RDP (CapsLock, NumLock, ScrollLock, Plus, IntlBackslash, PrintScreen, Menu) ===
         _ => return None,
     };
     Some(Scancode::from_u16(code))
@@ -1160,8 +1276,75 @@ impl NetworkClient for NoopNetworkClient {
 }
 
 // === START: [2026-11-27] Обработчик EGFX (MS-RDPEGFX), дисковый кеш и реактивация DeactivateAll ===
-struct NoopGfxHandler;
-impl GraphicsPipelineHandler for NoopGfxHandler {}
+// === START: [2026-12-15] Обработчик EGFX с режимом чёткого текста (AVC_DISABLED -> RemoteFX Progressive / ClearCodec) ===
+struct CustomGfxHandler {
+    sharp_text_no_avc420: bool,
+}
+
+impl GraphicsPipelineHandler for CustomGfxHandler {
+    fn capabilities(&self) -> Vec<ironrdp_egfx::pdu::CapabilitySet> {
+        use ironrdp_egfx::pdu::{
+            CapabilitiesV103Flags, CapabilitiesV104Flags, CapabilitiesV107Flags,
+            CapabilitiesV10Flags, CapabilitiesV8Flags, CapabilitySet,
+        };
+        if !self.sharp_text_no_avc420 {
+            return vec![
+                CapabilitySet::V10_7 {
+                    flags: CapabilitiesV107Flags::SMALL_CACHE,
+                },
+                CapabilitySet::V10_6 {
+                    flags: CapabilitiesV104Flags::SMALL_CACHE,
+                },
+                CapabilitySet::V10_5 {
+                    flags: CapabilitiesV104Flags::SMALL_CACHE,
+                },
+                CapabilitySet::V10_4 {
+                    flags: CapabilitiesV104Flags::SMALL_CACHE,
+                },
+                CapabilitySet::V10_3 {
+                    flags: CapabilitiesV103Flags::empty(),
+                },
+                CapabilitySet::V10_2 {
+                    flags: CapabilitiesV10Flags::SMALL_CACHE,
+                },
+                CapabilitySet::V10_1,
+                CapabilitySet::V10 {
+                    flags: CapabilitiesV10Flags::SMALL_CACHE,
+                },
+                CapabilitySet::V8 {
+                    flags: CapabilitiesV8Flags::SMALL_CACHE,
+                },
+            ];
+        }
+        vec![
+            CapabilitySet::V10_7 {
+                flags: CapabilitiesV107Flags::SMALL_CACHE | CapabilitiesV107Flags::AVC_DISABLED,
+            },
+            CapabilitySet::V10_6 {
+                flags: CapabilitiesV104Flags::SMALL_CACHE | CapabilitiesV104Flags::AVC_DISABLED,
+            },
+            CapabilitySet::V10_5 {
+                flags: CapabilitiesV104Flags::SMALL_CACHE | CapabilitiesV104Flags::AVC_DISABLED,
+            },
+            CapabilitySet::V10_4 {
+                flags: CapabilitiesV104Flags::SMALL_CACHE | CapabilitiesV104Flags::AVC_DISABLED,
+            },
+            CapabilitySet::V10_3 {
+                flags: CapabilitiesV103Flags::AVC_DISABLED,
+            },
+            CapabilitySet::V10_2 {
+                flags: CapabilitiesV10Flags::SMALL_CACHE | CapabilitiesV10Flags::AVC_DISABLED,
+            },
+            CapabilitySet::V10 {
+                flags: CapabilitiesV10Flags::SMALL_CACHE | CapabilitiesV10Flags::AVC_DISABLED,
+            },
+            CapabilitySet::V8 {
+                flags: CapabilitiesV8Flags::SMALL_CACHE,
+            },
+        ]
+    }
+}
+// === END: [2026-12-15] Обработчик EGFX с режимом чёткого текста (AVC_DISABLED -> RemoteFX Progressive / ClearCodec) ===
 
 // === START: [2026-11-30] Персональный EGFX кеш по хосту/порту и уникальный .tmp файл без гонки ===
 struct DiskPersistentCache {
@@ -1702,9 +1885,13 @@ async fn run_rdp_loop(args: RdpLoopArgs) {
 // === START: [2026-11-27] Подключение канала GraphicsPipelineClient (MS-RDPEGFX + OpenH264) и сигнала готовности DisplayControl ===
     let (disp_ready_tx, mut disp_ready_rx) = mpsc::unbounded_channel::<()>();
     #[cfg(not(target_os = "android"))]
-    let h264_decoder: Option<Box<dyn H264Decoder>> = OpenH264Decoder::new()
-        .ok()
-        .map(|d| Box::new(d) as Box<dyn H264Decoder>);
+    let h264_decoder: Option<Box<dyn H264Decoder>> = if profile.rdp_sharp_text {
+        None
+    } else {
+        OpenH264Decoder::new()
+            .ok()
+            .map(|d| Box::new(d) as Box<dyn H264Decoder>)
+    };
     #[cfg(target_os = "android")]
     let h264_decoder: Option<Box<dyn H264Decoder>> = None;
     #[cfg_attr(target_os = "android", allow(unused_mut))]
@@ -1714,7 +1901,12 @@ async fn run_rdp_loop(args: RdpLoopArgs) {
             Ok(Vec::new())
         }))
         .with_dynamic_channel(
-            GraphicsPipelineClient::new(Box::new(NoopGfxHandler), h264_decoder)
+            GraphicsPipelineClient::new(
+                Box::new(CustomGfxHandler {
+                    sharp_text_no_avc420: profile.rdp_sharp_text,
+                }),
+                h264_decoder,
+            )
                 .with_persistent_cache(Box::new(DiskPersistentCache::open(&profile.host, profile.port))),
         );
 // === END: [2026-11-27] Подключение канала GraphicsPipelineClient (MS-RDPEGFX + OpenH264) и сигнала готовности DisplayControl ===
@@ -1850,6 +2042,17 @@ async fn run_rdp_loop(args: RdpLoopArgs) {
 
     let (mut framed_read, mut framed_write) = split_tokio_framed(upgraded_framed);
     let mut input_db = InputDatabase::new();
+// === START: [2026-12-15] Начальная синхронизация NumLock/CapsLock при входе в RDP ===
+    let init_caps = local_caps_lock_state().unwrap_or(false);
+    let sync_ev = ironrdp_input::synchronize_event(false, true, init_caps, false);
+    if let Ok(outputs) = active_stage.process_fastpath_input(&mut image, &[sync_ev]) {
+        for out in outputs {
+            if let ActiveStageOutput::ResponseFrame(bytes) = out {
+                let _ = framed_write.write_all(&bytes).await;
+            }
+        }
+    }
+// === END: [2026-12-15] Начальная синхронизация NumLock/CapsLock при входе в RDP ===
     let mut desired_size = adjust_rdp_dimensions(init_w, init_h);
     let mut cur_scale_pct = scale_pct;
     let mut display_control_ready = false;
@@ -2067,6 +2270,21 @@ async fn run_rdp_loop(args: RdpLoopArgs) {
                     RdpCmd::Ops(ops) => {
                         send_fastpath_ops(&mut input_db, &mut active_stage, &mut image, &mut framed_write, ops).await;
                     }
+// === START: [2026-12-15] Обработка команды SyncLocks в run_rdp_loop ===
+                    RdpCmd::SyncLocks {
+                        caps_lock,
+                        num_lock,
+                    } => {
+                        let sync_ev = ironrdp_input::synchronize_event(false, num_lock, caps_lock, false);
+                        if let Ok(outputs) = active_stage.process_fastpath_input(&mut image, &[sync_ev]) {
+                            for out in outputs {
+                                if let ActiveStageOutput::ResponseFrame(bytes) = out {
+                                    let _ = framed_write.write_all(&bytes).await;
+                                }
+                            }
+                        }
+                    }
+// === END: [2026-12-15] Обработка команды SyncLocks в run_rdp_loop ===
                     RdpCmd::CtrlAltDel => {
                         send_fastpath_ops(
                             &mut input_db,

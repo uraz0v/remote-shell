@@ -215,6 +215,12 @@ pub struct Profile {
     #[serde(default)]
     pub rdp_quality: RdpQuality,
 // === END: [2026-11-30] Качество изображения RDP в Profile ===
+// === START: [2026-12-15] Режим чёткого текста (без H.264 4:2:0) и логического масштаба 1x для Linux RDP ===
+    #[serde(default)]
+    pub rdp_sharp_text: bool,
+    #[serde(default)]
+    pub rdp_logical_scale: bool,
+// === END: [2026-12-15] Режим чёткого текста (без H.264 4:2:0) и логического масштаба 1x для Linux RDP ===
 // === END: [2026-11-27] Поля RDP-профиля (протокол, домен, авторазмер, буфер обмена, папки, внешний клиент) ===
 // === START: [2026-12-08] Метка обновления профиля для умного слияния при синхронизации ===
     #[serde(default)]
@@ -261,6 +267,10 @@ impl Default for Profile {
 // === START: [2026-11-30] Значение по умолчанию rdp_quality ===
             rdp_quality: RdpQuality::Balanced,
 // === END: [2026-11-30] Значение по умолчанию rdp_quality ===
+// === START: [2026-12-15] Значения по умолчанию rdp_sharp_text и rdp_logical_scale ===
+            rdp_sharp_text: false,
+            rdp_logical_scale: false,
+// === END: [2026-12-15] Значения по умолчанию rdp_sharp_text и rdp_logical_scale ===
             updated_at: chrono::Local::now().timestamp(),
             session_password: None,
         }

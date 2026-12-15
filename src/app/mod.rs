@@ -14,7 +14,7 @@ use crate::profile::{
     load_vault_password, save_vault_password, vault_key_for_profile, Profile, ProfileStore,
     ProtocolKind, RdpQuality, SavedTab, SavedTabsStore, TerminalTheme, WindowsLocalShell,
 };
-use crate::rdp::{compute_rdp_target_geometry, launch_external_rdp, RdpStatus};
+use crate::rdp::{launch_external_rdp, RdpStatus};
 use crate::session::Session;
 use crate::terminal::{get_theme_palette, set_global_scrollback};
 use eframe::egui::{
@@ -204,6 +204,9 @@ pub struct SshApp {
     pub last_mono_time: Instant,
     pub pending_wake_probe_at: Option<Instant>,
     pub rdp_pressed_keys: HashSet<egui::Key>,
+// === START: [2026-12-15] Отслеживание состояния CapsLock для RDP ===
+    pub rdp_last_caps_lock: Option<bool>,
+// === END: [2026-12-15] Отслеживание состояния CapsLock для RDP ===
 // === END: [2026-11-30] Отслеживание пробуждения macOS и нажатых клавиш RDP ===
 
 // === START: [2026-12-01] Состояние раскладки EN/RU и зажатых модификаторов для Android raw_input_hook ===
@@ -357,6 +360,7 @@ impl SshApp {
             last_mono_time: Instant::now(),
             pending_wake_probe_at: None,
             rdp_pressed_keys: HashSet::new(),
+            rdp_last_caps_lock: crate::rdp::local_caps_lock_state(),
             android_ru_layout: false,
             android_super_down: false,
             android_ctrl_left_down: false,
@@ -979,12 +983,15 @@ impl SshApp {
                 let (init_w, init_h, init_scale) = if profile.rdp_auto_resize {
                     let sr = self.egui_ctx.content_rect();
                     let ppp = self.egui_ctx.pixels_per_point();
-                    let g = compute_rdp_target_geometry(
+// === START: [2026-12-15] Учёт rdp_logical_scale при первом подключении RDP ===
+                    let g = crate::rdp::compute_rdp_target_geometry_with_mode(
                         (sr.width() - 6.0).max(320.0),
                         (sr.height() - 66.0).max(240.0),
                         ppp,
                         profile.rdp_quality,
+                        profile.rdp_logical_scale,
                     );
+// === END: [2026-12-15] Учёт rdp_logical_scale при первом подключении RDP ===
                     (g.width, g.height, g.scale_pct)
                 } else {
                     (profile.rdp_width, profile.rdp_height, 100)
@@ -1062,7 +1069,9 @@ impl eframe::App for SshApp {
             || self.key_paste_target.is_some()
             || self.sync_merge_plan.is_some()
             || self.sync_show_backups_modal
-            || ctx.egui_wants_keyboard_input();
+// === START: [2026-12-15] Удержание фокуса терминала/RDP при нажатии ↑/Tab и отказ от egui_wants_keyboard_input для кнопок ===
+            || ctx.text_edit_focused();
+// === END: [2026-12-15] Удержание фокуса терминала/RDP при нажатии ↑/Tab и отказ от egui_wants_keyboard_input для кнопок ===
         let primary_mod = self.profile_store.hotkeys.primary_modifier;
         let fkey_mod = self.profile_store.hotkeys.android_fkey_modifier;
 
@@ -1551,7 +1560,8 @@ impl eframe::App for SshApp {
             || self.sync_merge_plan.is_some()
             || self.sync_show_backups_modal;
 
-        let wants_kb_elsewhere = ctx.egui_wants_keyboard_input()
+// === START: [2026-12-15] Удержание фокуса терминала/RDP при нажатии ↑/Tab и отказ от egui_wants_keyboard_input для кнопок ===
+        let wants_kb_elsewhere = ctx.text_edit_focused()
             && ctx.memory(|m| m.focused()) != Some(term_id);
 
         self.handle_global_shortcuts(ctx, modal_open, wants_kb_elsewhere);
@@ -1564,7 +1574,7 @@ impl eframe::App for SshApp {
             .map(|r| {
                 let st = r.get_status();
                 matches!(st, RdpStatus::NeedPassword)
-                    || matches!(st, RdpStatus::Error(e) if e.contains("CredSSP") || e.contains("авторизац"))
+                    || matches!(st, RdpStatus::Error(e) if crate::session::is_rdp_auth_error(&e))
             })
             .unwrap_or(false);
 
@@ -1572,21 +1582,10 @@ impl eframe::App for SshApp {
             && !wants_kb_elsewhere
             && !active_rdp_auth
             && !self.tabs.is_empty()
-            && ctx.memory(|m| m.focused() != Some(term_id))
         {
-            ctx.memory_mut(|m| {
-                m.request_focus(term_id);
-                m.set_focus_lock_filter(
-                    term_id,
-                    EventFilter {
-                        tab: true,
-                        horizontal_arrows: true,
-                        vertical_arrows: true,
-                        escape: true,
-                    },
-                );
-            });
+            ctx.memory_mut(|m| lock_terminal_focus(m, term_id));
         }
+// === END: [2026-12-15] Удержание фокуса терминала/RDP при нажатии ↑/Tab и отказ от egui_wants_keyboard_input для кнопок ===
 
         let active_is_rdp = self
             .tabs
@@ -1826,6 +1825,10 @@ impl eframe::App for SshApp {
         let mut dup_ssh_after: Option<(Profile, bool)> = None;
         let mut save_rdp_stretch_after: Option<(String, bool)> = None;
         let mut save_rdp_quality_after: Option<(String, RdpQuality)> = None;
+// === START: [2026-12-15] Запросы сохранения rdp_sharp_text и rdp_logical_scale ===
+        let mut save_rdp_sharp_after: Option<(String, bool)> = None;
+        let mut save_rdp_logical_scale_after: Option<(String, bool)> = None;
+// === END: [2026-12-15] Запросы сохранения rdp_sharp_text и rdp_logical_scale ===
         let mut sync_dirty_after = false;
 
         let total_tabs = self.tabs.len();
@@ -1882,6 +1885,9 @@ impl eframe::App for SshApp {
                     dup_ssh_req: &mut dup_ssh_after,
                     save_rdp_stretch_req: &mut save_rdp_stretch_after,
                     save_rdp_quality_req: &mut save_rdp_quality_after,
+                    save_rdp_sharp_req: &mut save_rdp_sharp_after,
+                    save_rdp_logical_scale_req: &mut save_rdp_logical_scale_after,
+                    rdp_last_caps_lock: &mut self.rdp_last_caps_lock,
                     pending_input: &mut pending_input,
                     pending_paste: &mut pending_paste,
                     rdp_fullscreen: &mut self.rdp_fullscreen,
@@ -2021,6 +2027,20 @@ impl eframe::App for SshApp {
                 self.save_config_now();
             }
         }
+// === START: [2026-12-15] Сохранение rdp_sharp_text и rdp_logical_scale в профиль ===
+        if let Some((prof_id, sharp)) = save_rdp_sharp_after {
+            if let Some(p) = self.profile_store.profiles.iter_mut().find(|p| p.id == prof_id) {
+                p.rdp_sharp_text = sharp;
+                self.save_config_now();
+            }
+        }
+        if let Some((prof_id, logical_scale)) = save_rdp_logical_scale_after {
+            if let Some(p) = self.profile_store.profiles.iter_mut().find(|p| p.id == prof_id) {
+                p.rdp_logical_scale = logical_scale;
+                self.save_config_now();
+            }
+        }
+// === END: [2026-12-15] Сохранение rdp_sharp_text и rdp_logical_scale в профиль ===
 
         self.flush_pending_config_save(false);
 
@@ -2057,4 +2077,73 @@ impl eframe::App for SshApp {
         ctx.request_repaint_after(Duration::from_millis(repaint_ms));
     }
 }
+
+// === START: [2026-12-15] Хелпер удержания фокуса терминала/RDP и unit-тест на блокировку ↑/Tab ===
+pub(super) fn lock_terminal_focus(m: &mut egui::Memory, term_id: Id) {
+    if m.focused() != Some(term_id) {
+        m.request_focus(term_id);
+    }
+    m.set_focus_lock_filter(
+        term_id,
+        EventFilter {
+            tab: true,
+            horizontal_arrows: true,
+            vertical_arrows: true,
+            escape: true,
+        },
+    );
+}
+
+#[cfg(test)]
+mod focus_tests {
+    use super::lock_terminal_focus;
+    use eframe::egui::{self, Event, Id, Key, Modifiers, Pos2, Rect, Sense};
+
+    #[test]
+    fn lock_terminal_focus_blocks_arrow_up_and_tab() {
+        let ctx = egui::Context::default();
+        let term_id = Id::unique("test_terminal_canvas");
+        let run_frame = |events: Vec<Event>| {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw.take(), |ui| {
+                ui.horizontal(|ui| {
+                    let _ = ui.button("ToolbarBtn");
+                });
+                let term_rect = Rect::from_min_size(Pos2::new(0.0, 40.0), egui::vec2(800.0, 560.0));
+                let _ = ui.interact(term_rect, term_id, Sense::click_and_drag());
+                ui.ctx().memory_mut(|m| lock_terminal_focus(m, term_id));
+            });
+            out.textures_delta.clear();
+        };
+
+        // Кадр 1: первичный запрос фокуса; Кадр 2: had_focus_last_frame == true -> фильтр фиксируется
+        run_frame(Vec::new());
+        run_frame(Vec::new());
+        assert_eq!(ctx.memory(|m| m.focused()), Some(term_id));
+
+        // Кадр 3: нажатие ArrowUp и Tab не должно уводить фокус на ToolbarBtn
+        run_frame(vec![
+            Event::Key {
+                key: Key::ArrowUp,
+                physical_key: Some(Key::ArrowUp),
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+            Event::Key {
+                key: Key::Tab,
+                physical_key: Some(Key::Tab),
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(term_id));
+    }
+}
+// === END: [2026-12-15] Хелпер удержания фокуса терминала/RDP и unit-тест на блокировку ↑/Tab ===
 // === END: [2026-11-30] Модульная структура SshApp (выделение подмодулей, кеш UI/SFTP и debounce сохранения) ===

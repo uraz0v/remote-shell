@@ -142,4 +142,10 @@ uint64_t urazov_wake_count(void) {
     return atomic_load(&g_wake_count);
 }
 // === END: [2026-11-30] Отслеживание пробуждения macOS (NSWorkspaceDidWakeNotification) для проверки SSH-сессий ===
+
+// === START: [2026-12-15] Проверка состояния индикатора CapsLock (AlphaShift) на macOS ===
+int urazov_is_caps_lock_on(void) {
+    return ([NSEvent modifierFlags] & NSEventModifierFlagCapsLock) != 0 ? 1 : 0;
+}
+// === END: [2026-12-15] Проверка состояния индикатора CapsLock (AlphaShift) на macOS ===
 // === END: [2026-11-27] Нативные уведомления macOS (UNUserNotificationCenter) и установка иконки Dock ===

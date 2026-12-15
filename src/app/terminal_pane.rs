@@ -70,6 +70,11 @@ pub(super) struct PaneRenderCtx<'a> {
     pub dup_ssh_req: &'a mut Option<(Profile, bool)>,
     pub save_rdp_stretch_req: &'a mut Option<(String, bool)>,
     pub save_rdp_quality_req: &'a mut Option<(String, RdpQuality)>,
+// === START: [2026-12-15] Поля rdp_sharp_text, rdp_logical_scale и rdp_last_caps_lock в PaneRenderCtx ===
+    pub save_rdp_sharp_req: &'a mut Option<(String, bool)>,
+    pub save_rdp_logical_scale_req: &'a mut Option<(String, bool)>,
+    pub rdp_last_caps_lock: &'a mut Option<bool>,
+// === END: [2026-12-15] Поля rdp_sharp_text, rdp_logical_scale и rdp_last_caps_lock в PaneRenderCtx ===
     pub pending_input: &'a mut Vec<u8>,
     pub pending_paste: &'a mut Option<String>,
     pub rdp_fullscreen: &'a mut bool,
@@ -448,10 +453,12 @@ fn render_single_pane(
     };
     let response = ui.interact(term_rect, interact_id, Sense::click_and_drag());
 
+// === START: [2026-12-15] Сохранение focus_lock_filter при клике по терминалу ===
     if !rcx.modal_open && (response.clicked() || response.drag_started()) {
         *rcx.focus_pane = Some(pane_idx);
-        rcx.ctx.memory_mut(|m| m.request_focus(rcx.term_id));
+        rcx.ctx.memory_mut(|m| super::lock_terminal_focus(m, rcx.term_id));
     }
+// === END: [2026-12-15] Сохранение focus_lock_filter при клике по терминалу ===
 
 // === START: [2026-11-30] Выделение слова по двойному клику и логической строки по тройному клику ===
     if is_active {

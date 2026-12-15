@@ -910,7 +910,15 @@ impl SshApp {
                             .collect();
                         sorted.sort_by_key(|a| a.name.to_lowercase());
 
-                        egui::ScrollArea::vertical().auto_shrink([true, true]).max_height(max_scroll_h).show(ui, |ui| {
+// === START: [2026-12-15] Выравнивание полосы прокрутки профилей по правому краю окна настроек ===
+                        let profiles_scroll_h = (body_scroll_h - 38.0).max(140.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("settings_profiles_scroll")
+                            .max_height(profiles_scroll_h)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+// === END: [2026-12-15] Выравнивание полосы прокрутки профилей по правому краю окна настроек ===
                             egui::Grid::new("profiles_grid")
                                 .striped(true)
                                 .min_col_width(0.0)
@@ -1065,7 +1073,14 @@ impl SshApp {
                         let mut del_cred_id: Option<String> = None;
                         let mut set_default_id: Option<Option<String>> = None;
 
-                        egui::ScrollArea::vertical().auto_shrink([true, true]).max_height(max_scroll_h).show(ui, |ui| {
+// === START: [2026-12-15] Выравнивание полосы прокрутки учётных записей по правому краю окна настроек ===
+                        egui::ScrollArea::vertical()
+                            .id_salt("settings_creds_scroll")
+                            .max_height(max_scroll_h)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+// === END: [2026-12-15] Выравнивание полосы прокрутки учётных записей по правому краю окна настроек ===
                             egui::Grid::new("creds_grid")
                                 .striped(true)
                                 .min_col_width(0.0)
@@ -1984,6 +1999,10 @@ impl SshApp {
                     ui.checkbox(&mut prof.rdp_open_external, "🖥 Открывать во внешнем клиенте (Windows App / mstsc / xfreerdp)");
                     ui.checkbox(&mut prof.rdp_auto_resize, "📐 Авторазмер экрана под размер вкладки");
                     ui.checkbox(&mut prof.rdp_stretch_to_fit, "↔ Растягивать изображение на всё окно (без чёрных полей)");
+// === START: [2026-12-15] Настройки чёткого текста и логического масштаба 1x в редакторе профиля RDP ===
+                    ui.checkbox(&mut prof.rdp_sharp_text, "🔤 Чёткий текст (без сжатия цвета H.264 4:2:0 — для Linux RDP)");
+                    ui.checkbox(&mut prof.rdp_logical_scale, "🔍 Логический масштаб 1x (адаптация масштаба без HiDPI)");
+// === END: [2026-12-15] Настройки чёткого текста и логического масштаба 1x в редакторе профиля RDP ===
                     ui.checkbox(&mut prof.rdp_clipboard, "📋 Синхронизировать буфер обмена");
                     #[cfg(not(target_os = "android"))]
                     ui.checkbox(&mut prof.rdp_redirect_devices, "🔌 Проброс дисков и устройств");
