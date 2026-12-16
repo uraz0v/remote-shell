@@ -828,11 +828,11 @@ pub fn circumscribe_aspect_locked_size(
     let w_matched = (i32::from(aw) - i32::from(tw)).abs() <= 2 && ah.saturating_add(8) < th;
     let h_matched = (i32::from(ah) - i32::from(th)).abs() <= 2 && aw.saturating_add(8) < tw;
     if w_matched {
-        let new_h = (f32::from(tw) / aspect).round().clamp(240.0, max_dim) as u16;
-        Some(adjust_rdp_dimensions(tw, new_h))
-    } else if h_matched {
         let new_w = (f32::from(th) * aspect).round().clamp(320.0, max_dim) as u16;
         Some(adjust_rdp_dimensions(new_w, th))
+    } else if h_matched {
+        let new_h = (f32::from(tw) / aspect).round().clamp(240.0, max_dim) as u16;
+        Some(adjust_rdp_dimensions(tw, new_h))
     } else {
         None
     }
@@ -1285,7 +1285,7 @@ impl GraphicsPipelineHandler for CustomGfxHandler {
     fn capabilities(&self) -> Vec<ironrdp_egfx::pdu::CapabilitySet> {
         use ironrdp_egfx::pdu::{
             CapabilitiesV103Flags, CapabilitiesV104Flags, CapabilitiesV107Flags,
-            CapabilitiesV10Flags, CapabilitiesV8Flags, CapabilitySet,
+            CapabilitiesV10Flags, CapabilitiesV81Flags, CapabilitiesV8Flags, CapabilitySet,
         };
         if !self.sharp_text_no_avc420 {
             return vec![
@@ -1310,6 +1310,9 @@ impl GraphicsPipelineHandler for CustomGfxHandler {
                 CapabilitySet::V10_1,
                 CapabilitySet::V10 {
                     flags: CapabilitiesV10Flags::SMALL_CACHE,
+                },
+                CapabilitySet::V8_1 {
+                    flags: CapabilitiesV81Flags::AVC420_ENABLED | CapabilitiesV81Flags::SMALL_CACHE,
                 },
                 CapabilitySet::V8 {
                     flags: CapabilitiesV8Flags::SMALL_CACHE,

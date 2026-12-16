@@ -1158,10 +1158,15 @@ mod tests {
             circumscribe_aspect_locked_size((2880, 1620), (2880, 1620), RdpQuality::Balanced),
             None
         );
-        // Linux KRdp (16:10 eDP-1): сжал ширину под высоту 1620 -> фиксируем точный 16:10 (2592x1620)
+        // Linux KRdp (16:10 eDP-1): сжал ширину под высоту 1620 -> расширяем высоту до 1800
         assert_eq!(
             circumscribe_aspect_locked_size((2880, 1620), (2592, 1620), RdpQuality::Balanced),
-            Some((2592, 1620))
+            Some((2880, 1800))
+        );
+        // Linux KRdp (16:10 eDP-1): сжал высоту под ширину 2560 -> расширяем ширину до 2880
+        assert_eq!(
+            circumscribe_aspect_locked_size((2560, 1800), (2560, 1600), RdpQuality::Balanced),
+            Some((2880, 1800))
         );
     }
 
