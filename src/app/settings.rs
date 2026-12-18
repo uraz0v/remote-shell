@@ -1,6 +1,6 @@
 // === START: [2026-11-30] Модуль окна настроек и редактора профилей (выделен из app.rs) ===
 use super::hotkeys::{escape_pressed, is_escape_key, key_to_str};
-use super::{KeyPickerTarget, ProfileFilter, SettingsTab, SshApp};
+use super::{KeyPickerTarget, SettingsTab, SshApp};
 use crate::profile::{
     delete_vault_password, import_ssh_key_content, load_vault_password, save_vault_password,
     uuid_simple, vault_key_for_credential, vault_key_for_profile, AuthType, AutocompleteMode,
@@ -144,9 +144,9 @@ impl SshApp {
         }
 
         let mut open_flag = self.show_settings_modal;
-        let mut connect_prof: Option<Profile> = None;
-        let mut edit_prof: Option<Profile> = None;
-        let mut delete_id: Option<String> = None;
+        let connect_prof: Option<Profile> = None;
+        let edit_prof: Option<Profile> = None;
+        let delete_id: Option<String> = None;
         let mut save_now = false;
         let mut save_dirty = false;
 
@@ -165,7 +165,7 @@ impl SshApp {
         let max_scroll_h = (avail_h - 210.0).max(140.0);
         let body_scroll_h = (avail_h - 105.0).max(150.0);
 
-        egui::Window::new("⚙ Настройки и профили")
+        egui::Window::new("⚙ Настройки")
             .open(&mut open_flag)
             .resizable(true)
             .constrain_to(safe_rect)
@@ -206,15 +206,6 @@ impl SshApp {
                         .clicked()
                     {
                         self.settings_tab = SettingsTab::Hotkeys;
-                    }
-                    if ui
-                        .selectable_label(
-                            self.settings_tab == SettingsTab::Profiles,
-                            "🌐 Профили подключений",
-                        )
-                        .clicked()
-                    {
-                        self.settings_tab = SettingsTab::Profiles;
                     }
                     if ui
                         .selectable_label(
@@ -900,113 +891,6 @@ impl SshApp {
                                     }
                                 });
                             });
-                    }
-                    SettingsTab::Profiles => {
-                        ui.horizontal(|ui| {
-                            if ui.button("➕ Новый профиль").clicked() {
-                                let np = Profile {
-                                    username: self.profile_store.default_username.clone(),
-                                    ..Default::default()
-                                };
-                                edit_prof = Some(np);
-                            }
-                            ui.separator();
-                            ui.label("Фильтр:");
-                            ui.selectable_value(&mut self.profiles_filter, ProfileFilter::All, "Все");
-                            ui.selectable_value(&mut self.profiles_filter, ProfileFilter::Ssh, "🔌 SSH");
-                            ui.selectable_value(&mut self.profiles_filter, ProfileFilter::Rdp, "🖥 RDP");
-                        });
-                        ui.separator();
-
-                        let mut sorted: Vec<Profile> = self
-                            .profile_store
-                            .profiles
-                            .iter()
-                            .filter(|p| match self.profiles_filter {
-                                ProfileFilter::All => true,
-                                ProfileFilter::Ssh => p.protocol == ProtocolKind::Ssh,
-                                ProfileFilter::Rdp => p.protocol == ProtocolKind::Rdp,
-                            })
-                            .cloned()
-                            .collect();
-                        sorted.sort_by_key(|a| a.name.to_lowercase());
-
-// === START: [2026-12-15] Выравнивание полосы прокрутки профилей по правому краю окна настроек ===
-                        let profiles_scroll_h = (body_scroll_h - 38.0).max(140.0);
-                        egui::ScrollArea::vertical()
-                            .id_salt("settings_profiles_scroll")
-                            .max_height(profiles_scroll_h)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-// === END: [2026-12-15] Выравнивание полосы прокрутки профилей по правому краю окна настроек ===
-                            egui::Grid::new("profiles_grid")
-                                .striped(true)
-                                .min_col_width(0.0)
-                                .spacing([12.0, 4.0])
-                                .show(ui, |ui| {
-                                    for p in &sorted {
-                                        if p.protocol == ProtocolKind::Rdp {
-                                            ui.label(
-                                                RichText::new("🖥 RDP")
-                                                    .small()
-                                                    .strong()
-                                                    .color(Color32::from_rgb(56, 189, 248)),
-                                            );
-                                        } else {
-                                            ui.label(
-                                                RichText::new("🔌 SSH")
-                                                    .small()
-                                                    .strong()
-                                                    .color(Color32::from_rgb(74, 222, 128)),
-                                            );
-                                        }
-                                        ui.label(RichText::new(&p.name).strong());
-                                        let eff_user = if p.protocol == ProtocolKind::Rdp {
-                                            let cid = p.rdp_credential_id.as_deref().or_else(|| {
-                                                if p.username.trim().is_empty() {
-                                                    self.profile_store.default_rdp_credential_id.as_deref()
-                                                } else {
-                                                    None
-                                                }
-                                            });
-                                            cid.and_then(|id| {
-                                                self.profile_store
-                                                    .saved_credentials
-                                                    .iter()
-                                                    .find(|c| c.id == id)
-                                            })
-                                            .map(|c| {
-                                                if c.domain.is_empty() {
-                                                    c.username.clone()
-                                                } else {
-                                                    format!("{}\\{}", c.domain, c.username)
-                                                }
-                                            })
-                                            .unwrap_or_else(|| p.username.clone())
-                                        } else {
-                                            p.username.clone()
-                                        };
-                                        let mode_badge = if p.cisco_mode { " [Cisco]" } else { "" };
-                                        ui.label(format!(
-                                            "{}@{}:{}{}",
-                                            eff_user, p.host, p.port, mode_badge
-                                        ));
-                                        ui.horizontal(|ui| {
-                                            if ui.small_button("🔌").on_hover_text("Подключиться").clicked() {
-                                                connect_prof = Some(p.clone());
-                                            }
-                                            if ui.small_button("✏").on_hover_text("Редактировать").clicked() {
-                                                edit_prof = Some(p.clone());
-                                            }
-                                            if ui.small_button("🗑").on_hover_text("Удалить").clicked() {
-                                                delete_id = Some(p.id.clone());
-                                            }
-                                        });
-                                        ui.end_row();
-                                    }
-                                });
-                        });
                     }
                     SettingsTab::Credentials => {
                         ui.horizontal(|ui| {
@@ -1844,6 +1728,34 @@ impl SshApp {
                         ui.label("Название:");
                         ui.text_edit_singleline(&mut prof.name);
                         ui.end_row();
+
+// === START: [2026-12-18] Поле пути папки в редакторе профиля ===
+                        ui.label("Папка (путь):");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut prof.folder_path)
+                                    .desired_width(180.0)
+                                    .hint_text("Клиент/Продукт"),
+                            );
+                            let folders = self.profile_store.all_folder_paths();
+                            if !folders.is_empty() {
+                                egui::ComboBox::from_id_salt("prof_edit_folder_pick")
+                                    .selected_text("📁")
+                                    .width(42.0)
+                                    .show_ui(ui, |ui| {
+                                        if ui.selectable_label(prof.folder_path.is_empty(), "(Корень)").clicked() {
+                                            prof.folder_path.clear();
+                                        }
+                                        for f in folders {
+                                            if ui.selectable_label(prof.folder_path == f, &f).clicked() {
+                                                prof.folder_path = f;
+                                            }
+                                        }
+                                    });
+                            }
+                        });
+                        ui.end_row();
+// === END: [2026-12-18] Поле пути папки в редакторе профиля ===
 
                         ui.label("Хост / IP:");
                         ui.text_edit_singleline(&mut prof.host);

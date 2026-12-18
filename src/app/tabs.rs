@@ -389,6 +389,29 @@ impl SshApp {
 // === START: [2026-12-18] Адаптивная верхняя панель для узких портретных экранов ===
                 let compact_bar = ui.available_width() < 620.0;
                 ui.horizontal(|ui| {
+// === START: [2026-12-18] Кнопка сворачивания/разворачивания левой боковой панели профилей ===
+                    let sidebar_open = self.profile_store.profiles_sidebar_open;
+                    let sidebar_btn_lbl = if compact_bar { "🗂" } else { "🗂 Профили" };
+                    let sidebar_tip = format!(
+                        "Панель профилей ({})",
+                        self.profile_store
+                            .hotkeys
+                            .toggle_profiles_panel
+                            .display_label_for(self.profile_store.hotkeys.primary_modifier)
+                    );
+                    let sidebar_text = if sidebar_open {
+                        RichText::new(sidebar_btn_lbl)
+                            .color(Color32::from_rgb(96, 165, 250))
+                            .strong()
+                    } else {
+                        RichText::new(sidebar_btn_lbl).color(Color32::from_rgb(203, 213, 225))
+                    };
+                    if ui.button(sidebar_text).on_hover_text(sidebar_tip).clicked() {
+                        self.profile_store.profiles_sidebar_open = !sidebar_open;
+                        let _ = self.profile_store.save();
+                    }
+                    ui.separator();
+// === END: [2026-12-18] Кнопка сворачивания/разворачивания левой боковой панели профилей ===
                     let mut tab_to_close: Option<usize> = None;
                     let mut tab_to_reconnect: Option<usize> = None;
                     let mut swap_tabs: Option<(usize, usize)> = None;

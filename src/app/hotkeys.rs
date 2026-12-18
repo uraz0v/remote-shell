@@ -20,6 +20,9 @@ enum ShortcutAction {
     ReconnectPane,
     ToggleRdpFullscreen,
     ToggleBroadcast,
+// === START: [2026-12-18] Действие переключения боковой панели профилей ===
+    ToggleProfilesPanel,
+// === END: [2026-12-18] Действие переключения боковой панели профилей ===
 }
 
 impl SshApp {
@@ -152,6 +155,9 @@ impl SshApp {
             if hotkey_matches(input, &hk.toggle_broadcast, primary) {
                 list.push(ShortcutAction::ToggleBroadcast);
             }
+            if hotkey_matches(input, &hk.toggle_profiles_panel, primary) {
+                list.push(ShortcutAction::ToggleProfilesPanel);
+            }
 // === END: [2026-12-01] Использование выбранного основного модификатора (Command / Ctrl / Alt) ===
 
             list
@@ -259,6 +265,11 @@ impl SshApp {
                             }
                         }
                     }
+                }
+                ShortcutAction::ToggleProfilesPanel => {
+                    self.profile_store.profiles_sidebar_open =
+                        !self.profile_store.profiles_sidebar_open;
+                    let _ = self.profile_store.save();
                 }
             }
         }

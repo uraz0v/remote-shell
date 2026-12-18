@@ -115,6 +115,10 @@ pub struct SyncedAppSettings {
     #[serde(default)]
     pub android_always_show_extra_keys: bool,
 // === END: [2026-12-18] Синхронизация настроек панели доп. клавиш Android ===
+// === START: [2026-12-18] Синхронизация списка папок профилей ===
+    #[serde(default)]
+    pub profile_folders: Vec<String>,
+// === END: [2026-12-18] Синхронизация списка папок профилей ===
 }
 
 impl Default for SyncedAppSettings {
@@ -156,6 +160,7 @@ impl SyncedAppSettings {
             extra_key_groups: store.extra_key_groups.clone(),
             android_always_show_extra_keys: store.android_always_show_extra_keys,
 // === END: [2026-12-18] Копирование настроек доп. клавиш в SyncedAppSettings ===
+            profile_folders: store.profile_folders.clone(),
         }
     }
 }
@@ -510,6 +515,9 @@ fn describe_profile_changes(local: &Profile, remote: &Profile) -> Vec<String> {
     let mut diffs = Vec::new();
     if local.name != remote.name {
         diffs.push(format!("Имя: «{}» → «{}»", local.name, remote.name));
+    }
+    if local.folder_path != remote.folder_path {
+        diffs.push(format!("Папка: «{}» → «{}»", local.folder_path, remote.folder_path));
     }
     if local.host != remote.host {
         diffs.push(format!("Хост: {} → {}", local.host, remote.host));
@@ -873,6 +881,12 @@ pub fn apply_merge_plan(store: &mut ProfileStore, plan: &SyncMergePlan) {
     // === END: [2026-12-14] Применение удалённых и новых команд автодополнения при слиянии ===
 
     store.sync_config.last_synced_at = Some(chrono::Local::now().timestamp());
+    for f in &rs.profile_folders {
+        let norm = crate::profile::normalize_folder_path(f);
+        if !norm.is_empty() && !store.profile_folders.contains(&norm) {
+            store.profile_folders.push(norm);
+        }
+    }
     let _ = store.save();
 }
 

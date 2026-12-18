@@ -331,35 +331,19 @@ impl SshApp {
                     self.quick_connect_selected_idx = 0;
                 }
 
-                let mut scored_matches: Vec<(u8, usize, Profile)> = if query.is_empty() {
+// === START: [2026-12-18] Иерархический поиск профилей по папкам и имени в Quick Connect ===
+                let matches: Vec<Profile> = if query.is_empty() {
                     Vec::new()
                 } else {
-                    self.profile_store
-                        .profiles
-                        .iter()
-                        .filter_map(|p| {
-                            let name_l = p.name.to_lowercase();
-                            let host_l = p.host.to_lowercase();
-                            let score = if name_l == query || host_l == query {
-                                0
-                            } else if name_l.starts_with(&query) || host_l.starts_with(&query) {
-                                1
-                            } else if name_l.contains(&query) || host_l.contains(&query) {
-                                2
-                            } else {
-                                return None;
-                            };
-                            Some((score, name_l.len().min(host_l.len()), p.clone()))
-                        })
-                        .collect()
+                    crate::profile::search_profiles_hierarchical(
+                        &self.profile_store.profiles,
+                        &query,
+                    )
+                    .into_iter()
+                    .map(|(p, _)| p.clone())
+                    .collect()
                 };
-                scored_matches.sort_by(|a, b| {
-                    a.0.cmp(&b.0)
-                        .then(a.1.cmp(&b.1))
-                        .then(a.2.name.to_lowercase().cmp(&b.2.name.to_lowercase()))
-                });
-                let matches: Vec<Profile> =
-                    scored_matches.into_iter().take(6).map(|x| x.2).collect();
+// === END: [2026-12-18] Иерархический поиск профилей по папкам и имени в Quick Connect ===
 
                 if !matches.is_empty() {
                     if self.quick_connect_selected_idx >= matches.len() {
@@ -389,6 +373,10 @@ impl SshApp {
                         )
                         .italics(),
                     );
+                    egui::ScrollArea::vertical()
+                        .id_salt("qc_profiles_scroll")
+                        .max_height(300.0)
+                        .show(ui, |ui| {
                     for (idx, p) in matches.iter().enumerate() {
                         let is_sel = idx == self.quick_connect_selected_idx;
                         ui.horizontal(|ui| {
@@ -397,10 +385,16 @@ impl SshApp {
                             } else {
                                 ""
                             };
+                            let folder_prefix = if p.folder_path.is_empty() {
+                                String::new()
+                            } else {
+                                format!("📁 {} › ", p.folder_path.replace('/', " › "))
+                            };
                             let label = format!(
-                                "{} {}{} ({}@{}:{})",
+                                "{} {}{}{} ({}@{}:{})",
                                 if is_sel { "▶" } else if p.protocol == ProtocolKind::Rdp { "🖥" } else { "🔌" },
                                 proto_tag,
+                                folder_prefix,
                                 p.name,
                                 p.username,
                                 p.host,
@@ -411,7 +405,11 @@ impl SshApp {
                             } else {
                                 RichText::new(label).color(Color32::from_rgb(185, 195, 210))
                             };
-                            if ui.selectable_label(is_sel, rich).clicked() {
+                            let resp = ui.selectable_label(is_sel, rich);
+                            if is_sel {
+                                resp.scroll_to_me(Some(egui::Align::Center));
+                            }
+                            if resp.clicked() {
                                 connect_profile = Some(p.clone());
                             }
                             if ui.small_button("✏").on_hover_text("Редактировать профиль").clicked() {
@@ -422,6 +420,7 @@ impl SshApp {
                             }
                         });
                     }
+                    });
                 }
 
                 if let Some(p) = connect_profile {

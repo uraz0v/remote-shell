@@ -226,6 +226,10 @@ pub struct Profile {
     #[serde(default)]
     pub updated_at: i64,
 // === END: [2026-12-08] Метка обновления профиля для умного слияния при синхронизации ===
+// === START: [2026-12-18] Путь папки профиля для иерархического дерева ===
+    #[serde(default)]
+    pub folder_path: String,
+// === END: [2026-12-18] Путь папки профиля для иерархического дерева ===
     /// Пароль для текущей сессии (не сериализуется в открытый файл)
     #[serde(skip)]
     pub session_password: Option<String>,
@@ -272,6 +276,7 @@ impl Default for Profile {
             rdp_logical_scale: false,
 // === END: [2026-12-15] Значения по умолчанию rdp_sharp_text и rdp_logical_scale ===
             updated_at: chrono::Local::now().timestamp(),
+            folder_path: String::new(),
             session_password: None,
         }
     }
@@ -787,6 +792,20 @@ pub struct ProfileStore {
     #[serde(default)]
     pub android_always_show_extra_keys: bool,
 // === END: [2026-12-18] Настройки панели доп. клавиш Android ===
+// === START: [2026-12-18] Иерархия папок и левая боковая панель профилей (mRemoteNG) ===
+    #[serde(default)]
+    pub profile_folders: Vec<String>,
+    #[serde(default)]
+    pub profiles_sidebar_open: bool,
+    #[serde(default = "default_profiles_sidebar_width")]
+    pub profiles_sidebar_width: f32,
+    #[serde(default)]
+    pub collapsed_profile_folders: Vec<String>,
+// === END: [2026-12-18] Иерархия папок и левая боковая панель профилей (mRemoteNG) ===
+}
+
+fn default_profiles_sidebar_width() -> f32 {
+    250.0
 }
 
 // === START: [2026-11-27] Подробные настройки семантической подсветки (HighlightSettings) ===
@@ -1018,6 +1037,14 @@ pub struct HotkeySettings {
     #[serde(default)]
     pub desktop_alt_default_migrated: bool,
     // === END: [2026-12-14] Флаг однократной миграции дефолта Alt на Windows/Linux ===
+// === START: [2026-12-18] Горячая клавиша боковой панели профилей ===
+    #[serde(default = "default_hk_profiles_panel")]
+    pub toggle_profiles_panel: HotkeyBinding,
+// === END: [2026-12-18] Горячая клавиша боковой панели профилей ===
+}
+
+fn default_hk_profiles_panel() -> HotkeyBinding {
+    HotkeyBinding::new(true, false, false, "B")
 }
 
 fn default_rdp_fullscreen() -> HotkeyBinding {
@@ -1045,6 +1072,7 @@ impl Default for HotkeySettings {
             toggle_broadcast: HotkeyBinding::new(true, true, false, "B"),
             rdp_fullscreen: default_rdp_fullscreen(),
             desktop_alt_default_migrated: true,
+            toggle_profiles_panel: default_hk_profiles_panel(),
         }
     }
 }
@@ -1131,6 +1159,10 @@ impl Default for ProfileStore {
             scrollback_lines: default_scrollback_lines(),
             extra_key_groups: default_extra_key_groups(),
             android_always_show_extra_keys: false,
+            profile_folders: Vec::new(),
+            profiles_sidebar_open: false,
+            profiles_sidebar_width: default_profiles_sidebar_width(),
+            collapsed_profile_folders: Vec::new(),
 // === START: [2026-11-30] Значение по умолчанию timestamp_mode в ProfileStore ===
             timestamp_mode: TimestampMode::default(),
 // === END: [2026-11-30] Значение по умолчанию timestamp_mode в ProfileStore ===
@@ -1243,6 +1275,10 @@ impl ProfileStore {
             scrollback_lines: default_scrollback_lines(),
             extra_key_groups: default_extra_key_groups(),
             android_always_show_extra_keys: false,
+            profile_folders: Vec::new(),
+            profiles_sidebar_open: false,
+            profiles_sidebar_width: default_profiles_sidebar_width(),
+            collapsed_profile_folders: Vec::new(),
 // === START: [2026-11-30] Значение по умолчанию timestamp_mode в ProfileStore ===
             timestamp_mode: TimestampMode::default(),
 // === END: [2026-11-30] Значение по умолчанию timestamp_mode в ProfileStore ===
@@ -1298,6 +1334,10 @@ impl ProfileStore {
 // === START: [2026-12-08] Обновление updated_at и deleted_profiles в upsert_profile / delete_profile ===
     pub fn upsert_profile(&mut self, mut profile: Profile) {
         profile.updated_at = chrono::Local::now().timestamp();
+        profile.folder_path = normalize_folder_path(&profile.folder_path);
+        if !profile.folder_path.is_empty() && !self.profile_folders.contains(&profile.folder_path) {
+            self.profile_folders.push(profile.folder_path.clone());
+        }
         self.deleted_profiles.remove(&profile.id);
         if let Some(existing) = self.profiles.iter_mut().find(|p| p.id == profile.id) {
             *existing = profile;
@@ -1800,3 +1840,293 @@ mod extra_keys_tests {
     }
 }
 // === END: [2026-12-18] Тесты групп доп. клавиш Android ===
+
+// === START: [2026-12-18] Иерархия папок профилей и иерархический поиск Cmd+E ===
+pub fn normalize_folder_path(raw: &str) -> String {
+    raw.split(['/', '\\'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn parent_folder_path(path: &str) -> String {
+    match path.rsplit_once('/') {
+        Some((parent, _)) => parent.to_string(),
+        None => String::new(),
+    }
+}
+
+fn path_matches_or_child(candidate: &str, prefix: &str) -> bool {
+    candidate == prefix || candidate.starts_with(&format!("{prefix}/"))
+}
+
+impl ProfileStore {
+    pub fn all_folder_paths(&self) -> Vec<String> {
+        let mut set = std::collections::BTreeSet::new();
+        for raw in self
+            .profile_folders
+            .iter()
+            .chain(self.profiles.iter().map(|p| &p.folder_path))
+        {
+            let norm = normalize_folder_path(raw);
+            if norm.is_empty() {
+                continue;
+            }
+            let mut cur = String::new();
+            for seg in norm.split('/') {
+                if !cur.is_empty() {
+                    cur.push('/');
+                }
+                cur.push_str(seg);
+                set.insert(cur.clone());
+            }
+        }
+        set.into_iter().collect()
+    }
+
+    pub fn create_folder(&mut self, path: &str) {
+        let norm = normalize_folder_path(path);
+        if norm.is_empty() {
+            return;
+        }
+        if !self.profile_folders.contains(&norm) {
+            self.profile_folders.push(norm);
+        }
+        let _ = self.save();
+    }
+
+    pub fn rename_folder(&mut self, old_path: &str, new_path: &str) {
+        let old_norm = normalize_folder_path(old_path);
+        let new_norm = normalize_folder_path(new_path);
+        if old_norm.is_empty() || new_norm.is_empty() || old_norm == new_norm {
+            return;
+        }
+        let now = chrono::Local::now().timestamp();
+        let rewrite = |p: &str| -> Option<String> {
+            let norm = normalize_folder_path(p);
+            if norm == old_norm {
+                Some(new_norm.clone())
+            } else {
+                norm.strip_prefix(&format!("{old_norm}/"))
+                    .map(|rest| format!("{new_norm}/{rest}"))
+            }
+        };
+        for f in &mut self.profile_folders {
+            if let Some(updated) = rewrite(f) {
+                *f = updated;
+            }
+        }
+        if !self.profile_folders.contains(&new_norm) {
+            self.profile_folders.push(new_norm.clone());
+        }
+        for f in &mut self.collapsed_profile_folders {
+            if let Some(updated) = rewrite(f) {
+                *f = updated;
+            }
+        }
+        for prof in &mut self.profiles {
+            if let Some(updated) = rewrite(&prof.folder_path) {
+                prof.folder_path = updated;
+                prof.updated_at = now;
+            }
+        }
+        let _ = self.save();
+    }
+
+    pub fn delete_folder(&mut self, path: &str, delete_profiles: bool) {
+        let norm = normalize_folder_path(path);
+        if norm.is_empty() {
+            return;
+        }
+        self.profile_folders
+            .retain(|f| !path_matches_or_child(&normalize_folder_path(f), &norm));
+        self.collapsed_profile_folders
+            .retain(|f| !path_matches_or_child(&normalize_folder_path(f), &norm));
+
+        let parent = parent_folder_path(&norm);
+        let now = chrono::Local::now().timestamp();
+        if delete_profiles {
+            let mut removed_ids = Vec::new();
+            self.profiles.retain(|p| {
+                let pf = normalize_folder_path(&p.folder_path);
+                if path_matches_or_child(&pf, &norm) {
+                    removed_ids.push(p.id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            for id in removed_ids {
+                self.deleted_profiles.insert(id, now);
+            }
+        } else {
+            for p in &mut self.profiles {
+                let pf = normalize_folder_path(&p.folder_path);
+                if path_matches_or_child(&pf, &norm) {
+                    p.folder_path = parent.clone();
+                    p.updated_at = now;
+                }
+            }
+        }
+        let _ = self.save();
+    }
+}
+
+pub fn search_profiles_hierarchical<'a>(
+    profiles: &'a [Profile],
+    query: &str,
+) -> Vec<(&'a Profile, i32)> {
+    let tokens: Vec<String> = query
+        .split(|c: char| c.is_whitespace() || c == '/')
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if tokens.is_empty() {
+        let mut all: Vec<(&'a Profile, i32)> = profiles.iter().map(|p| (p, 0)).collect();
+        all.sort_by(|(a, _), (b, _)| {
+            a.folder_path
+                .to_lowercase()
+                .cmp(&b.folder_path.to_lowercase())
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        return all;
+    }
+
+    let mut scored: Vec<(&'a Profile, i32)> = Vec::new();
+    for p in profiles {
+        let name_l = p.name.to_lowercase();
+        let folder_l = p.folder_path.to_lowercase();
+        let folder_segs: Vec<&str> = folder_l.split('/').filter(|s| !s.is_empty()).collect();
+        let host_l = p.host.to_lowercase();
+        let user_l = p.username.to_lowercase();
+        let host_port_l = format!("{}:{}", host_l, p.port);
+
+        let mut total_score: i32 = 0;
+        let mut all_matched = true;
+        let mut last_seg_pos: Option<usize> = None;
+        let mut ordered_chain = tokens.len() >= 2;
+
+        for tok in &tokens {
+            let mut best_tok = 0i32;
+
+            if name_l == *tok {
+                best_tok = best_tok.max(1000);
+            } else if name_l.starts_with(tok) {
+                best_tok = best_tok.max(600);
+            } else if name_l.contains(tok) {
+                best_tok = best_tok.max(350);
+            }
+
+            let mut matched_seg_idx: Option<usize> = None;
+            for (idx, seg) in folder_segs.iter().enumerate() {
+                let s = if *seg == *tok {
+                    450
+                } else if seg.starts_with(tok) {
+                    320
+                } else if seg.contains(tok) {
+                    250
+                } else {
+                    0
+                };
+                if s > 0 {
+                    best_tok = best_tok.max(s);
+                    if matched_seg_idx.is_none() {
+                        matched_seg_idx = Some(idx);
+                    }
+                }
+            }
+
+            if let Some(idx) = matched_seg_idx {
+                if let Some(prev) = last_seg_pos {
+                    if idx < prev {
+                        ordered_chain = false;
+                    }
+                }
+                last_seg_pos = Some(idx);
+            } else if name_l.contains(tok) {
+                last_seg_pos = Some(folder_segs.len());
+            } else {
+                ordered_chain = false;
+            }
+
+            if host_l.contains(tok) || user_l.contains(tok) || host_port_l.contains(tok) {
+                best_tok = best_tok.max(200);
+            }
+
+            if best_tok == 0 {
+                all_matched = false;
+                break;
+            }
+            total_score += best_tok;
+        }
+
+        if all_matched {
+            if ordered_chain {
+                total_score += 300;
+            }
+            scored.push((p, total_score));
+        }
+    }
+
+    scored.sort_by(|(pa, sa), (pb, sb)| {
+        sb.cmp(sa)
+            .then_with(|| {
+                pa.folder_path
+                    .to_lowercase()
+                    .cmp(&pb.folder_path.to_lowercase())
+            })
+            .then_with(|| pa.name.to_lowercase().cmp(&pb.name.to_lowercase()))
+    });
+    scored
+}
+
+#[cfg(test)]
+mod folder_hierarchy_tests {
+    use super::*;
+
+    #[test]
+    fn normalize_folder_path_strips_slashes_and_dots() {
+        assert_eq!(normalize_folder_path(" /Клиент\\Продукт/ "), "Клиент/Продукт");
+        assert_eq!(normalize_folder_path("./A/../B/"), "A/B");
+        assert_eq!(normalize_folder_path("   "), "");
+    }
+
+    #[test]
+    fn rename_folder_updates_nested_folders_and_profiles() {
+        let mut store = ProfileStore::default();
+        let mut p1 = Profile::new_cisco("srv1", "10.0.0.1", "root");
+        p1.folder_path = "Клиент/Продукт/Prod".to_string();
+        let mut p2 = Profile::new_cisco("srv2", "10.0.0.2", "root");
+        p2.folder_path = "Другой".to_string();
+        store.profiles = vec![p1, p2];
+        store.profile_folders = vec!["Клиент/Продукт/Prod".to_string()];
+
+        store.rename_folder("Клиент/Продукт", "Клиент/НовыйПродукт");
+        assert_eq!(store.profiles[0].folder_path, "Клиент/НовыйПродукт/Prod");
+        assert_eq!(store.profiles[1].folder_path, "Другой");
+    }
+
+    #[test]
+    fn search_profiles_hierarchical_matches_parent_folders() {
+        let mut p1 = Profile::new_cisco("billing-db", "10.0.0.1", "root");
+        p1.folder_path = "Acme/Billing".to_string();
+        let mut p2 = Profile::new_cisco("billing-api", "10.0.0.2", "root");
+        p2.folder_path = "Acme/Billing".to_string();
+        let mut p3 = Profile::new_cisco("web-01", "10.0.0.3", "root");
+        p3.folder_path = "Beta/Portal".to_string();
+        let all = vec![p1, p2, p3];
+
+        let by_client = search_profiles_hierarchical(&all, "Acme");
+        assert_eq!(by_client.len(), 2);
+
+        let by_product = search_profiles_hierarchical(&all, "Billing");
+        assert_eq!(by_product.len(), 2);
+
+        let by_chain = search_profiles_hierarchical(&all, "Acme/Billing api");
+        assert_eq!(by_chain.len(), 1);
+        assert_eq!(by_chain[0].0.name, "billing-api");
+    }
+}
+// === END: [2026-12-18] Иерархия папок профилей и иерархический поиск Cmd+E ===

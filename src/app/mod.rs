@@ -3,6 +3,9 @@ mod hotkeys;
 // === START: [2026-12-18] Подключение модуля панели доп. клавиш Android ===
 mod extra_keys;
 // === END: [2026-12-18] Подключение модуля панели доп. клавиш Android ===
+// === START: [2026-12-18] Подключение модуля левой боковой панели профилей ===
+mod profiles_panel;
+// === END: [2026-12-18] Подключение модуля левой боковой панели профилей ===
 mod quick_connect;
 mod rdp_pane;
 mod settings;
@@ -50,7 +53,6 @@ pub enum SettingsTab {
     Appearance,
     Highlight,
     Hotkeys,
-    Profiles,
     Credentials,
 // === START: [2026-12-08] Вкладка синхронизации настроек между устройствами ===
     Sync,
@@ -261,6 +263,12 @@ pub struct SshApp {
     pub extra_keys_new_btn_label: String,
     pub extra_keys_new_btn_text: String,
 // === END: [2026-12-18] Состояние развёрнутой сетки и кастомайзера доп. клавиш Android ===
+// === START: [2026-12-18] Состояние левой боковой панели профилей ===
+    pub profiles_sidebar_filter: String,
+    pub selected_sidebar_profile_id: Option<String>,
+    pub folder_modal_mode: Option<profiles_panel::FolderModalMode>,
+    pub folder_modal_input: String,
+// === END: [2026-12-18] Состояние левой боковой панели профилей ===
 }
 
 impl SshApp {
@@ -413,6 +421,12 @@ impl SshApp {
             extra_keys_new_btn_label: String::new(),
             extra_keys_new_btn_text: String::new(),
 // === END: [2026-12-18] Инициализация состояния кастомайзера доп. клавиш Android ===
+// === START: [2026-12-18] Инициализация состояния левой боковой панели профилей ===
+            profiles_sidebar_filter: String::new(),
+            selected_sidebar_profile_id: None,
+            folder_modal_mode: None,
+            folder_modal_input: String::new(),
+// === END: [2026-12-18] Инициализация состояния левой боковой панели профилей ===
         };
 
         let tabs_store = SavedTabsStore::load_with_legacy(&mut app.profile_store);
@@ -1591,7 +1605,8 @@ impl eframe::App for SshApp {
             || self.key_paste_target.is_some()
             || self.sync_merge_plan.is_some()
             || self.sync_show_backups_modal
-            || self.show_extra_keys_customizer;
+            || self.show_extra_keys_customizer
+            || self.folder_modal_mode.is_some();
 
 // === START: [2026-12-15] Удержание фокуса терминала/RDP при нажатии ↑/Tab и отказ от egui_wants_keyboard_input для кнопок ===
         let wants_kb_elsewhere = ctx.text_edit_focused()
@@ -1633,6 +1648,9 @@ impl eframe::App for SshApp {
 
         if !self.rdp_fullscreen {
             self.render_top_bar(ui, &palette);
+// === START: [2026-12-18] Отрисовка левой боковой панели профилей (mRemoteNG-style) ===
+            self.render_profiles_sidebar(ui, &palette);
+// === END: [2026-12-18] Отрисовка левой боковой панели профилей (mRemoteNG-style) ===
         }
 
         if self.show_quick_connect {
@@ -1644,6 +1662,9 @@ impl eframe::App for SshApp {
 // === START: [2026-12-18] Рендер модалки кастомайзера доп. клавиш Android ===
         extra_keys::render_extra_keys_customizer_modal(self, ctx);
 // === END: [2026-12-18] Рендер модалки кастомайзера доп. клавиш Android ===
+// === START: [2026-12-18] Рендер модалки создания/переименования папки профилей ===
+        self.render_folder_modal(ctx);
+// === END: [2026-12-18] Рендер модалки создания/переименования папки профилей ===
         if self.editing_profile.is_some() {
             self.render_profile_editor_modal(ctx);
         }
