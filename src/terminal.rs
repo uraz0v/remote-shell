@@ -994,6 +994,84 @@ fn find_ts_marker(buf: &[u8], start: usize) -> Option<usize> {
     None
 }
 
+// === START: [2026-12-18] Сброс устаревших DECSTBM (CSI top;bottom r) вне alternate_screen при реплее raw_history ===
+fn sanitize_decstbm_for_resize_replay(history: &[u8]) -> Cow<'_, [u8]> {
+    if !history.contains(&0x1b) || !history.contains(&b'r') {
+        return Cow::Borrowed(history);
+    }
+
+    let mut out = Vec::with_capacity(history.len());
+    let mut i = 0usize;
+    let mut last_copied = 0usize;
+    let mut in_alt_screen = false;
+
+    while i < history.len() {
+        if history[i] != 0x1b {
+            i += 1;
+            continue;
+        }
+        if i + 1 >= history.len() {
+            break;
+        }
+        match history[i + 1] {
+            b'[' => {
+                let mut j = i + 2;
+                while j < history.len() && !(0x40..=0x7e).contains(&history[j]) {
+                    j += 1;
+                }
+                if j >= history.len() {
+                    break;
+                }
+                let final_b = history[j];
+                let params = &history[i + 2..j];
+                if (final_b == b'h' || final_b == b'l') && params.starts_with(b"?") {
+                    let is_alt_code = params[1..]
+                        .split(|&b| b == b';')
+                        .any(|p| p == b"1049" || p == b"1047" || p == b"47");
+                    if is_alt_code {
+                        in_alt_screen = final_b == b'h';
+                    }
+                } else if final_b == b'r'
+                    && !in_alt_screen
+                    && !params.is_empty()
+                    && params.iter().all(|&b| b.is_ascii_digit() || b == b';')
+                {
+                    out.extend_from_slice(&history[last_copied..i]);
+                    out.extend_from_slice(b"\x1b[r");
+                    last_copied = j + 1;
+                }
+                i = j + 1;
+            }
+            b']' => {
+                let mut j = i + 2;
+                while j < history.len() {
+                    if history[j] == 0x07 {
+                        j += 1;
+                        break;
+                    }
+                    if history[j] == 0x1b && j + 1 < history.len() && history[j + 1] == b'\\' {
+                        j += 2;
+                        break;
+                    }
+                    j += 1;
+                }
+                i = j;
+            }
+            _ => {
+                i += 2;
+            }
+        }
+    }
+
+    if last_copied == 0 {
+        Cow::Borrowed(history)
+    } else {
+        out.extend_from_slice(&history[last_copied..]);
+        Cow::Owned(out)
+    }
+}
+// === END: [2026-12-18] Сброс устаревших DECSTBM (CSI top;bottom r) вне alternate_screen при реплее raw_history ===
+
 fn replay_history_with_timestamps(
     history: &[u8],
     parser: &mut Parser,
@@ -1355,23 +1433,33 @@ impl SharedTerminal {
                     .unwrap_or_default();
                 if !history_snapshot.is_empty() {
                     let sb = GLOBAL_SCROLLBACK_LINES.load(Ordering::Relaxed);
-// === START: [2026-11-30] Переигрывание маркеров времени при resize/reflow из raw_history ===
+// === START: [2026-12-18] Сброс устаревших DECSTBM и origin_mode после реплея raw_history при resize ===
+                    let sanitized = sanitize_decstbm_for_resize_replay(&history_snapshot);
                     let mut new_parser = Parser::new(nz_u16(rows), nz_u16(cols), sb);
                     let mut new_ts = LineTimestamps::default();
                     let fallback_sec = Local::now().timestamp();
                     replay_history_with_timestamps(
-                        &history_snapshot,
+                        sanitized.as_ref(),
                         &mut new_parser,
                         &mut new_ts,
                         fallback_sec,
                         sb,
                     );
+                    if !new_parser.screen().alternate_screen() {
+                        let (cur_r, cur_c) = new_parser.screen().cursor_position();
+                        let saved_sb = new_parser.screen().scrollback();
+                        new_parser.process(
+                            format!("\x1b[?6l\x1b[r\x1b[{};{}H", cur_r + 1, cur_c + 1).as_bytes(),
+                        );
+                        new_parser.screen_mut().set_scrollback(saved_sb);
+                    }
                     *parser = new_parser;
                     if let Ok(mut ts) = self.timestamps.lock() {
                         *ts = new_ts;
                     }
+                    self.output_seq.fetch_add(1, Ordering::Relaxed);
                     return;
-// === END: [2026-11-30] Переигрывание маркеров времени при resize/reflow из raw_history ===
+// === END: [2026-12-18] Сброс устаревших DECSTBM и origin_mode после реплея raw_history при resize ===
                 }
             }
             parser.set_size(nz_u16(rows), nz_u16(cols));
@@ -3148,6 +3236,32 @@ mod tests {
         assert!(stamps[20].is_none());
     }
 // === END: [2026-12-15] Тест сохранения восстановленной истории и очистки пустых меток при стартовом \x1b[2J (ConPTY) ===
+
+// === START: [2026-12-18] Тест сброса устаревших DECSTBM при переносе окна на более высокий монитор ===
+    #[test]
+    fn resize_clears_stale_scroll_region_and_fills_taller_monitor() {
+        let term = SharedTerminal::new(80, 39);
+        term.write_bytes(b"\x1b[?1049h\x1b[1;39r\x1b[?1049l\x1b[1;39r\x1b[39;1H");
+        for i in 1..=30 {
+            term.write_bytes(format!("line {i}\r\n").as_bytes());
+        }
+
+        term.resize(65, 160);
+        for i in 31..=60 {
+            term.write_bytes(format!("line {i}\r\n").as_bytes());
+        }
+
+        let cur_row = term.parser.lock().unwrap().screen().cursor_position().0;
+        assert!(
+            cur_row > 50,
+            "expected cursor below row 50 after resize to 65 rows, got {cur_row}"
+        );
+        assert!(
+            !term.parser.lock().unwrap().screen().alternate_screen(),
+            "expected normal screen after exiting alternate_screen"
+        );
+    }
+// === END: [2026-12-18] Тест сброса устаревших DECSTBM при переносе окна на более высокий монитор ===
 }
 // === END: [2026-11-30] Unit-тесты подсветки, прогресса и безопасной обрезки raw_history ===
 // === END: [2026-11-27] Семантическая подсветка вывода терминала (IPv4, IPv6, MAC, URL, ошибки и статусы) ===

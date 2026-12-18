@@ -101,5 +101,30 @@ fn main() {
         }
     }
     // === END: [2026-12-14] Прямая генерация Win32 .res из assets/AppIcon.ico (без внешнего rc.exe) ===
+
+    // === START: [2026-12-18] Встраивание PerMonitorV2 DPI-манифеста для MSVC на Windows ===
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR not set");
+        let manifest_path = std::path::Path::new(&out_dir).join("app_dpi.manifest");
+        let manifest_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
+  <asmv3:application>
+    <asmv3:windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2, PerMonitor</dpiAwareness>
+    </asmv3:windowsSettings>
+  </asmv3:application>
+</assembly>
+"#;
+        std::fs::write(&manifest_path, manifest_xml).expect("Failed to write app_dpi.manifest");
+        println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
+        println!(
+            "cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}",
+            manifest_path.display()
+        );
+    }
+    // === END: [2026-12-18] Встраивание PerMonitorV2 DPI-манифеста для MSVC на Windows ===
 }
 // === END: [2026-11-27] Сборка нативного Obj-C модуля уведомлений и Dock-иконки для macOS ===

@@ -717,22 +717,27 @@ impl SshApp {
         {
             if !self.restored_initial_window {
                 self.restored_initial_window = true;
-                let ws = self.profile_store.window_state.sanitized();
-                let zoom = ctx.zoom_factor().max(0.5);
-                if ws.fullscreen {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
-                } else if ws.maximized {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
-                } else {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
-                        ws.width / zoom,
-                        ws.height / zoom,
-                    )));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(Pos2::new(
-                        ws.x / zoom,
-                        ws.y / zoom,
-                    )));
+                // === START: [2026-12-18] Повторный стартовый ViewportCommand только для macOS (на Windows не сбиваем WS_MAXIMIZE/WGL) ===
+                #[cfg(target_os = "macos")]
+                {
+                    let ws = self.profile_store.window_state.sanitized();
+                    let zoom = ctx.zoom_factor().max(0.5);
+                    if ws.fullscreen {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+                    } else if ws.maximized {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+                    } else {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
+                            ws.width / zoom,
+                            ws.height / zoom,
+                        )));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(Pos2::new(
+                            ws.x / zoom,
+                            ws.y / zoom,
+                        )));
+                    }
                 }
+                // === END: [2026-12-18] Повторный стартовый ViewportCommand только для macOS (на Windows не сбиваем WS_MAXIMIZE/WGL) ===
                 return;
             }
             let grace_ms = if self.profile_store.window_state.fullscreen {
@@ -2073,6 +2078,15 @@ impl eframe::App for SshApp {
         {
             repaint_ms = repaint_ms.min(500);
         }
+        // === START: [2026-12-18] Пробуждение UI по таймеру при активном debounce ресайза ===
+        if let Some(tab) = self.tabs.get(self.active_tab_index) {
+            for pane in &tab.panes {
+                if let Some(wait_ms) = pane.pending_resize_wait_ms() {
+                    repaint_ms = repaint_ms.min(wait_ms.saturating_add(5));
+                }
+            }
+        }
+        // === END: [2026-12-18] Пробуждение UI по таймеру при активном debounce ресайза ===
         // === END: [2026-12-15] Убран холостой 25мс таймер при простое и модалках (снижение нагрузки CPU в RDP) ===
         ctx.request_repaint_after(Duration::from_millis(repaint_ms));
     }

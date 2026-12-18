@@ -357,8 +357,25 @@ impl SshApp {
                 bottom: 8,
             }
         };
-        #[cfg(not(target_os = "android"))]
+        // === START: [2026-12-18] Автокомпенсация перекрытия заголовка окна на Windows (RDP / WGL) ===
+        #[cfg(target_os = "windows")]
+        let top_bar_margin = {
+            let overlap_px = crate::windows_caption_overlap_px();
+            let extra_pt = if overlap_px > 0 {
+                (overlap_px as f32 / ctx.pixels_per_point()).ceil() as i32
+            } else {
+                0
+            };
+            egui::Margin {
+                left: 8,
+                right: 8,
+                top: (5 + extra_pt).clamp(5, 72) as i8,
+                bottom: 5,
+            }
+        };
+        #[cfg(not(any(target_os = "android", target_os = "windows")))]
         let top_bar_margin = egui::Margin::symmetric(8, 5);
+        // === END: [2026-12-18] Автокомпенсация перекрытия заголовка окна на Windows (RDP / WGL) ===
 // === END: [2026-12-01] Безопасный верхний отступ панели под статус-баром Android (реальная высота) ===
         // === START: [2026-12-04] Сохранение нижней границы верхней панели для позиционирования модалок ===
         let top_resp = egui::Panel::top("top_unified_bar")

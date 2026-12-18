@@ -2496,10 +2496,24 @@ fn has_error_keyword(text: &str, keywords_csv: &str) -> bool {
                 if cur_cols != cols || cur_rows != rows {
                     self.terminal.resize(rows, cols);
                     let _ = self.tx_cmd.send(SessionCommand::Resize(cols, rows));
+                    // === START: [2026-12-18] Немедленный repaint после отложенного resize ===
+                    self.terminal.request_repaint();
+                    // === END: [2026-12-18] Немедленный repaint после отложенного resize ===
                 }
             }
         }
     }
+
+    // === START: [2026-12-18] Оставшееся время debounce ресайза для пробуждения UI ===
+    pub fn pending_resize_wait_ms(&self) -> Option<u64> {
+        self.pending_resize.map(|(_, since)| {
+            Duration::from_millis(60)
+                .saturating_sub(since.elapsed())
+                .as_millis()
+                .max(1) as u64
+        })
+    }
+    // === END: [2026-12-18] Оставшееся время debounce ресайза для пробуждения UI ===
 // === END: [2026-11-30] Debounce ресайза PTY/SSH и Reflow (60 мс) ===
 
     pub fn send_paste_safe(&self, text: &str) {
@@ -2869,6 +2883,17 @@ mod tests {
         assert!(Session::has_error_keyword("write: No space left on device", kws));
         assert!(!Session::has_error_keyword("Everything completed cleanly", kws));
     }
+
+// === START: [2026-12-18] Тест расчёта оставшегося времени debounce ресайза ===
+    #[test]
+    fn pending_resize_wait_ms_reports_remaining_debounce() {
+        let mut sess = Session::new_local(80, 24).expect("local session");
+        assert!(sess.pending_resize_wait_ms().is_none());
+        sess.resize(120, 40);
+        let wait = sess.pending_resize_wait_ms().expect("pending resize");
+        assert!((1..=60).contains(&wait));
+    }
+// === END: [2026-12-18] Тест расчёта оставшегося времени debounce ресайза ===
 }
 // === END: [2026-11-30] Unit-тесты распознавания промпта и ключевых слов ошибок ===
 // === END: [2026-11-27] Высокоскоростной SFTP (буфер 1 МБ, pipelining, tcp_nodelay), прогресс, папки и мультивыбор ===

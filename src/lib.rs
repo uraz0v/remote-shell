@@ -194,6 +194,10 @@ pub fn create_app_icon() -> IconData {
 
 #[cfg(not(target_os = "android"))]
 pub fn run_desktop() -> Result<(), eframe::Error> {
+    // === START: [2026-12-18] Включение PerMonitorV2 DPI до создания любых HWND на Windows ===
+    #[cfg(target_os = "windows")]
+    win_rdp_gfx::enable_per_monitor_dpi_v2();
+    // === END: [2026-12-18] Включение PerMonitorV2 DPI до создания любых HWND на Windows ===
     let store = ProfileStore::load();
     let ws = store.window_state.sanitized();
     let icon = create_app_icon();
@@ -206,12 +210,17 @@ pub fn run_desktop() -> Result<(), eframe::Error> {
     }
 
 // === START: [2026-12-04] Восстановление fullscreen/maximized/размера и отключение встроенного persist_window ===
+    // === START: [2026-12-18] Не передавать position/inner_size поверх maximized/fullscreen на Windows ===
     let mut viewport = eframe::egui::ViewportBuilder::default()
-        .with_position(Pos2::new(ws.x, ws.y))
-        .with_inner_size(Vec2::new(ws.width, ws.height))
         .with_min_inner_size(Vec2::new(600.0, 400.0))
         .with_icon(Arc::new(icon))
         .with_title("Remote Shell");
+    if !(cfg!(target_os = "windows") && (ws.fullscreen || ws.maximized)) {
+        viewport = viewport
+            .with_position(Pos2::new(ws.x, ws.y))
+            .with_inner_size(Vec2::new(ws.width, ws.height));
+    }
+    // === END: [2026-12-18] Не передавать position/inner_size поверх maximized/fullscreen на Windows ===
     if ws.fullscreen {
         viewport = viewport.with_fullscreen(true);
     } else {
@@ -253,10 +262,10 @@ pub fn run_desktop() -> Result<(), eframe::Error> {
 
     // === START: [2026-12-15] Гибридный выбор wgpu (DX12) / glow (OpenGL для RDP и WARP) + авто-рестарт glow при реконнекте RDP ===
     #[cfg(target_os = "windows")]
+    let use_glow = windows_should_use_glow();
+    #[cfg(target_os = "windows")]
     let native_options = {
-        let use_glow = windows_should_use_glow();
         if use_glow {
-            start_windows_rdp_session_watcher();
             eframe::NativeOptions {
                 viewport,
                 persist_window: false,
@@ -322,7 +331,15 @@ pub fn run_desktop() -> Result<(), eframe::Error> {
     eframe::run_native(
         "Remote Shell",
         native_options,
-        Box::new(|cc| Ok(Box::new(SshApp::new(cc)))),
+        Box::new(move |cc| {
+            // === START: [2026-12-18] Запуск WTS watcher после создания главного окна и DPI-контекста winit ===
+            #[cfg(target_os = "windows")]
+            if use_glow {
+                start_windows_rdp_session_watcher();
+            }
+            // === END: [2026-12-18] Запуск WTS watcher после создания главного окна и DPI-контекста winit ===
+            Ok(Box::new(SshApp::new(cc)))
+        }),
     )
 }
 
@@ -1029,6 +1046,18 @@ fn has_hardware_wgpu_adapter(backends: eframe::wgpu::Backends) -> bool {
 }
 // === END: [2026-12-15] Кроссплатформенная проверка аппаратного wgpu-адаптера без InstanceDescriptor::default() (wgpu 30) ===
 
+// === START: [2026-12-18] Расчёт перекрытия клиентской области заголовком окна (Windows RDP / WGL) ===
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn compute_caption_overlap_px(title_bar_bottom_y: i32, client_top_y: i32) -> i32 {
+    let diff = title_bar_bottom_y.saturating_sub(client_top_y);
+    if diff > 0 && diff <= 64 {
+        diff
+    } else {
+        0
+    }
+}
+// === END: [2026-12-18] Расчёт перекрытия клиентской области заголовком окна (Windows RDP / WGL) ===
+
 // === START: [2026-12-15] Выбор рендерера Windows (glow в RDP/WARP, wgpu на аппаратном GPU) и watcher WM_WTSSESSION_CHANGE ===
 #[cfg(target_os = "windows")]
 mod win_rdp_gfx {
@@ -1067,14 +1096,46 @@ mod win_rdp_gfx {
         pt_y: i32,
     }
 
+    // === START: [2026-12-18] Win32 структуры для расчёта перекрытия заголовка ===
+    #[repr(C)]
+    struct RECT {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    struct POINT {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    struct TITLEBARINFO {
+        cb_size: u32,
+        rc_title_bar: RECT,
+        rgstate: [u32; 6],
+    }
+    // === END: [2026-12-18] Win32 структуры для расчёта перекрытия заголовка ===
+
     #[link(name = "kernel32")]
     extern "system" {
         fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+        fn GetCurrentProcessId() -> u32;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
     }
 
     #[link(name = "user32")]
     extern "system" {
         fn GetSystemMetrics(n_index: i32) -> i32;
+        fn GetForegroundWindow() -> *mut c_void;
+        fn GetActiveWindow() -> *mut c_void;
+        fn GetWindowThreadProcessId(h_wnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
+        fn GetWindowLongW(h_wnd: *mut c_void, n_index: i32) -> i32;
+        fn GetTitleBarInfo(h_wnd: *mut c_void, pti: *mut TITLEBARINFO) -> i32;
+        fn ClientToScreen(h_wnd: *mut c_void, lp_point: *mut POINT) -> i32;
+        fn SetProcessDPIAware() -> i32;
         fn RegisterClassW(lp_wnd_class: *const WNDCLASSW) -> u16;
         fn CreateWindowExW(
             dw_ex_style: u32,
@@ -1135,6 +1196,68 @@ mod win_rdp_gfx {
         }
         DefWindowProcW(hwnd, msg, wparam, lparam)
     }
+
+    // === START: [2026-12-18] Включение PerMonitorV2 DPI и расчёт перекрытия заголовка окна ===
+    pub fn enable_per_monitor_dpi_v2() {
+        unsafe {
+            let user32_name = to_wide_null("user32.dll");
+            let user32 = GetModuleHandleW(user32_name.as_ptr());
+            if !user32.is_null() {
+                let proc = GetProcAddress(user32, b"SetProcessDpiAwarenessContext\0".as_ptr());
+                if !proc.is_null() {
+                    let set_ctx: unsafe extern "system" fn(isize) -> i32 = std::mem::transmute(proc);
+                    // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 (-4), fallback PER_MONITOR_AWARE (-3)
+                    if set_ctx(-4isize) != 0 || set_ctx(-3isize) != 0 {
+                        return;
+                    }
+                }
+            }
+            let _ = SetProcessDPIAware();
+        }
+    }
+
+    pub fn non_client_caption_overlap_px() -> i32 {
+        unsafe {
+            let cur_pid = GetCurrentProcessId();
+            let mut hwnd = GetActiveWindow();
+            let mut pid = 0u32;
+            if hwnd.is_null()
+                || GetWindowThreadProcessId(hwnd, &mut pid) == 0
+                || pid != cur_pid
+            {
+                hwnd = GetForegroundWindow();
+                pid = 0;
+                if hwnd.is_null()
+                    || GetWindowThreadProcessId(hwnd, &mut pid) == 0
+                    || pid != cur_pid
+                {
+                    return 0;
+                }
+            }
+            const GWL_STYLE: i32 = -16;
+            const WS_CAPTION: i32 = 0x00C0_0000;
+            let style = GetWindowLongW(hwnd, GWL_STYLE);
+            if (style & WS_CAPTION) != WS_CAPTION {
+                return 0;
+            }
+            let mut tbi: TITLEBARINFO = std::mem::zeroed();
+            tbi.cb_size = std::mem::size_of::<TITLEBARINFO>() as u32;
+            if GetTitleBarInfo(hwnd, &mut tbi) == 0 {
+                return 0;
+            }
+            const STATE_SYSTEM_INVISIBLE: u32 = 0x0000_8000;
+            const STATE_SYSTEM_OFFSCREEN: u32 = 0x0001_0000;
+            if (tbi.rgstate[0] & (STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_OFFSCREEN)) != 0 {
+                return 0;
+            }
+            let mut pt = POINT { x: 0, y: 0 };
+            if ClientToScreen(hwnd, &mut pt) == 0 {
+                return 0;
+            }
+            super::compute_caption_overlap_px(tbi.rc_title_bar.bottom, pt.y)
+        }
+    }
+    // === END: [2026-12-18] Включение PerMonitorV2 DPI и расчёт перекрытия заголовка окна ===
 
     pub fn should_use_glow() -> bool {
         if let Ok(v) = std::env::var("REMOTE_SHELL_RENDERER") {
@@ -1223,6 +1346,13 @@ pub fn take_windows_gl_restart_req() -> bool {
 pub fn mark_windows_gl_restarting() {
     win_rdp_gfx::WINDOWS_GL_RESTARTING.store(true, std::sync::atomic::Ordering::Release);
 }
+
+// === START: [2026-12-18] Включение PerMonitorV2 DPI и диагностика перекрытия заголовка окна на Windows ===
+#[cfg(target_os = "windows")]
+pub fn windows_caption_overlap_px() -> i32 {
+    win_rdp_gfx::non_client_caption_overlap_px()
+}
+// === END: [2026-12-18] Включение PerMonitorV2 DPI и диагностика перекрытия заголовка окна на Windows ===
 // === END: [2026-12-15] Выбор рендерера Windows (glow в RDP/WARP, wgpu на аппаратном GPU) и watcher WM_WTSSESSION_CHANGE ===
 
 // === START: [2026-12-15] Тест компиляции и вызова has_hardware_wgpu_adapter на macOS (Metal) ===
@@ -1234,3 +1364,17 @@ mod wgpu_probe_tests {
     }
 }
 // === END: [2026-12-15] Тест компиляции и вызова has_hardware_wgpu_adapter на macOS (Metal) ===
+
+// === START: [2026-12-18] Тест расчёта перекрытия заголовка окна (Windows RDP / WGL) ===
+#[cfg(test)]
+mod caption_overlap_tests {
+    #[test]
+    fn compute_caption_overlap_px_handles_normal_overlap_and_outliers() {
+        assert_eq!(super::compute_caption_overlap_px(32, 32), 0);
+        assert_eq!(super::compute_caption_overlap_px(30, 40), 0);
+        assert_eq!(super::compute_caption_overlap_px(40, 32), 8);
+        assert_eq!(super::compute_caption_overlap_px(100, 36), 64);
+        assert_eq!(super::compute_caption_overlap_px(120, 30), 0);
+    }
+}
+// === END: [2026-12-18] Тест расчёта перекрытия заголовка окна (Windows RDP / WGL) ===
