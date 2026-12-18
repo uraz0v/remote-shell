@@ -48,6 +48,59 @@ impl SplitNode {
         }
     }
 
+// === START: [2026-12-18] Построение сбалансированной пропорциональной сетки сплитов для N панелей ===
+    pub fn balanced_grid(count: usize) -> Self {
+        if count <= 1 {
+            return SplitNode::Leaf(0);
+        }
+        let cols = (count as f32).sqrt().ceil() as usize;
+        let rows = count.div_ceil(cols);
+        let base = count / rows;
+        let rem = count % rows;
+        let mut row_nodes = Vec::with_capacity(rows);
+        let mut next_idx = 0usize;
+        for r in 0..rows {
+            let row_len = base + usize::from(r < rem);
+            let indices: Vec<usize> = (next_idx..next_idx + row_len).collect();
+            next_idx += row_len;
+            row_nodes.push(Self::build_weighted_slice(&indices, true));
+        }
+        Self::build_weighted_nodes(row_nodes, false)
+    }
+
+    fn build_weighted_slice(indices: &[usize], horizontal: bool) -> Self {
+        if indices.len() <= 1 {
+            return SplitNode::Leaf(indices.first().copied().unwrap_or(0));
+        }
+        let mid = indices.len() / 2;
+        let (left, right) = indices.split_at(mid);
+        let ratio = (left.len() as f32 / indices.len() as f32).clamp(0.15, 0.85);
+        SplitNode::Split {
+            horizontal,
+            ratio,
+            first: Box::new(Self::build_weighted_slice(left, horizontal)),
+            second: Box::new(Self::build_weighted_slice(right, horizontal)),
+        }
+    }
+
+    fn build_weighted_nodes(mut nodes: Vec<SplitNode>, horizontal: bool) -> Self {
+        if nodes.len() <= 1 {
+            return nodes.pop().unwrap_or(SplitNode::Leaf(0));
+        }
+        let total = nodes.len();
+        let mid = total / 2;
+        let right = nodes.split_off(mid);
+        let left = nodes;
+        let ratio = (left.len() as f32 / total as f32).clamp(0.15, 0.85);
+        SplitNode::Split {
+            horizontal,
+            ratio,
+            first: Box::new(Self::build_weighted_nodes(left, horizontal)),
+            second: Box::new(Self::build_weighted_nodes(right, horizontal)),
+        }
+    }
+// === END: [2026-12-18] Построение сбалансированной пропорциональной сетки сплитов для N панелей ===
+
     pub(super) fn remove_leaf(self, target: usize) -> Option<SplitNode> {
         match self {
             SplitNode::Leaf(idx) => {
@@ -232,7 +285,7 @@ impl Tab {
     pub fn max_progress(&self) -> Option<f32> {
         self.panes
             .iter()
-            .filter_map(|p| p.terminal.current_progress())
+            .filter_map(|p| p.active_progress())
             .reduce(f32::max)
     }
 
@@ -389,9 +442,8 @@ impl SshApp {
 // === START: [2026-12-18] Адаптивная верхняя панель для узких портретных экранов ===
                 let compact_bar = ui.available_width() < 620.0;
                 ui.horizontal(|ui| {
-// === START: [2026-12-18] Кнопка сворачивания/разворачивания левой боковой панели профилей ===
+// === START: [2026-12-18] Кнопка сворачивания/разворачивания левой боковой панели профилей (векторная иконка) ===
                     let sidebar_open = self.profile_store.profiles_sidebar_open;
-                    let sidebar_btn_lbl = if compact_bar { "🗂" } else { "🗂 Профили" };
                     let sidebar_tip = format!(
                         "Панель профилей ({})",
                         self.profile_store
@@ -399,19 +451,38 @@ impl SshApp {
                             .toggle_profiles_panel
                             .display_label_for(self.profile_store.hotkeys.primary_modifier)
                     );
-                    let sidebar_text = if sidebar_open {
-                        RichText::new(sidebar_btn_lbl)
-                            .color(Color32::from_rgb(96, 165, 250))
-                            .strong()
+                    let sidebar_clicked = if compact_bar {
+                        super::ui_kit::toolbar_icon_button(
+                            ui,
+                            super::ui_kit::UiIcon::ProfilesSidebar,
+                            Vec2::splat(26.0),
+                            sidebar_open,
+                            &sidebar_tip,
+                        )
+                        .clicked()
                     } else {
-                        RichText::new(sidebar_btn_lbl).color(Color32::from_rgb(203, 213, 225))
+                        super::ui_kit::icon_label_button(
+                            ui,
+                            super::ui_kit::UiIcon::ProfilesSidebar,
+                            if sidebar_open {
+                                Color32::WHITE
+                            } else {
+                                Color32::from_rgb(96, 165, 250)
+                            },
+                            "Профили",
+                            sidebar_open,
+                            Color32::from_rgb(203, 213, 225),
+                            Sense::click(),
+                        )
+                        .on_hover_text(&sidebar_tip)
+                        .clicked()
                     };
-                    if ui.button(sidebar_text).on_hover_text(sidebar_tip).clicked() {
+                    if sidebar_clicked {
                         self.profile_store.profiles_sidebar_open = !sidebar_open;
                         let _ = self.profile_store.save();
                     }
                     ui.separator();
-// === END: [2026-12-18] Кнопка сворачивания/разворачивания левой боковой панели профилей ===
+// === END: [2026-12-18] Кнопка сворачивания/разворачивания левой боковой панели профилей (векторная иконка) ===
                     let mut tab_to_close: Option<usize> = None;
                     let mut tab_to_reconnect: Option<usize> = None;
                     let mut swap_tabs: Option<(usize, usize)> = None;
@@ -904,11 +975,27 @@ impl SshApp {
                                     .split_right
                                     .display_label_for(primary_mod)
                             );
-                            if split_icon_button(ui, false, &split_down_tip) {
+                            if super::ui_kit::toolbar_icon_button(
+                                ui,
+                                super::ui_kit::UiIcon::SplitDown,
+                                Vec2::new(24.0, ui.spacing().interact_size.y.max(20.0)),
+                                false,
+                                &split_down_tip,
+                            )
+                            .clicked()
+                            {
                                 self.pending_split = Some(false);
                                 self.open_quick_connect();
                             }
-                            if split_icon_button(ui, true, &split_right_tip) {
+                            if super::ui_kit::toolbar_icon_button(
+                                ui,
+                                super::ui_kit::UiIcon::SplitRight,
+                                Vec2::new(24.0, ui.spacing().interact_size.y.max(20.0)),
+                                false,
+                                &split_right_tip,
+                            )
+                            .clicked()
+                            {
                                 self.pending_split = Some(true);
                                 self.open_quick_connect();
                             }
@@ -1077,6 +1164,7 @@ impl SshApp {
 }
 
 // === START: [2026-12-13] Векторная кнопка разделения окна (вправо/вниз) без зависимости от шрифтовых глифов ===
+#[allow(dead_code)]
 fn split_icon_button(ui: &mut egui::Ui, split_right: bool, tip: &str) -> bool {
     let desired_size = Vec2::new(24.0, ui.spacing().interact_size.y.max(20.0));
     let (rect, resp) = ui.allocate_exact_size(desired_size, Sense::click());
@@ -1143,6 +1231,36 @@ mod tests {
         let root = SplitNode::Leaf(0);
         assert!(root.remove_leaf(0).is_none());
     }
+
+// === START: [2026-12-18] Тест пропорциональной сетки SplitNode::balanced_grid ===
+    fn collect_leaves(node: &SplitNode, out: &mut Vec<usize>) {
+        match node {
+            SplitNode::Leaf(idx) => out.push(*idx),
+            SplitNode::Split { first, second, .. } => {
+                collect_leaves(first, out);
+                collect_leaves(second, out);
+            }
+        }
+    }
+
+    #[test]
+    fn balanced_grid_creates_equal_leaves_and_proportions() {
+        for count in [1usize, 2, 3, 4, 6, 9] {
+            let tree = SplitNode::balanced_grid(count);
+            let mut leaves = Vec::new();
+            collect_leaves(&tree, &mut leaves);
+            leaves.sort_unstable();
+            let expected: Vec<usize> = (0..count).collect();
+            assert_eq!(leaves, expected);
+        }
+        if let SplitNode::Split { horizontal, ratio, .. } = SplitNode::balanced_grid(4) {
+            assert!(!horizontal);
+            assert!((ratio - 0.5).abs() < 0.01);
+        } else {
+            panic!("expected 2x2 split for 4 panes");
+        }
+    }
+// === END: [2026-12-18] Тест пропорциональной сетки SplitNode::balanced_grid ===
 }
 // === END: [2026-11-30] Unit-тесты SplitNode (split_leaf и remove_leaf с переиндексацией) ===
 // === END: [2026-11-30] Модуль вкладок и Split-дерева (выделен из app.rs) ===

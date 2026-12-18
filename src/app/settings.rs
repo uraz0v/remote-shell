@@ -110,6 +110,28 @@ impl SshApp {
                     Color32::from_rgb(74, 222, 128)
                 }));
             }
+            #[cfg(target_os = "android")]
+            if let Some(apk_path) = self.last_downloaded_update_path.clone() {
+                if std::path::Path::new(&apk_path).exists()
+                    && ui
+                        .button("📲 Установить APK")
+                        .on_hover_text("Запустить установку скачанного APK")
+                        .clicked()
+                {
+                    match crate::android_install_apk(&apk_path) {
+                        Ok(st) if st == "NEED_PERMISSION" => {
+                            self.update_status = Some((
+                                "Разрешите установку из этого источника — установка продолжится автоматически".to_string(),
+                                false,
+                            ));
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            self.update_status = Some((format!("⚠ {e}"), true));
+                        }
+                    }
+                }
+            }
         });
     }
 // === END: [2026-12-14] Компактная панель проверки и установки обновлений в шапке Настроек ===
@@ -162,8 +184,6 @@ impl SshApp {
             egui::Pos2::new(screen.min.x + 6.0, top_y),
             egui::Pos2::new(screen.max.x - 6.0, screen.max.y - 6.0),
         );
-        let max_scroll_h = (avail_h - 210.0).max(140.0);
-        let body_scroll_h = (avail_h - 105.0).max(150.0);
 
         egui::Window::new("⚙ Настройки")
             .open(&mut open_flag)
@@ -234,12 +254,8 @@ impl SshApp {
 
                 match self.settings_tab {
                     SettingsTab::Appearance => {
-                        // === START: [2026-12-04] Вертикальный скролл для вкладки Внешний вид при нехватке высоты ===
-                        egui::ScrollArea::vertical()
-                            .id_salt("settings_appearance_scroll")
-                            .max_height(body_scroll_h)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
+                        // === START: [2026-12-18] Единый скролл-контейнер для вкладки Внешний вид ===
+                        super::ui_kit::settings_tab_scroll(ui, "settings_appearance_scroll", |ui| {
                         egui::Grid::new("appearance_grid")
                             .num_columns(2)
                             .spacing([12.0, 10.0])
@@ -600,11 +616,7 @@ impl SshApp {
                         let hs = &mut self.profile_store.highlight_settings;
                         let mut changed_btn = false;
                         let mut changed_text_or_col = false;
-                        egui::ScrollArea::vertical()
-                            .id_salt("settings_highlight_scroll")
-                            .max_height(body_scroll_h)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
+                        super::ui_kit::settings_tab_scroll(ui, "settings_highlight_scroll", |ui| {
                         ui.horizontal(|ui| {
                             if ui
                                 .checkbox(&mut hs.enabled, "Включить семантическую подсветку (вне mc/vim)")
@@ -743,35 +755,16 @@ impl SshApp {
                                 }
                                 if let Some(new_hb) = res {
                                     let hk = &mut self.profile_store.hotkeys;
-                                    match target_id {
-                                        "new_local_tab" => hk.new_local_tab = new_hb,
-                                        "quick_connect" => hk.quick_connect = new_hb,
-                                        "split_right" => hk.split_right = new_hb,
-                                        "split_down" => hk.split_down = new_hb,
-                                        "next_pane" => hk.next_pane = new_hb,
-                                        "prev_pane" => hk.prev_pane = new_hb,
-                                        "close_pane_or_tab" => hk.close_pane_or_tab = new_hb,
-                                        "copy_selection" => hk.copy_selection = new_hb,
-                                        "move_tab_left" => hk.move_tab_left = new_hb,
-                                        "move_tab_right" => hk.move_tab_right = new_hb,
-                                        "font_increase" => hk.font_increase = new_hb,
-                                        "font_decrease" => hk.font_decrease = new_hb,
-                                        "reconnect_pane" => hk.reconnect_pane = new_hb,
-                                        "toggle_broadcast" => hk.toggle_broadcast = new_hb,
-                                        "rdp_fullscreen" => hk.rdp_fullscreen = new_hb,
-                                        _ => {}
+                                    if let Some(slot) = hk.get_mut(target_id) {
+                                        *slot = new_hb;
+                                        save_now = true;
                                     }
-                                    save_now = true;
                                 }
                                 self.capturing_hotkey = None;
                             }
                         }
 
-                        egui::ScrollArea::vertical()
-                            .id_salt("settings_hotkeys_scroll")
-                            .max_height(body_scroll_h)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
+                        super::ui_kit::settings_tab_scroll(ui, "settings_hotkeys_scroll", |ui| {
 // === START: [2026-12-01] Выбор основного модификатора сочетаний (Command / Ctrl / Alt) в настройках ===
                         ui.horizontal_wrapped(|ui| {
                             ui.label("Основной модификатор сочетаний:");
@@ -853,28 +846,15 @@ impl SshApp {
                         ui.separator();
 
                             let hk = &self.profile_store.hotkeys;
-                            let items: [(&'static str, &str, String); 15] = [
-                                ("new_local_tab", "Новая локальная вкладка", hk.new_local_tab.display_label_for(primary_mod)),
-                                ("quick_connect", "Быстрое подключение", hk.quick_connect.display_label_for(primary_mod)),
-                                ("split_right", "Разделить панель вправо", hk.split_right.display_label_for(primary_mod)),
-                                ("split_down", "Разделить панель вниз", hk.split_down.display_label_for(primary_mod)),
-                                ("next_pane", "Следующая панель", hk.next_pane.display_label_for(primary_mod)),
-                                ("prev_pane", "Предыдущая панель", hk.prev_pane.display_label_for(primary_mod)),
-                                ("close_pane_or_tab", "Закрыть панель / вкладку", hk.close_pane_or_tab.display_label_for(primary_mod)),
-                                ("copy_selection", "Копировать выделение", hk.copy_selection.display_label_for(primary_mod)),
-                                ("move_tab_left", "Сдвинуть вкладку влево", hk.move_tab_left.display_label_for(primary_mod)),
-                                ("move_tab_right", "Сдвинуть вкладку вправо", hk.move_tab_right.display_label_for(primary_mod)),
-                                ("font_increase", "Увеличить шрифт", hk.font_increase.display_label_for(primary_mod)),
-                                ("font_decrease", "Уменьшить шрифт", hk.font_decrease.display_label_for(primary_mod)),
-                                ("reconnect_pane", "Переподключить активное окно", hk.reconnect_pane.display_label_for(primary_mod)),
-                                ("toggle_broadcast", "Вкл/Выкл Broadcast (Во все)", hk.toggle_broadcast.display_label_for(primary_mod)),
-                                ("rdp_fullscreen", "RDP: во весь экран / оконный", hk.rdp_fullscreen.display_label_for(primary_mod)),
-                            ];
                             egui::Grid::new("hotkeys_grid")
                                 .num_columns(2)
                                 .spacing([16.0, 6.0])
                                 .show(ui, |ui| {
-                                    for (id, label, cur_lbl) in items {
+                                    for &(id, label) in HotkeySettings::ALL_IDS.iter() {
+                                        let cur_lbl = hk
+                                            .get(id)
+                                            .map(|b| b.display_label_for(primary_mod))
+                                            .unwrap_or_default();
                                         ui.label(label);
                                         let is_cap = self.capturing_hotkey == Some(id);
                                         let btn_txt = if is_cap {
@@ -893,6 +873,7 @@ impl SshApp {
                             });
                     }
                     SettingsTab::Credentials => {
+                        super::ui_kit::settings_tab_scroll(ui, "settings_creds_scroll", |ui| {
                         ui.horizontal(|ui| {
                             ui.label("Пользователь по умолчанию (SSH):");
                             if ui
@@ -979,13 +960,6 @@ impl SshApp {
                         let mut set_default_id: Option<Option<String>> = None;
 
 // === START: [2026-12-15] Выравнивание полосы прокрутки учётных записей по правому краю окна настроек ===
-                        egui::ScrollArea::vertical()
-                            .id_salt("settings_creds_scroll")
-                            .max_height(max_scroll_h)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-// === END: [2026-12-15] Выравнивание полосы прокрутки учётных записей по правому краю окна настроек ===
                             egui::Grid::new("creds_grid")
                                 .striped(true)
                                 .min_col_width(0.0)
@@ -1013,7 +987,6 @@ impl SshApp {
                                         ui.end_row();
                                     }
                                 });
-                        });
 
                         if let Some(def_opt) = set_default_id {
                             self.profile_store.default_rdp_credential_id = def_opt;
@@ -1070,14 +1043,11 @@ impl SshApp {
                             self.new_cred_user.clear();
                             self.new_cred_pass.clear();
                         }
+                        });
                     }
                     SettingsTab::Sync => {
 // === START: [2026-12-08] Вкладка синхронизации настроек между устройствами (SFTP, Облака/Шары/SAF) ===
-                        egui::ScrollArea::vertical()
-                            .id_salt("settings_sync_scroll")
-                            .max_height(body_scroll_h)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
+                        super::ui_kit::settings_tab_scroll(ui, "settings_sync_scroll", |ui| {
                                 ui.label(
                                     RichText::new("Все данные (профили, хосты, ключи, пароли и команды) шифруются целиком на устройстве: PBKDF2-HMAC-SHA256 (600 000 итераций) + AES-256-GCM.")
                                         .small()

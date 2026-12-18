@@ -22,6 +22,7 @@ enum SidebarAction {
     NewProfileInFolder(String),
     NewSubfolder(String),
     ConnectAllInFolder(String),
+    ConnectAllInFolderSplit(String),
     RenameFolder(String),
     DeleteFolderKeepProfiles(String),
     DeleteFolderWithProfiles(String),
@@ -102,20 +103,26 @@ fn render_profile_row(
     actions: &mut Vec<SidebarAction>,
 ) {
     let is_sel = selected_id.as_deref() == Some(prof.id.as_str());
-    let icon = if prof.protocol == ProtocolKind::Rdp {
-        "🖥"
+    let (icon, icon_col) = if prof.protocol == ProtocolKind::Rdp {
+        (super::ui_kit::UiIcon::RdpMonitor, Color32::from_rgb(96, 165, 250))
     } else {
-        "🔌"
+        (super::ui_kit::UiIcon::SshTerminal, Color32::from_rgb(52, 211, 153))
     };
-    let label = format!("{icon} {}", prof.name);
-    let text = if is_sel {
-        RichText::new(label).color(Color32::WHITE).strong()
+    let text_col = if is_sel {
+        Color32::WHITE
     } else {
-        RichText::new(label).color(Color32::from_rgb(203, 213, 225))
+        Color32::from_rgb(203, 213, 225)
     };
-    let resp = ui
-        .add(egui::Button::selectable(is_sel, text).sense(Sense::click_and_drag()))
-        .on_hover_text(format!("{}@{}:{}", prof.username, prof.host, prof.port));
+    let resp = super::ui_kit::icon_label_button(
+        ui,
+        icon,
+        icon_col,
+        &prof.name,
+        is_sel,
+        text_col,
+        Sense::click_and_drag(),
+    )
+    .on_hover_text(format!("{}@{}:{}", prof.username, prof.host, prof.port));
 
     resp.dnd_set_drag_payload(prof.id.clone());
 
@@ -222,7 +229,13 @@ fn render_folder_node(
                 actions.push(SidebarAction::NewSubfolder(child.full_path.clone()));
                 ui.close();
             }
-            if ui.button("▶ Открыть все во вкладках").clicked() {
+            if ui.button("⊞ Подключиться ко всем (сплит во вкладке)").clicked() {
+                actions.push(SidebarAction::ConnectAllInFolderSplit(
+                    child.full_path.clone(),
+                ));
+                ui.close();
+            }
+            if ui.button("▶ Открыть все в отдельных вкладках").clicked() {
                 actions.push(SidebarAction::ConnectAllInFolder(child.full_path.clone()));
                 ui.close();
             }
@@ -305,14 +318,16 @@ impl SshApp {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let root_drop = ui.add(
-                        egui::Label::new(
-                            RichText::new("🗂 Подключения")
-                                .strong()
-                                .color(Color32::from_rgb(226, 232, 240)),
-                        )
-                        .sense(Sense::click()),
-                    );
+                    let root_drop = super::ui_kit::icon_label_button(
+                        ui,
+                        super::ui_kit::UiIcon::ProfilesSidebar,
+                        Color32::from_rgb(148, 163, 184),
+                        "Корень",
+                        false,
+                        Color32::from_rgb(148, 163, 184),
+                        Sense::click(),
+                    )
+                    .on_hover_text("Перетащите профиль сюда, чтобы переместить в корень");
                     if let Some(dragged_prof_id) = root_drop.dnd_release_payload::<String>() {
                         actions.push(SidebarAction::MoveToFolder(
                             (*dragged_prof_id).clone(),
@@ -320,19 +335,60 @@ impl SshApp {
                         ));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("×").on_hover_text("Скрыть панель").clicked() {
+                        let btn_sz = Vec2::splat(26.0);
+                        if super::ui_kit::toolbar_icon_button(
+                            ui,
+                            super::ui_kit::UiIcon::Close,
+                            btn_sz,
+                            false,
+                            "Скрыть панель",
+                        )
+                        .clicked()
+                        {
                             close_sidebar = true;
                         }
-                        if ui.small_button("⊟").on_hover_text("Свернуть все папки").clicked() {
+                        if super::ui_kit::toolbar_icon_button(
+                            ui,
+                            super::ui_kit::UiIcon::CollapseAll,
+                            btn_sz,
+                            false,
+                            "Свернуть все папки",
+                        )
+                        .clicked()
+                        {
                             collapse_all = true;
                         }
-                        if ui.small_button("⊞").on_hover_text("Развернуть все папки").clicked() {
+                        if super::ui_kit::toolbar_icon_button(
+                            ui,
+                            super::ui_kit::UiIcon::ExpandAll,
+                            btn_sz,
+                            false,
+                            "Развернуть все папки",
+                        )
+                        .clicked()
+                        {
                             expand_all = true;
                         }
-                        if ui.small_button("📁+").on_hover_text("Новая папка").clicked() {
+                        if super::ui_kit::toolbar_icon_button(
+                            ui,
+                            super::ui_kit::UiIcon::FolderPlus,
+                            btn_sz,
+                            false,
+                            "Новая папка",
+                        )
+                        .clicked()
+                        {
                             actions.push(SidebarAction::NewSubfolder(String::new()));
                         }
-                        if ui.small_button("➕").on_hover_text("Новый профиль").clicked() {
+                        if super::ui_kit::toolbar_icon_button(
+                            ui,
+                            super::ui_kit::UiIcon::Plus,
+                            btn_sz,
+                            false,
+                            "Новый профиль",
+                        )
+                        .clicked()
+                        {
                             let target_folder = self
                                 .selected_sidebar_profile_id
                                 .as_deref()
@@ -412,6 +468,7 @@ impl SshApp {
                             .corner_radius(6.0)
                             .inner_margin(egui::Margin::same(6))
                             .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
                                 ui.label(RichText::new(&prof.name).strong().color(Color32::WHITE));
                                 if !prof.folder_path.is_empty() {
                                     ui.label(
@@ -432,11 +489,20 @@ impl SshApp {
                                     .small()
                                     .color(Color32::from_rgb(125, 211, 252)),
                                 );
-                                ui.horizontal(|ui| {
-                                    if ui.small_button("▶ Подкл.").clicked() {
+                                ui.add_space(4.0);
+                                ui.columns(2, |cols| {
+                                    let w0 = cols[0].available_width();
+                                    if cols[0]
+                                        .add_sized(Vec2::new(w0, 26.0), egui::Button::new("▶ Подкл."))
+                                        .clicked()
+                                    {
                                         actions.push(SidebarAction::Connect(prof.clone()));
                                     }
-                                    if ui.small_button("✏ Изм.").clicked() {
+                                    let w1 = cols[1].available_width();
+                                    if cols[1]
+                                        .add_sized(Vec2::new(w1, 26.0), egui::Button::new("✏ Изм."))
+                                        .clicked()
+                                    {
                                         actions.push(SidebarAction::Edit(prof.clone()));
                                     }
                                 });
@@ -529,6 +595,23 @@ impl SshApp {
                         self.pending_split = None;
                         self.connect_with_profile(p);
                     }
+                }
+                SidebarAction::ConnectAllInFolderSplit(folder) => {
+                    let prefix = format!("{folder}/");
+                    let list: Vec<Profile> = self
+                        .profile_store
+                        .profiles
+                        .iter()
+                        .filter(|p| p.folder_path == folder || p.folder_path.starts_with(&prefix))
+                        .cloned()
+                        .collect();
+                    let tab_title = folder
+                        .rsplit('/')
+                        .next()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Сплит")
+                        .to_string();
+                    self.connect_profiles_in_split_tab(&tab_title, list);
                 }
                 SidebarAction::RenameFolder(old_path) => {
                     self.folder_modal_mode = Some(FolderModalMode::Rename {

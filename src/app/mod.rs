@@ -6,6 +6,9 @@ mod extra_keys;
 // === START: [2026-12-18] Подключение модуля левой боковой панели профилей ===
 mod profiles_panel;
 // === END: [2026-12-18] Подключение модуля левой боковой панели профилей ===
+// === START: [2026-12-18] Подключение общего UI-кита ===
+pub(super) mod ui_kit;
+// === END: [2026-12-18] Подключение общего UI-кита ===
 mod quick_connect;
 mod rdp_pane;
 mod settings;
@@ -163,7 +166,7 @@ pub struct SshApp {
     pub applied_visuals_sig: Option<(TerminalTheme, u32)>,
     pub config_dirty_since: Option<Instant>,
     pub sftp_cached_width: f32,
-    pub sftp_cached_width_sig: (String, usize, u32),
+    pub sftp_cached_width_sig: (String, usize, u32, bool, bool, bool),
 
     // SFTP панель
     pub sftp_selected: HashSet<String>,
@@ -272,6 +275,9 @@ pub struct SshApp {
 // === START: [2026-12-18] Состояние локальной панели двухпанельного SFTP-менеджера ===
     pub sftp_local_pane: sftp_panel::LocalSftpPaneState,
 // === END: [2026-12-18] Состояние локальной панели двухпанельного SFTP-менеджера ===
+// === START: [2026-12-18] Путь к последнему скачанному APK/пакету обновления ===
+    pub last_downloaded_update_path: Option<String>,
+// === END: [2026-12-18] Путь к последнему скачанному APK/пакету обновления ===
 }
 
 impl SshApp {
@@ -362,7 +368,7 @@ impl SshApp {
             applied_visuals_sig: None,
             config_dirty_since: None,
             sftp_cached_width: 660.0,
-            sftp_cached_width_sig: (String::new(), 0, 0),
+            sftp_cached_width_sig: (String::new(), 0, 0, true, true, false),
             sftp_selected: HashSet::new(),
             sftp_filter: String::new(),
             show_sftp_mkdir: false,
@@ -431,6 +437,7 @@ impl SshApp {
             folder_modal_input: String::new(),
 // === END: [2026-12-18] Инициализация состояния левой боковой панели профилей ===
             sftp_local_pane: sftp_panel::LocalSftpPaneState::default(),
+            last_downloaded_update_path: None,
         };
 
         let tabs_store = SavedTabsStore::load_with_legacy(&mut app.profile_store);
@@ -999,7 +1006,7 @@ impl SshApp {
         self.clear_selection();
     }
 
-    pub(super) fn connect_with_profile(&mut self, mut profile: Profile) {
+    pub(super) fn create_session_for_profile(&mut self, mut profile: Profile) -> Option<Session> {
         if profile.protocol == ProtocolKind::Rdp {
             apply_rdp_credential(&mut profile, &self.profile_store);
         }
@@ -1014,7 +1021,6 @@ impl SshApp {
         } else if profile.session_password.is_none() {
             profile.session_password = load_vault_password(&vault_key_for_profile(&profile));
         }
-        let split_dir = self.pending_split.take();
 
         if profile.protocol == ProtocolKind::Rdp {
             if profile.rdp_open_external {
@@ -1029,11 +1035,11 @@ impl SshApp {
                         self.rdp_notice = Some((format!("⚠ {err}"), Instant::now()));
                     }
                 }
+                None
             } else {
                 let (init_w, init_h, init_scale) = if profile.rdp_auto_resize {
                     let sr = self.egui_ctx.content_rect();
                     let ppp = self.egui_ctx.pixels_per_point();
-// === START: [2026-12-15] Учёт rdp_logical_scale при первом подключении RDP ===
                     let g = crate::rdp::compute_rdp_target_geometry_with_mode(
                         (sr.width() - 6.0).max(320.0),
                         (sr.height() - 66.0).max(240.0),
@@ -1041,30 +1047,78 @@ impl SshApp {
                         profile.rdp_quality,
                         profile.rdp_logical_scale,
                     );
-// === END: [2026-12-15] Учёт rdp_logical_scale при первом подключении RDP ===
                     (g.width, g.height, g.scale_pct)
                 } else {
                     (profile.rdp_width, profile.rdp_height, 100)
                 };
-                let s = Session::new_rdp(
+                Some(Session::new_rdp(
                     profile,
                     init_w,
                     init_h,
                     init_scale,
                     Some(self.egui_ctx.clone()),
-                );
-                self.insert_new_session(s, split_dir);
+                ))
             }
-        } else if let Ok(s) = Session::new_ssh(profile, 120, 36) {
+        } else {
+            Session::new_ssh(profile, 120, 36).ok()
+        }
+    }
+
+    pub(super) fn connect_with_profile(&mut self, profile: Profile) {
+        let split_dir = self.pending_split.take();
+        if let Some(s) = self.create_session_for_profile(profile) {
             self.insert_new_session(s, split_dir);
         }
-
         self.show_quick_connect = false;
         self.quick_connect_query.clear();
         self.quick_connect_password.clear();
         self.suppress_terminal_input_frames = 3;
         self.save_tabs_state();
     }
+
+// === START: [2026-12-18] Пакетное открытие всех профилей каталога в пропорциональной сплит-вкладке ===
+    pub(super) fn connect_profiles_in_split_tab(
+        &mut self,
+        tab_title: &str,
+        profiles: Vec<Profile>,
+    ) {
+        const MAX_SPLIT_PANES_PER_FOLDER: usize = 16;
+        let total = profiles.len();
+        if total == 0 {
+            return;
+        }
+        if total > MAX_SPLIT_PANES_PER_FOLDER {
+            self.rdp_notice = Some((
+                format!(
+                    "⚠ В папке {total} профилей: в сплит-вкладке открыты первые {MAX_SPLIT_PANES_PER_FOLDER}"
+                ),
+                Instant::now(),
+            ));
+        }
+        let mut sessions = Vec::new();
+        for p in profiles.into_iter().take(MAX_SPLIT_PANES_PER_FOLDER) {
+            if let Some(s) = self.create_session_for_profile(p) {
+                sessions.push(s);
+            }
+        }
+        if sessions.is_empty() {
+            return;
+        }
+        let layout = tabs::SplitNode::balanced_grid(sessions.len());
+        let tab = Tab {
+            title: tab_title.to_string(),
+            panes: sessions,
+            layout,
+            active_pane: 0,
+            broadcast_mode: tabs::BroadcastMode::Off,
+            broadcast_targets: std::collections::HashSet::new(),
+        };
+        self.tabs.push(tab);
+        self.active_tab_index = self.tabs.len() - 1;
+        self.suppress_terminal_input_frames = 3;
+        self.save_tabs_state();
+    }
+// === END: [2026-12-18] Пакетное открытие всех профилей каталога в пропорциональной сплит-вкладке ===
 
 // === START: [2026-12-04] Сохранение вкладок и истории по scrollback_lines в saved_tabs.json ===
     pub(super) fn save_tabs_state(&mut self) {
@@ -1632,6 +1686,27 @@ impl eframe::App for SshApp {
             })
             .unwrap_or(false);
 
+        if !modal_open && self.is_dual_pane_sftp_active() {
+            let sftp_focus_id = Id::unique("sftp_dual_pane_focus");
+            if !wants_kb_elsewhere {
+                ctx.memory_mut(|m| lock_terminal_focus(m, sftp_focus_id));
+            } else {
+                let tab_in_sftp_edit = ctx.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)
+                        || i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab)
+                });
+                if tab_in_sftp_edit {
+                    self.sftp_local_pane.active_is_remote =
+                        !self.sftp_local_pane.active_is_remote;
+                    self.sftp_local_pane.mobile_show_remote =
+                        self.sftp_local_pane.active_is_remote;
+                    ctx.memory_mut(|m| lock_terminal_focus(m, sftp_focus_id));
+                } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    ctx.memory_mut(|m| lock_terminal_focus(m, sftp_focus_id));
+                }
+            }
+        }
+
         if !modal_open
             && !wants_kb_elsewhere
             && !active_rdp_auth
@@ -1736,6 +1811,7 @@ impl eframe::App for SshApp {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                         crate::sync::SelfUpdateOutcome::DownloadedTo(path) => {
+                            self.last_downloaded_update_path = Some(path.clone());
                             self.update_status =
                                 Some((format!("✓ Пакет обновления сохранён: {path}"), false));
                         }

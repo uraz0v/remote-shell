@@ -14,6 +14,9 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+<!-- === START: [2026-12-18] Разрешение на установку APK-обновлений === -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+<!-- === END: [2026-12-18] Разрешение на установку APK-обновлений === -->
 
     <application
         android:allowBackup="false"

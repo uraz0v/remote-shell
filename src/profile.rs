@@ -593,6 +593,39 @@ pub enum SftpViewMode {
     DualPane,
     SideDrawer,
 }
+
+// === START: [2026-12-18] Общие настройки столбцов и сортировки SFTP (для одно- и двухпанельного режимов) ===
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum SftpSortField {
+    #[default]
+    Name,
+    Size,
+    Modified,
+    Permissions,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SftpColumnsConfig {
+    pub show_size: bool,
+    pub show_modified: bool,
+    pub show_permissions: bool,
+    pub sort_field: SftpSortField,
+    pub sort_ascending: bool,
+}
+
+impl Default for SftpColumnsConfig {
+    fn default() -> Self {
+        Self {
+            show_size: true,
+            show_modified: true,
+            show_permissions: false,
+            sort_field: SftpSortField::Name,
+            sort_ascending: true,
+        }
+    }
+}
+// === END: [2026-12-18] Общие настройки столбцов и сортировки SFTP (для одно- и двухпанельного режимов) ===
 // === END: [2026-12-18] Режим отображения SFTP (Две панели Far/TC или боковая панель) и последний локальный каталог ===
 
 // === START: [2026-12-18] Модель настраиваемых групп доп. клавиш Android (Termius-style) ===
@@ -816,6 +849,8 @@ pub struct ProfileStore {
     pub sftp_view_mode: SftpViewMode,
     #[serde(default)]
     pub last_local_file_dir: String,
+    #[serde(default)]
+    pub sftp_columns: SftpColumnsConfig,
 // === END: [2026-12-18] Настройки режима SFTP и последнего локального каталога ===
 }
 
@@ -1055,11 +1090,78 @@ pub struct HotkeySettings {
 // === START: [2026-12-18] Горячая клавиша боковой панели профилей ===
     #[serde(default = "default_hk_profiles_panel")]
     pub toggle_profiles_panel: HotkeyBinding,
+    #[serde(default)]
+    pub profiles_hotkey_shift_e_migrated: bool,
 // === END: [2026-12-18] Горячая клавиша боковой панели профилей ===
 }
 
 fn default_hk_profiles_panel() -> HotkeyBinding {
-    HotkeyBinding::new(true, false, false, "B")
+    HotkeyBinding::new(true, true, false, "E")
+}
+
+impl HotkeySettings {
+    pub const ALL_IDS: [(&'static str, &'static str); 16] = [
+        ("new_local_tab", "Новая локальная вкладка"),
+        ("quick_connect", "Быстрое подключение"),
+        ("toggle_profiles_panel", "Боковая панель профилей"),
+        ("split_right", "Разделить панель вправо"),
+        ("split_down", "Разделить панель вниз"),
+        ("next_pane", "Следующая панель"),
+        ("prev_pane", "Предыдущая панель"),
+        ("close_pane_or_tab", "Закрыть панель / вкладку"),
+        ("copy_selection", "Копировать выделение"),
+        ("move_tab_left", "Сдвинуть вкладку влево"),
+        ("move_tab_right", "Сдвинуть вкладку вправо"),
+        ("font_increase", "Увеличить шрифт"),
+        ("font_decrease", "Уменьшить шрифт"),
+        ("reconnect_pane", "Переподключить активное окно"),
+        ("toggle_broadcast", "Вкл/Выкл Broadcast (Во все)"),
+        ("rdp_fullscreen", "RDP: во весь экран / оконный"),
+    ];
+
+    pub fn get(&self, id: &str) -> Option<&HotkeyBinding> {
+        match id {
+            "new_local_tab" => Some(&self.new_local_tab),
+            "quick_connect" => Some(&self.quick_connect),
+            "toggle_profiles_panel" => Some(&self.toggle_profiles_panel),
+            "split_right" => Some(&self.split_right),
+            "split_down" => Some(&self.split_down),
+            "next_pane" => Some(&self.next_pane),
+            "prev_pane" => Some(&self.prev_pane),
+            "close_pane_or_tab" => Some(&self.close_pane_or_tab),
+            "copy_selection" => Some(&self.copy_selection),
+            "move_tab_left" => Some(&self.move_tab_left),
+            "move_tab_right" => Some(&self.move_tab_right),
+            "font_increase" => Some(&self.font_increase),
+            "font_decrease" => Some(&self.font_decrease),
+            "reconnect_pane" => Some(&self.reconnect_pane),
+            "toggle_broadcast" => Some(&self.toggle_broadcast),
+            "rdp_fullscreen" => Some(&self.rdp_fullscreen),
+            _ => None,
+        }
+    }
+
+    pub fn get_mut(&mut self, id: &str) -> Option<&mut HotkeyBinding> {
+        match id {
+            "new_local_tab" => Some(&mut self.new_local_tab),
+            "quick_connect" => Some(&mut self.quick_connect),
+            "toggle_profiles_panel" => Some(&mut self.toggle_profiles_panel),
+            "split_right" => Some(&mut self.split_right),
+            "split_down" => Some(&mut self.split_down),
+            "next_pane" => Some(&mut self.next_pane),
+            "prev_pane" => Some(&mut self.prev_pane),
+            "close_pane_or_tab" => Some(&mut self.close_pane_or_tab),
+            "copy_selection" => Some(&mut self.copy_selection),
+            "move_tab_left" => Some(&mut self.move_tab_left),
+            "move_tab_right" => Some(&mut self.move_tab_right),
+            "font_increase" => Some(&mut self.font_increase),
+            "font_decrease" => Some(&mut self.font_decrease),
+            "reconnect_pane" => Some(&mut self.reconnect_pane),
+            "toggle_broadcast" => Some(&mut self.toggle_broadcast),
+            "rdp_fullscreen" => Some(&mut self.rdp_fullscreen),
+            _ => None,
+        }
+    }
 }
 
 fn default_rdp_fullscreen() -> HotkeyBinding {
@@ -1088,6 +1190,7 @@ impl Default for HotkeySettings {
             rdp_fullscreen: default_rdp_fullscreen(),
             desktop_alt_default_migrated: true,
             toggle_profiles_panel: default_hk_profiles_panel(),
+            profiles_hotkey_shift_e_migrated: true,
         }
     }
 }
@@ -1180,6 +1283,7 @@ impl Default for ProfileStore {
             collapsed_profile_folders: Vec::new(),
             sftp_view_mode: SftpViewMode::default(),
             last_local_file_dir: String::new(),
+            sftp_columns: SftpColumnsConfig::default(),
 // === START: [2026-11-30] Значение по умолчанию timestamp_mode в ProfileStore ===
             timestamp_mode: TimestampMode::default(),
 // === END: [2026-11-30] Значение по умолчанию timestamp_mode в ProfileStore ===
@@ -1264,6 +1368,14 @@ impl ProfileStore {
                     let _ = store.save();
                 }
                 // === END: [2026-12-14] Однократная миграция основного модификатора на Alt для Windows/Linux ===
+// === START: [2026-12-18] Миграция хоткея боковой панели профилей на Mod+Shift+E ===
+                if !store.hotkeys.profiles_hotkey_shift_e_migrated {
+                    if store.hotkeys.toggle_profiles_panel == HotkeyBinding::new(true, false, false, "B") {
+                        store.hotkeys.toggle_profiles_panel = HotkeyBinding::new(true, true, false, "E");
+                    }
+                    store.hotkeys.profiles_hotkey_shift_e_migrated = true;
+                }
+// === END: [2026-12-18] Миграция хоткея боковой панели профилей на Mod+Shift+E ===
                 return store;
             }
         }
@@ -1298,6 +1410,7 @@ impl ProfileStore {
             collapsed_profile_folders: Vec::new(),
             sftp_view_mode: SftpViewMode::default(),
             last_local_file_dir: String::new(),
+            sftp_columns: SftpColumnsConfig::default(),
 // === START: [2026-11-30] Значение по умолчанию timestamp_mode в ProfileStore ===
             timestamp_mode: TimestampMode::default(),
 // === END: [2026-11-30] Значение по умолчанию timestamp_mode в ProfileStore ===
@@ -2146,6 +2259,15 @@ mod folder_hierarchy_tests {
         let by_chain = search_profiles_hierarchical(&all, "Acme/Billing api");
         assert_eq!(by_chain.len(), 1);
         assert_eq!(by_chain[0].0.name, "billing-api");
+    }
+
+    #[test]
+    fn hotkey_settings_all_ids_and_shift_e_default() {
+        let hk = HotkeySettings::default();
+        assert_eq!(hk.toggle_profiles_panel, HotkeyBinding::new(true, true, false, "E"));
+        for &(id, _) in HotkeySettings::ALL_IDS.iter() {
+            assert!(hk.get(id).is_some(), "missing hotkey getter for {id}");
+        }
     }
 }
 // === END: [2026-12-18] Иерархия папок профилей и иерархический поиск Cmd+E ===

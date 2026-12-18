@@ -24,7 +24,21 @@ public class SyncFileProvider extends ContentProvider {
                 .build();
     }
 
+// === START: [2026-12-18] Поддержка раздачи APK-обновлений через SyncFileProvider ===
+    public static Uri apkUriForFile(File file) {
+        return new Uri.Builder()
+                .scheme("content")
+                .authority(AUTHORITY)
+                .appendPath("apk")
+                .appendPath(file.getName())
+                .build();
+    }
+
     private File resolveFile(Uri uri) {
+        java.util.List<String> segs = uri.getPathSegments();
+        if (segs == null || segs.isEmpty()) {
+            return null;
+        }
         String name = uri.getLastPathSegment();
         if (name == null || name.isEmpty() || name.contains("/") || name.contains("\\") || name.equals("..")) {
             return null;
@@ -32,9 +46,11 @@ public class SyncFileProvider extends ContentProvider {
         if (getContext() == null) {
             return null;
         }
-        File dir = new File(getContext().getCacheDir(), "sync_share");
+        String subDir = "apk".equals(segs.get(0)) ? "apk_updates" : "sync_share";
+        File dir = new File(getContext().getCacheDir(), subDir);
         return new File(dir, name);
     }
+// === END: [2026-12-18] Поддержка раздачи APK-обновлений через SyncFileProvider ===
 
     @Override
     public boolean onCreate() {
@@ -67,6 +83,10 @@ public class SyncFileProvider extends ContentProvider {
 
     @Override
     public String getType(Uri uri) {
+        String name = uri.getLastPathSegment();
+        if (name != null && name.toLowerCase(java.util.Locale.ROOT).endsWith(".apk")) {
+            return "application/vnd.android.package-archive";
+        }
         return "application/octet-stream";
     }
 

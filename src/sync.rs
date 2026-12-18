@@ -1837,12 +1837,24 @@ pub fn install_github_release(info: &ReleaseInfo) -> Result<SelfUpdateOutcome, S
             .find(|a| a.name.to_lowercase().ends_with(".apk"))
             .ok_or_else(|| "В релизе не найден APK-файл".to_string())?;
         let bytes = https_download_bytes(&asset.download_url, 6)?;
-        let dl_dir = std::path::PathBuf::from("/sdcard/Download/UrazovSSH");
-        let _ = std::fs::create_dir_all(&dl_dir);
-        let out_path = dl_dir.join(&asset.name);
+        if bytes.len() < 1024 || &bytes[..4] != b"PK\x03\x04" {
+            return Err("Скачанный файл повреждён (не является APK-архивом)".to_string());
+        }
+        let cache_dir = crate::android_apk_update_dir()
+            .unwrap_or_else(|| crate::profile::app_data_dir().join("apk_updates"));
+        let _ = std::fs::create_dir_all(&cache_dir);
+        let out_path = cache_dir.join("Remote-Shell-update.apk");
         std::fs::write(&out_path, &bytes)
             .map_err(|e| format!("Ошибка сохранения APK: {e}"))?;
-        Ok(SelfUpdateOutcome::DownloadedTo(out_path.to_string_lossy().to_string()))
+
+        let dl_dir = std::path::PathBuf::from("/sdcard/Download/UrazovSSH");
+        if std::fs::create_dir_all(&dl_dir).is_ok() {
+            let _ = std::fs::write(dl_dir.join(&asset.name), &bytes);
+        }
+
+        let out_str = out_path.to_string_lossy().to_string();
+        let _ = crate::android_install_apk(&out_str);
+        Ok(SelfUpdateOutcome::DownloadedTo(out_str))
     }
 }
 // === END: [2026-12-14] Скачивание бинарных файлов по HTTPS с поддержкой редиректов и автообновление из GitHub Releases ===

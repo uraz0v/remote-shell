@@ -1994,6 +1994,22 @@ impl Session {
                                 st.status = Some(errors.join("; "));
                             }
                         }
+                        if errors.is_empty() {
+                            let desc = if items.len() == 1 {
+                                items[0].1.clone()
+                            } else {
+                                format!("{} эл.", items.len())
+                            };
+                            send_system_notification(
+                                "SFTP: скачивание завершено",
+                                &format!("{desc} -> {}", local_dir.display()),
+                            );
+                        } else {
+                            send_system_notification(
+                                "SFTP: ошибка скачивания",
+                                &errors.join("; "),
+                            );
+                        }
                     }
                     SftpCommand::UploadItems {
                         local_paths,
@@ -2035,6 +2051,25 @@ impl Session {
                             } else {
                                 st.status = Some(errors.join("; "));
                             }
+                        }
+                        if errors.is_empty() {
+                            let desc = if local_paths.len() == 1 {
+                                local_paths[0]
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| "1 файл".to_string())
+                            } else {
+                                format!("{} эл.", local_paths.len())
+                            };
+                            send_system_notification(
+                                "SFTP: загрузка завершена",
+                                &format!("{desc} -> {remote_dir}"),
+                            );
+                        } else {
+                            send_system_notification(
+                                "SFTP: ошибка загрузки",
+                                &errors.join("; "),
+                            );
                         }
                     }
 // === START: [2026-12-08] Тихое чтение .zsh_history/.bash_history по SFTP без изменения sftp_state ===
@@ -2229,6 +2264,26 @@ impl Session {
     pub fn is_ssh(&self) -> bool {
         matches!(self.kind, SessionKind::Ssh { .. })
     }
+
+// === START: [2026-12-18] Объединённый прогресс терминала и SFTP для полосы над вкладкой ===
+    pub fn active_progress(&self) -> Option<f32> {
+        let term_p = self.terminal.current_progress();
+        let sftp_p = self.sftp_state.lock().ok().and_then(|st| {
+            if !st.progress.active {
+                return None;
+            }
+            if st.progress.total_bytes > 0 {
+                Some((st.progress.done_bytes as f32 / st.progress.total_bytes as f32).clamp(0.05, 1.0))
+            } else {
+                Some(0.15)
+            }
+        });
+        match (term_p, sftp_p) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
+    }
+// === END: [2026-12-18] Объединённый прогресс терминала и SFTP для полосы над вкладкой ===
 
 // === START: [2026-11-30] Методы статуса соединения, пробуждения (probe), отмены и in-place авто-реконнекта SSH ===
     pub fn conn_state(&self) -> SessionConnState {

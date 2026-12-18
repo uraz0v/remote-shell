@@ -612,6 +612,15 @@ public class MainActivity extends NativeActivity {
     @Override
     protected void onResume() {
         super.onResume();
+// === START: [2026-12-18] Автопродолжение установки APK после выдачи разрешения ===
+        if (pendingInstallApkPath != null) {
+            if (Build.VERSION.SDK_INT < 26 || getPackageManager().canRequestPackageInstalls()) {
+                String path = pendingInstallApkPath;
+                pendingInstallApkPath = null;
+                launchPackageInstallerIntent(new File(path));
+            }
+        }
+// === END: [2026-12-18] Автопродолжение установки APK после выдачи разрешения ===
         wasHardwareKeyboardAttached = isHardwareKeyboardAttached();
         syncHardwareKeyboardLayout();
         updateImeBridgeForHardwareKeyboard();
@@ -827,6 +836,86 @@ public class MainActivity extends NativeActivity {
     }
     // === END: [2026-12-18] Явное открытие и скрытие экранной клавиатуры ===
     // === END: [2026-12-04] Надёжное переключение экранной клавиатуры, проверка KeyMapper и высоты IME ===
+
+// === START: [2026-12-18] Установка APK-обновлений через SyncFileProvider и REQUEST_INSTALL_PACKAGES ===
+    private String pendingInstallApkPath = null;
+
+    public String getCacheUpdateDirPath() {
+        File dir = new File(getCacheDir(), "apk_updates");
+        if (!dir.exists()) {
+            dir.mkdirs();
+        }
+        return dir.getAbsolutePath();
+    }
+
+    private void launchPackageInstallerIntent(File stagedApk) {
+        try {
+            Uri apkUri = SyncFileProvider.apkUriForFile(stagedApk);
+            Intent intent = new Intent(Intent.ACTION_VIEW);
+            intent.setDataAndType(apkUri, "application/vnd.android.package-archive");
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(intent);
+        } catch (Exception e) {
+            Log.e(TAG, "launchPackageInstallerIntent failed", e);
+        }
+    }
+
+    public String installApk(final String apkFilePath) {
+        try {
+            if (apkFilePath == null || apkFilePath.isEmpty()) {
+                return "ERR:Пустой путь к APK";
+            }
+            File src = new File(apkFilePath);
+            if (!src.exists() || src.length() == 0) {
+                return "ERR:Файл APK не найден";
+            }
+            File updateDir = new File(getCacheDir(), "apk_updates");
+            if (!updateDir.exists()) {
+                updateDir.mkdirs();
+            }
+            final File staged = new File(updateDir, "Remote-Shell-update.apk");
+            if (!src.getAbsolutePath().equals(staged.getAbsolutePath())) {
+                try (java.io.InputStream in = new java.io.FileInputStream(src);
+                     java.io.OutputStream out = new java.io.FileOutputStream(staged)) {
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        out.write(buf, 0, n);
+                    }
+                }
+            }
+            if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
+                pendingInstallApkPath = staged.getAbsolutePath();
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            Intent permIntent = new Intent(
+                                    android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                    Uri.parse("package:" + getPackageName())
+                            );
+                            permIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                            startActivity(permIntent);
+                        } catch (Exception e) {
+                            Log.e(TAG, "open unknown sources settings failed", e);
+                        }
+                    }
+                });
+                return "NEED_PERMISSION";
+            }
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    launchPackageInstallerIntent(staged);
+                }
+            });
+            return "LAUNCHED";
+        } catch (Exception e) {
+            Log.e(TAG, "installApk failed", e);
+            return "ERR:" + e.getMessage();
+        }
+    }
+// === END: [2026-12-18] Установка APK-обновлений через SyncFileProvider и REQUEST_INSTALL_PACKAGES ===
 
     private void ensureNotificationChannel() {
         if (Build.VERSION.SDK_INT >= 26) {

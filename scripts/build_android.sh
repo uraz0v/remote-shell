@@ -78,10 +78,20 @@ javac --release 11 -classpath "$ANDROID_JAR" -d "$WORK_DIR/java_classes" \
 # === END: [2026-12-08] Компиляция Java-классов Remote Shell (com.remoteshell.app) -> classes.dex (javac + d8) ===
 
 "$BUILD_TOOLS_DIR/aapt2" compile --dir android/res -o "$WORK_DIR/res_flat.zip"
+# === START: [2026-12-18] Автоматические versionCode и versionName из Cargo.toml ===
+VERSION_NAME="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+VERSION_NAME="${VERSION_NAME:-0.2.9}"
+IFS='.' read -r V_MAJ V_MIN V_PAT <<< "${VERSION_NAME%%-*}"
+VERSION_CODE=$(( ${V_MAJ:-0} * 10000 + ${V_MIN:-0} * 100 + ${V_PAT:-0} ))
+if [ "$VERSION_CODE" -lt 10 ]; then VERSION_CODE=10; fi
+# === END: [2026-12-18] Автоматические versionCode и versionName из Cargo.toml ===
 "$BUILD_TOOLS_DIR/aapt2" link \
     -o "$WORK_DIR/unsigned.apk" \
     -I "$ANDROID_JAR" \
     --manifest android/AndroidManifest.xml \
+    --replace-version \
+    --version-code "$VERSION_CODE" \
+    --version-name "$VERSION_NAME" \
     -R "$WORK_DIR/res_flat.zip" \
     --auto-add-overlay
 
@@ -90,25 +100,37 @@ cp "$SO_PATH" "$WORK_DIR/apk_stage/lib/arm64-v8a/libssh_client.so"
 
 "$BUILD_TOOLS_DIR/zipalign" -f -p 4 "$WORK_DIR/unsigned.apk" "$WORK_DIR/aligned.apk"
 
-KEYSTORE="$HOME/.android/debug.keystore"
-if [ ! -f "$KEYSTORE" ]; then
-    mkdir -p "$HOME/.android"
-    keytool -genkeypair -v -keystore "$KEYSTORE" \
-        -storepass android -alias androiddebugkey -keypass android \
-        -keyalg RSA -keysize 2048 -validity 10000 \
-        -dname "CN=Android Debug,O=Android,C=US"
+# === START: [2026-12-18] Подпись APK постоянным ключом из ANDROID_KEYSTORE_BASE64 (CI) или локальным debug.keystore ===
+FINAL_APK="$OUT_DIR/Remote-Shell-arm64.apk"
+if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+    KEYSTORE="$WORK_DIR/release.keystore"
+    python3 -c "import os,base64,sys; open(sys.argv[1],'wb').write(base64.b64decode(os.environ['ANDROID_KEYSTORE_BASE64']))" "$KEYSTORE"
+    KS_PASS="${ANDROID_KEYSTORE_PASS:-android}"
+    KEY_ALIAS="${ANDROID_KEY_ALIAS:-androiddebugkey}"
+    KEY_PASS="${ANDROID_KEY_PASS:-$KS_PASS}"
+else
+    KEYSTORE="$HOME/.android/debug.keystore"
+    if [ ! -f "$KEYSTORE" ]; then
+        mkdir -p "$HOME/.android"
+        keytool -genkeypair -v -keystore "$KEYSTORE" \
+            -storepass android -alias androiddebugkey -keypass android \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+    fi
+    KS_PASS="android"
+    KEY_ALIAS="androiddebugkey"
+    KEY_PASS="android"
 fi
 
-# === START: [2026-12-08] Итоговый APK Remote-Shell-arm64.apk ===
-FINAL_APK="$OUT_DIR/Remote-Shell-arm64.apk"
-# === END: [2026-12-08] Итоговый APK Remote-Shell-arm64.apk ===
 "$BUILD_TOOLS_DIR/apksigner" sign \
     --ks "$KEYSTORE" \
-    --ks-pass pass:android \
-    --key-pass pass:android \
-    --ks-key-alias androiddebugkey \
+    --ks-pass "pass:$KS_PASS" \
+    --key-pass "pass:$KEY_PASS" \
+    --ks-key-alias "$KEY_ALIAS" \
     --out "$FINAL_APK" \
     "$WORK_DIR/aligned.apk"
+rm -f "$WORK_DIR/release.keystore"
+# === END: [2026-12-18] Подпись APK постоянным ключом из ANDROID_KEYSTORE_BASE64 (CI) или локальным debug.keystore ===
 
 echo "Built APK: $ROOT_DIR/$FINAL_APK"
 # === END: [2026-12-01] Скрипт сборки и подписи Android APK (arm64-v8a) для Xiaomi Pad 5 ===

@@ -639,6 +639,64 @@ pub fn android_hide_soft_keyboard() {
 }
 // === END: [2026-12-18] Явное открытие и скрытие экранной клавиатуры на Android ===
 
+// === START: [2026-12-18] JNI-мост для каталога и установки APK-обновлений на Android ===
+#[cfg(target_os = "android")]
+pub fn android_apk_update_dir() -> Option<std::path::PathBuf> {
+    use jni::{jni_sig, jni_str, objects::JString};
+    let mut out: Option<std::path::PathBuf> = None;
+    let _ = with_android_activity(|env, activity| {
+        let val = env.call_method(
+            activity,
+            jni_str!("getCacheUpdateDirPath"),
+            jni_sig!(() -> JString),
+            &[],
+        )?;
+        let obj = val.l()?;
+        if !obj.is_null() {
+            let jstr = unsafe { JString::from_raw(env, obj.into_raw()) };
+            if let Ok(s) = jstr.try_to_string(env) {
+                if !s.is_empty() {
+                    out = Some(std::path::PathBuf::from(s));
+                }
+            }
+        }
+        Ok(())
+    });
+    out
+}
+
+#[cfg(target_os = "android")]
+pub fn android_install_apk(path: &str) -> Result<String, String> {
+    use jni::{jni_sig, jni_str, objects::{JString, JValue}};
+    let mut res: Result<String, String> = Err("Android Activity недоступна".to_string());
+    let jni_ok = with_android_activity(|env, activity| {
+        let jpath = env.new_string(path)?;
+        let val = env.call_method(
+            activity,
+            jni_str!("installApk"),
+            jni_sig!((JString) -> JString),
+            &[JValue::Object(&jpath)],
+        )?;
+        let obj = val.l()?;
+        if !obj.is_null() {
+            let jstr = unsafe { JString::from_raw(env, obj.into_raw()) };
+            if let Ok(s) = jstr.try_to_string(env) {
+                if let Some(err) = s.strip_prefix("ERR:") {
+                    res = Err(err.to_string());
+                } else {
+                    res = Ok(s);
+                }
+            }
+        }
+        Ok(())
+    });
+    if jni_ok.is_none() {
+        return Err("Ошибка вызова JNI Activity".to_string());
+    }
+    res
+}
+// === END: [2026-12-18] JNI-мост для каталога и установки APK-обновлений на Android ===
+
 // === START: [2026-12-04] Получение высоты экранной клавиатуры Android (IME bottom inset) и флага Extra Keys ===
 #[cfg(target_os = "android")]
 static ANDROID_IME_BOTTOM_PX: std::sync::atomic::AtomicI32 =

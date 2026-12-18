@@ -44,8 +44,16 @@ impl SshApp {
             }
         }
 
+        let cols_cfg = &self.profile_store.sftp_columns;
         let ui_font_bits = self.profile_store.ui_font_size.to_bits();
-        let width_sig = (cwd.clone(), files.len(), ui_font_bits);
+        let width_sig = (
+            cwd.clone(),
+            files.len(),
+            ui_font_bits,
+            cols_cfg.show_size,
+            cols_cfg.show_modified,
+            cols_cfg.show_permissions,
+        );
         if width_sig != self.sftp_cached_width_sig || self.sftp_cached_width <= 0.0 {
             let ui_font = FontId::proportional(self.profile_store.ui_font_size);
             let (max_name_px, fixed_cols_px) = ctx.fonts_mut(|f| {
@@ -60,22 +68,31 @@ impl SshApp {
                             .x
                     })
                     .fold(60.0f32, f32::max);
-                let size_w = f
-                    .layout_no_wrap("999.99 MB".to_string(), ui_font.clone(), Color32::WHITE)
-                    .size()
-                    .x;
-                let date_w = f
-                    .layout_no_wrap(
+                let size_w = if cols_cfg.show_size {
+                    f.layout_no_wrap("999.99 MB".to_string(), ui_font.clone(), Color32::WHITE)
+                        .size()
+                        .x
+                } else {
+                    0.0
+                };
+                let date_w = if cols_cfg.show_modified {
+                    f.layout_no_wrap(
                         "2026-11-27 05:58".to_string(),
                         ui_font.clone(),
                         Color32::WHITE,
                     )
                     .size()
-                    .x;
-                let perm_w = f
-                    .layout_no_wrap("drwxrwxrwx".to_string(), ui_font.clone(), Color32::WHITE)
-                    .size()
-                    .x;
+                    .x
+                } else {
+                    0.0
+                };
+                let perm_w = if cols_cfg.show_permissions {
+                    f.layout_no_wrap("drwxrwxrwx".to_string(), ui_font.clone(), Color32::WHITE)
+                        .size()
+                        .x
+                } else {
+                    0.0
+                };
                 (name_w, 48.0 + size_w + date_w + perm_w + 32.0 + 34.0)
             });
             let screen_w = ctx.content_rect().width();
@@ -133,6 +150,11 @@ impl SshApp {
                     if ui.button("➕ Папка").on_hover_text("Создать каталог на сервере").clicked() {
                         self.show_sftp_mkdir = true;
                         self.sftp_mkdir_name.clear();
+                    }
+                    if render_columns_menu(ui, &mut self.profile_store.sftp_columns) {
+                        self.sftp_cached_width = 0.0;
+                        self.sftp_panel_gen = self.sftp_panel_gen.wrapping_add(1);
+                        let _ = self.profile_store.save();
                     }
                     if ui
                         .button(
@@ -239,29 +261,37 @@ impl SshApp {
                 ui.separator();
 
                 let filter_q = self.sftp_filter.trim().to_lowercase();
+                let mut sorted_files: Vec<RemoteFileEntry> = files
+                    .iter()
+                    .filter(|f| {
+                        f.name != "."
+                            && f.name != ".."
+                            && (filter_q.is_empty() || f.name.to_lowercase().contains(&filter_q))
+                    })
+                    .cloned()
+                    .collect();
+                sort_remote_entries(&mut sorted_files, &self.profile_store.sftp_columns);
+                let cols_cfg = self.profile_store.sftp_columns.clone();
+                let num_cols = 2
+                    + usize::from(cols_cfg.show_size)
+                    + usize::from(cols_cfg.show_modified)
+                    + usize::from(cols_cfg.show_permissions);
+                let mut cols_changed = false;
+
                 egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
                     egui::Grid::new("sftp_files_grid")
-                        .num_columns(5)
+                        .num_columns(num_cols)
                         .min_col_width(18.0)
                         .spacing([8.0, 4.0])
                         .striped(true)
                         .show(ui, |ui| {
-                            ui.label("");
-                            ui.label(RichText::new("Имя").strong().color(Color32::from_rgb(160, 170, 185)));
-                            ui.label(RichText::new("Размер").strong().color(Color32::from_rgb(160, 170, 185)));
-                            ui.label(RichText::new("Изменён").strong().color(Color32::from_rgb(160, 170, 185)));
-                            ui.label(RichText::new("Права").strong().color(Color32::from_rgb(160, 170, 185)));
-                            ui.end_row();
+                            cols_changed |= render_sftp_grid_headers(
+                                ui,
+                                &mut self.profile_store.sftp_columns,
+                                true,
+                            );
 
-                            for f in files.iter() {
-                                if f.name == "." || f.name == ".." {
-                                    continue;
-                                }
-                                if !filter_q.is_empty()
-                                    && !f.name.to_lowercase().contains(&filter_q)
-                                {
-                                    continue;
-                                }
+                            for f in sorted_files.iter() {
 
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 4.0;
@@ -301,30 +331,37 @@ impl SshApp {
                                     navigate_to = Some(join_remote_path(&cwd, &f.name));
                                 }
 
-                                let size_str = if f.is_dir {
-                                    "—".to_string()
-                                } else {
-                                    format_size(f.size)
-                                };
-                                ui.label(
-                                    RichText::new(size_str)
-                                        .color(Color32::from_rgb(185, 195, 210)),
-                                );
-
-                                ui.label(
-                                    RichText::new(format_mtime(f.mtime))
-                                        .color(Color32::from_rgb(160, 170, 185)),
-                                );
-
-                                ui.label(
-                                    RichText::new(format_perm(f.perm, f.is_dir, f.is_symlink))
-                                        .monospace()
-                                        .color(Color32::from_rgb(140, 150, 165)),
-                                );
+                                if cols_cfg.show_size {
+                                    let size_str = if f.is_dir {
+                                        "—".to_string()
+                                    } else {
+                                        format_size(f.size)
+                                    };
+                                    ui.label(
+                                        RichText::new(size_str)
+                                            .color(Color32::from_rgb(185, 195, 210)),
+                                    );
+                                }
+                                if cols_cfg.show_modified {
+                                    ui.label(
+                                        RichText::new(format_mtime(f.mtime))
+                                            .color(Color32::from_rgb(160, 170, 185)),
+                                    );
+                                }
+                                if cols_cfg.show_permissions {
+                                    ui.label(
+                                        RichText::new(format_perm(f.perm, f.is_dir, f.is_symlink))
+                                            .monospace()
+                                            .color(Color32::from_rgb(140, 150, 165)),
+                                    );
+                                }
                                 ui.end_row();
                             }
                         });
                 });
+                if cols_changed {
+                    let _ = self.profile_store.save();
+                }
 
                 #[cfg(not(target_os = "android"))]
                 {
@@ -596,6 +633,128 @@ pub fn read_local_dir_entries(dir: &std::path::Path) -> Result<Vec<LocalFileEntr
     Ok(out)
 }
 
+// === START: [2026-12-18] Единые функции настройки столбцов и сортировки SFTP ===
+pub(super) fn render_columns_menu(
+    ui: &mut egui::Ui,
+    cols: &mut crate::profile::SftpColumnsConfig,
+) -> bool {
+    let mut changed = false;
+    ui.menu_button("⚙ Столбцы", |ui| {
+        changed |= ui.checkbox(&mut cols.show_size, "Размер").changed();
+        changed |= ui
+            .checkbox(&mut cols.show_modified, "Дата изменения")
+            .changed();
+        changed |= ui
+            .checkbox(&mut cols.show_permissions, "Права доступа")
+            .changed();
+    });
+    changed
+}
+
+pub(super) fn render_sortable_header(
+    ui: &mut egui::Ui,
+    label: &str,
+    field: crate::profile::SftpSortField,
+    cols: &mut crate::profile::SftpColumnsConfig,
+) -> bool {
+    let active = cols.sort_field == field;
+    let arrow = if active {
+        if cols.sort_ascending { " ▲" } else { " ▼" }
+    } else {
+        ""
+    };
+    let text = if active {
+        RichText::new(format!("{label}{arrow}"))
+            .strong()
+            .color(Color32::from_rgb(96, 165, 250))
+    } else {
+        RichText::new(label)
+            .strong()
+            .color(Color32::from_rgb(160, 170, 185))
+    };
+    if ui.add(egui::Button::selectable(false, text)).clicked() {
+        if active {
+            cols.sort_ascending = !cols.sort_ascending;
+        } else {
+            cols.sort_field = field;
+            cols.sort_ascending = true;
+        }
+        return true;
+    }
+    false
+}
+
+pub(super) fn render_sftp_grid_headers(
+    ui: &mut egui::Ui,
+    cols: &mut crate::profile::SftpColumnsConfig,
+    allow_permissions: bool,
+) -> bool {
+    let mut changed = false;
+    ui.label("");
+    changed |= render_sortable_header(ui, "Имя", crate::profile::SftpSortField::Name, cols);
+    if cols.show_size {
+        changed |= render_sortable_header(ui, "Размер", crate::profile::SftpSortField::Size, cols);
+    }
+    if cols.show_modified {
+        changed |= render_sortable_header(
+            ui,
+            "Изменён",
+            crate::profile::SftpSortField::Modified,
+            cols,
+        );
+    }
+    if allow_permissions && cols.show_permissions {
+        changed |= render_sortable_header(
+            ui,
+            "Права",
+            crate::profile::SftpSortField::Permissions,
+            cols,
+        );
+    }
+    ui.end_row();
+    changed
+}
+
+pub(super) fn sort_remote_entries(
+    entries: &mut [RemoteFileEntry],
+    cols: &crate::profile::SftpColumnsConfig,
+) {
+    use crate::profile::SftpSortField;
+    entries.sort_by(|a, b| {
+        b.is_dir.cmp(&a.is_dir).then_with(|| {
+            let ord = match cols.sort_field {
+                SftpSortField::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                SftpSortField::Size => a.size.cmp(&b.size),
+                SftpSortField::Modified => a.mtime.cmp(&b.mtime),
+                SftpSortField::Permissions => a.perm.cmp(&b.perm),
+            };
+            let directed = if cols.sort_ascending { ord } else { ord.reverse() };
+            directed.then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        })
+    });
+}
+
+pub(super) fn sort_local_entries(
+    entries: &mut [LocalFileEntry],
+    cols: &crate::profile::SftpColumnsConfig,
+) {
+    use crate::profile::SftpSortField;
+    entries.sort_by(|a, b| {
+        b.is_dir.cmp(&a.is_dir).then_with(|| {
+            let ord = match cols.sort_field {
+                SftpSortField::Name | SftpSortField::Permissions => {
+                    a.name.to_lowercase().cmp(&b.name.to_lowercase())
+                }
+                SftpSortField::Size => a.size.cmp(&b.size),
+                SftpSortField::Modified => a.mtime.cmp(&b.mtime),
+            };
+            let directed = if cols.sort_ascending { ord } else { ord.reverse() };
+            directed.then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        })
+    });
+}
+// === END: [2026-12-18] Единые функции настройки столбцов и сортировки SFTP ===
+
 impl LocalSftpPaneState {
     pub fn ensure_initialized(&mut self, saved_dir: &str) {
         if self.initialized {
@@ -732,6 +891,9 @@ impl SshApp {
                 {
                     do_sync_cwd = true;
                 }
+                if render_columns_menu(ui, &mut self.profile_store.sftp_columns) {
+                    let _ = self.profile_store.save();
+                }
             });
         });
 
@@ -756,16 +918,17 @@ impl SshApp {
 
         // Отфильтрованные списки для навигации и отображения
         let local_q = self.sftp_local_pane.filter.trim().to_lowercase();
-        let local_visible: Vec<LocalFileEntry> = self
+        let mut local_visible: Vec<LocalFileEntry> = self
             .sftp_local_pane
             .entries
             .iter()
             .filter(|e| local_q.is_empty() || e.name.to_lowercase().contains(&local_q))
             .cloned()
             .collect();
+        sort_local_entries(&mut local_visible, &self.profile_store.sftp_columns);
 
         let remote_q = self.sftp_filter.trim().to_lowercase();
-        let remote_visible: Vec<RemoteFileEntry> = remote_files
+        let mut remote_visible: Vec<RemoteFileEntry> = remote_files
             .iter()
             .filter(|e| {
                 e.name != "."
@@ -774,9 +937,14 @@ impl SshApp {
             })
             .cloned()
             .collect();
+        sort_remote_entries(&mut remote_visible, &self.profile_store.sftp_columns);
 
-        // Обработка горячих клавиш Far/TC (когда нет модалки и фокус не в текстовом поле)
+        // Удерживаем фокус Tab внутри SFTP-менеджера (если пользователь не редактирует путь/фильтр)
+        let sftp_focus_id = egui::Id::unique("sftp_dual_pane_focus");
         let text_focused = ui.ctx().text_edit_focused();
+        if self.sftp_local_pane.modal.is_none() && !text_focused {
+            ui.ctx().memory_mut(|m| super::lock_terminal_focus(m, sftp_focus_id));
+        }
         if self.sftp_local_pane.modal.is_none() && !text_focused {
             ui.input(|i| {
                 if i.key_pressed(Key::Tab) {
@@ -903,8 +1071,12 @@ impl SshApp {
             });
         }
 
+        let mut cols_cfg = self.profile_store.sftp_columns.clone();
+        let mut cols_dirty = false;
         let render_local = |ui: &mut egui::Ui,
                             pane: &mut LocalSftpPaneState,
+                            cols_cfg: &mut crate::profile::SftpColumnsConfig,
+                            cols_dirty: &mut bool,
                             local_nav_to: &mut Option<std::path::PathBuf>| {
             let active = !pane.active_is_remote;
             let border = if active {
@@ -919,35 +1091,31 @@ impl SshApp {
                 .inner_margin(egui::Margin::same(6))
                 .show(ui, |ui| {
                     ui.set_min_height(pane_h - 12.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("💻 Локально")
-                                .strong()
-                                .color(Color32::from_rgb(130, 225, 165)),
-                        );
-                        if ui.small_button("⬆ ..").clicked() {
-                            pane.active_is_remote = false;
-                            if let Some(p) = pane.cwd.parent() {
-                                *local_nav_to = Some(p.to_path_buf());
-                            }
+                    ui.label(
+                        RichText::new("💻 Локально")
+                            .strong()
+                            .color(Color32::from_rgb(130, 225, 165)),
+                    );
+                    let addr = super::ui_kit::compact_address_bar(
+                        ui,
+                        "dual_sftp_local_path",
+                        &mut pane.path_input,
+                    );
+                    if addr.go_up {
+                        pane.active_is_remote = false;
+                        if let Some(p) = pane.cwd.parent() {
+                            *local_nav_to = Some(p.to_path_buf());
                         }
-                        if ui.small_button("🔄").clicked() {
-                            pane.active_is_remote = false;
-                            pane.refresh();
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        let ed = ui.add(
-                            egui::TextEdit::singleline(&mut pane.path_input)
-                                .desired_width(ui.available_width() - 40.0),
-                        );
-                        if ed.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                            *local_nav_to = Some(std::path::PathBuf::from(pane.path_input.trim()));
-                        }
-                        if ui.small_button("Перейти").clicked() {
-                            *local_nav_to = Some(std::path::PathBuf::from(pane.path_input.trim()));
-                        }
-                    });
+                    }
+                    if addr.refresh {
+                        pane.active_is_remote = false;
+                        pane.refresh();
+                    }
+                    if let Some(p) = addr.submitted_path {
+                        pane.active_is_remote = false;
+                        *local_nav_to = Some(std::path::PathBuf::from(p));
+                        ui.ctx().memory_mut(|m| super::lock_terminal_focus(m, sftp_focus_id));
+                    }
                     ui.add(
                         egui::TextEdit::singleline(&mut pane.filter)
                             .desired_width(f32::INFINITY)
@@ -955,50 +1123,90 @@ impl SshApp {
                     );
                     ui.separator();
                     let list_h = (pane_h - 110.0).max(90.0);
-                    egui::ScrollArea::vertical()
+                    let mut cols_changed_local = false;
+                    let local_num_cols = 2
+                        + usize::from(cols_cfg.show_size)
+                        + usize::from(cols_cfg.show_modified);
+                    let mut local_cols_mut = cols_cfg.clone();
+                    egui::ScrollArea::both()
                         .id_salt("dual_sftp_local_scroll")
                         .max_height(list_h)
                         .show(ui, |ui| {
-                            let is_cur_up = active && pane.cursor_idx == 0;
-                            if ui.selectable_label(is_cur_up, "📁 ..").double_clicked() {
-                                pane.active_is_remote = false;
-                                if let Some(p) = pane.cwd.parent() {
-                                    *local_nav_to = Some(p.to_path_buf());
-                                }
-                            }
-                            for (idx, entry) in local_visible.iter().enumerate() {
-                                let row_idx = idx + 1;
-                                let is_cur = active && pane.cursor_idx == row_idx;
-                                let mut checked = pane.selected.contains(&entry.name);
-                                ui.horizontal(|ui| {
-                                    if ui.checkbox(&mut checked, "").changed() {
+                            egui::Grid::new("dual_sftp_local_grid")
+                                .num_columns(local_num_cols)
+                                .min_col_width(18.0)
+                                .spacing([8.0, 3.0])
+                                .striped(true)
+                                .show(ui, |ui| {
+                                    cols_changed_local |=
+                                        render_sftp_grid_headers(ui, &mut local_cols_mut, false);
+                                    ui.label("");
+                                    let is_cur_up = active && pane.cursor_idx == 0;
+                                    let up_resp = ui.selectable_label(is_cur_up, "📁 ..");
+                                    if up_resp.clicked() {
                                         pane.active_is_remote = false;
-                                        if checked {
-                                            pane.selected.insert(entry.name.clone());
-                                        } else {
-                                            pane.selected.remove(&entry.name);
+                                        pane.cursor_idx = 0;
+                                        ui.ctx().memory_mut(|m| super::lock_terminal_focus(m, sftp_focus_id));
+                                    }
+                                    if up_resp.double_clicked() {
+                                        pane.active_is_remote = false;
+                                        if let Some(p) = pane.cwd.parent() {
+                                            *local_nav_to = Some(p.to_path_buf());
                                         }
                                     }
-                                    let icon = if entry.is_dir { "📁" } else { "📄" };
-                                    let size_str = if entry.is_dir {
-                                        "<DIR>".to_string()
-                                    } else {
-                                        format_size(entry.size)
-                                    };
-                                    let resp = ui.selectable_label(
-                                        is_cur,
-                                        format!("{icon} {}  ({size_str})", entry.name),
-                                    );
-                                    if resp.clicked() {
-                                        pane.active_is_remote = false;
-                                        pane.cursor_idx = row_idx;
+                                    if cols_cfg.show_size {
+                                        ui.label("");
                                     }
-                                    if resp.double_clicked() && entry.is_dir {
-                                        *local_nav_to = Some(entry.path.clone());
+                                    if cols_cfg.show_modified {
+                                        ui.label("");
+                                    }
+                                    ui.end_row();
+                                    for (idx, entry) in local_visible.iter().enumerate() {
+                                        let row_idx = idx + 1;
+                                        let is_cur = active && pane.cursor_idx == row_idx;
+                                        let mut checked = pane.selected.contains(&entry.name);
+                                        if ui.checkbox(&mut checked, "").changed() {
+                                            pane.active_is_remote = false;
+                                            if checked {
+                                                pane.selected.insert(entry.name.clone());
+                                            } else {
+                                                pane.selected.remove(&entry.name);
+                                            }
+                                            ui.ctx().memory_mut(|m| super::lock_terminal_focus(m, sftp_focus_id));
+                                        }
+                                        let icon = if entry.is_dir { "📁" } else { "📄" };
+                                        let resp = ui.selectable_label(
+                                            is_cur,
+                                            format!("{icon} {}", entry.name),
+                                        );
+                                        if resp.clicked() {
+                                            pane.active_is_remote = false;
+                                            pane.cursor_idx = row_idx;
+                                            ui.ctx().memory_mut(|m| super::lock_terminal_focus(m, sftp_focus_id));
+                                        }
+                                        if resp.double_clicked() && entry.is_dir {
+                                            *local_nav_to = Some(entry.path.clone());
+                                        }
+                                        if cols_cfg.show_size {
+                                            ui.label(if entry.is_dir {
+                                                "<DIR>".to_string()
+                                            } else {
+                                                format_size(entry.size)
+                                            });
+                                        }
+                                        if cols_cfg.show_modified {
+                                            ui.label(format_mtime(
+                                                entry.mtime.map(|t| t.max(0) as u64),
+                                            ));
+                                        }
+                                        ui.end_row();
                                     }
                                 });
-                            }
                         });
+                    if cols_changed_local {
+                        *cols_cfg = local_cols_mut;
+                        *cols_dirty = true;
+                    }
                 });
         };
 
@@ -1006,6 +1214,7 @@ impl SshApp {
                              pane: &mut LocalSftpPaneState,
                              sftp_selected: &mut std::collections::HashSet<String>,
                              sftp_filter: &mut String,
+                             cols_cfg: &crate::profile::SftpColumnsConfig,
                              remote_nav_to: &mut Option<String>| {
             let active = pane.active_is_remote;
             let border = if active {
@@ -1020,37 +1229,33 @@ impl SshApp {
                 .inner_margin(egui::Margin::same(6))
                 .show(ui, |ui| {
                     ui.set_min_height(pane_h - 12.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("🌐 Сервер (SFTP)")
-                                .strong()
-                                .color(Color32::from_rgb(96, 165, 250)),
-                        );
-                        if ui.small_button("⬆ ..").clicked() {
-                            pane.active_is_remote = true;
-                            let parent = std::path::Path::new(&remote_cwd)
-                                .parent()
-                                .map(|p| p.to_string_lossy().to_string())
-                                .unwrap_or_else(|| "/".to_string());
-                            *remote_nav_to = Some(parent);
-                        }
-                        if ui.small_button("🔄").clicked() {
-                            pane.active_is_remote = true;
-                            *remote_nav_to = Some(remote_cwd.clone());
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        let ed = ui.add(
-                            egui::TextEdit::singleline(&mut pane.remote_path_input)
-                                .desired_width(ui.available_width() - 40.0),
-                        );
-                        if ed.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                            *remote_nav_to = Some(pane.remote_path_input.trim().to_string());
-                        }
-                        if ui.small_button("Перейти").clicked() {
-                            *remote_nav_to = Some(pane.remote_path_input.trim().to_string());
-                        }
-                    });
+                    ui.label(
+                        RichText::new("🌐 Сервер (SFTP)")
+                            .strong()
+                            .color(Color32::from_rgb(96, 165, 250)),
+                    );
+                    let addr = super::ui_kit::compact_address_bar(
+                        ui,
+                        "dual_sftp_remote_path",
+                        &mut pane.remote_path_input,
+                    );
+                    if addr.go_up {
+                        pane.active_is_remote = true;
+                        let parent = std::path::Path::new(&remote_cwd)
+                            .parent()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "/".to_string());
+                        *remote_nav_to = Some(parent);
+                    }
+                    if addr.refresh {
+                        pane.active_is_remote = true;
+                        *remote_nav_to = Some(remote_cwd.clone());
+                    }
+                    if let Some(p) = addr.submitted_path {
+                        pane.active_is_remote = true;
+                        *remote_nav_to = Some(p);
+                        ui.ctx().memory_mut(|m| super::lock_terminal_focus(m, sftp_focus_id));
+                    }
                     ui.add(
                         egui::TextEdit::singleline(sftp_filter)
                             .desired_width(f32::INFINITY)
@@ -1085,15 +1290,30 @@ impl SshApp {
                                         }
                                     }
                                     let (icon, _) = file_icon_and_color(entry);
-                                    let size_str = if entry.is_dir {
-                                        "<DIR>".to_string()
+                                    let mut details = Vec::new();
+                                    if cols_cfg.show_size {
+                                        details.push(if entry.is_dir {
+                                            "<DIR>".to_string()
+                                        } else {
+                                            format_size(entry.size)
+                                        });
+                                    }
+                                    if cols_cfg.show_modified {
+                                        details.push(format_mtime(entry.mtime));
+                                    }
+                                    if cols_cfg.show_permissions {
+                                        details.push(format_perm(
+                                            entry.perm,
+                                            entry.is_dir,
+                                            entry.is_symlink,
+                                        ));
+                                    }
+                                    let row_label = if details.is_empty() {
+                                        format!("{icon} {}", entry.name)
                                     } else {
-                                        format_size(entry.size)
+                                        format!("{icon} {}  ({})", entry.name, details.join(" | "))
                                     };
-                                    let resp = ui.selectable_label(
-                                        is_cur,
-                                        format!("{icon} {}  ({size_str})", entry.name),
-                                    );
+                                    let resp = ui.selectable_label(is_cur, row_label);
                                     if resp.clicked() {
                                         pane.active_is_remote = true;
                                         pane.remote_cursor_idx = row_idx;
@@ -1115,22 +1335,40 @@ impl SshApp {
                     &mut self.sftp_local_pane,
                     &mut self.sftp_selected,
                     &mut self.sftp_filter,
+                    &cols_cfg,
                     &mut remote_nav_to,
                 );
             } else {
-                render_local(ui, &mut self.sftp_local_pane, &mut local_nav_to);
+                render_local(
+                    ui,
+                    &mut self.sftp_local_pane,
+                    &mut cols_cfg,
+                    &mut cols_dirty,
+                    &mut local_nav_to,
+                );
             }
         } else {
             ui.columns(2, |cols| {
-                render_local(&mut cols[0], &mut self.sftp_local_pane, &mut local_nav_to);
+                render_local(
+                    &mut cols[0],
+                    &mut self.sftp_local_pane,
+                    &mut cols_cfg,
+                    &mut cols_dirty,
+                    &mut local_nav_to,
+                );
                 render_remote(
                     &mut cols[1],
                     &mut self.sftp_local_pane,
                     &mut self.sftp_selected,
                     &mut self.sftp_filter,
+                    &cols_cfg,
                     &mut remote_nav_to,
                 );
             });
+        }
+        if cols_dirty {
+            self.profile_store.sftp_columns = cols_cfg;
+            let _ = self.profile_store.save();
         }
 
         // Нижняя функциональная панель Far / Total Commander
@@ -1491,6 +1729,43 @@ mod dual_pane_tests {
         let saved = pane.navigate_to(sub.clone());
         assert_eq!(saved.as_deref(), Some(sub.to_string_lossy().as_ref()));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sort_local_entries_respects_columns_and_keeps_dirs_first() {
+        use crate::profile::{SftpColumnsConfig, SftpSortField};
+        let mut list = vec![
+            LocalFileEntry {
+                name: "b.txt".into(),
+                path: std::path::PathBuf::from("b.txt"),
+                is_dir: false,
+                size: 100,
+                mtime: Some(10),
+            },
+            LocalFileEntry {
+                name: "a.txt".into(),
+                path: std::path::PathBuf::from("a.txt"),
+                is_dir: false,
+                size: 500,
+                mtime: Some(5),
+            },
+            LocalFileEntry {
+                name: "z_dir".into(),
+                path: std::path::PathBuf::from("z_dir"),
+                is_dir: true,
+                size: 0,
+                mtime: Some(1),
+            },
+        ];
+        let cols = SftpColumnsConfig {
+            sort_field: SftpSortField::Size,
+            sort_ascending: false,
+            ..Default::default()
+        };
+        sort_local_entries(&mut list, &cols);
+        assert_eq!(list[0].name, "z_dir");
+        assert_eq!(list[1].name, "a.txt");
+        assert_eq!(list[2].name, "b.txt");
     }
 }
 // === END: [2026-12-18] Двухпанельный файловый менеджер Far/TC (Локально <-> SFTP) ===

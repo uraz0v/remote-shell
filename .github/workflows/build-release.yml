@@ -136,7 +136,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y perl make cmake
           cargo install cargo-ndk
-      - run: chmod +x scripts/build_android.sh && ./scripts/build_android.sh
+      - name: Build Android APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+        run: chmod +x scripts/build_android.sh && ./scripts/build_android.sh
       - run: |
           mkdir -p target/dist
           cp target/android/Remote-Shell-arm64.apk target/dist/Remote-Shell-android-arm64.apk
