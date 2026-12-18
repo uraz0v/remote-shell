@@ -2,9 +2,9 @@
 [package]
 # === START: [2026-12-09] Актуализация метаданных пакета remote-shell ===
 name = "remote-shell"
-# === START: [2026-12-18] Обновление версии до 0.2.9 ===
-version = "0.2.9"
-# === END: [2026-12-18] Обновление версии до 0.2.9 ===
+# === START: [2026-12-18] Обновление версии до 0.2.10 ===
+version = "0.2.10"
+# === END: [2026-12-18] Обновление версии до 0.2.10 ===
 edition = "2021"
 authors = ["uraz0v"]
 repository = "https://github.com/uraz0v/remote-shell"
