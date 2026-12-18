@@ -273,6 +273,27 @@ impl SshApp {
                                     ui.end_row();
                                 }
 // === END: [2026-12-01] Переключатель системного статус-бара Android в настройках ===
+// === START: [2026-12-18] Настройки панели доп. клавиш Android ===
+                                #[cfg(target_os = "android")]
+                                {
+                                    ui.label("Доп. клавиши (Android):");
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .checkbox(
+                                                &mut self.profile_store.android_always_show_extra_keys,
+                                                "Всегда показывать панель",
+                                            )
+                                            .changed()
+                                        {
+                                            save_now = true;
+                                        }
+                                        if ui.button("⌨ Настроить…").clicked() {
+                                            self.show_extra_keys_customizer = true;
+                                        }
+                                    });
+                                    ui.end_row();
+                                }
+// === END: [2026-12-18] Настройки панели доп. клавиш Android ===
                                 ui.label("Масштаб интерфейса:");
                                 ui.horizontal(|ui| {
                                     if ui
@@ -1783,7 +1804,10 @@ impl SshApp {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.set_min_width(430.0);
+// === START: [2026-12-18] Адаптивная ширина редактора профиля для узких экранов ===
+                let editor_w = (ctx.content_rect().width() - 24.0).clamp(260.0, 440.0);
+                ui.set_width(editor_w);
+// === END: [2026-12-18] Адаптивная ширина редактора профиля для узких экранов ===
                 egui::Grid::new("prof_edit_grid")
                     .num_columns(2)
                     .spacing([8.0, 6.0])
@@ -2159,7 +2183,7 @@ impl SshApp {
                 egui::Window::new("📂 Выбор файла SSH-ключа")
                     .collapsible(false)
                     .resizable(true)
-                    .default_width(520.0)
+                    .default_width((ctx.content_rect().width() - 24.0).clamp(260.0, 520.0))
                     .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                     .open(&mut open)
                     .show(ctx, |ui| {
@@ -2237,7 +2261,7 @@ impl SshApp {
                 egui::Window::new("📋 Импорт приватного SSH-ключа")
                     .collapsible(false)
                     .resizable(true)
-                    .default_width(540.0)
+                    .default_width((ctx.content_rect().width() - 24.0).clamp(260.0, 540.0))
                     .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                     .open(&mut open)
                     .show(ctx, |ui| {

@@ -218,6 +218,18 @@ public class MainActivity extends NativeActivity {
             }
             return super.sendKeyEvent(event);
         }
+
+        // === START: [2026-12-18] Явный возврат пустого текста вокруг курсора для снижения задержки IME ===
+        @Override
+        public CharSequence getTextBeforeCursor(int n, int flags) {
+            return "";
+        }
+
+        @Override
+        public CharSequence getTextAfterCursor(int n, int flags) {
+            return "";
+        }
+        // === END: [2026-12-18] Явный возврат пустого текста вокруг курсора для снижения задержки IME ===
     }
 
     private class ImeBridgeView extends View {
@@ -242,6 +254,7 @@ public class MainActivity extends NativeActivity {
                     | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
             outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI
                     | EditorInfo.IME_FLAG_NO_FULLSCREEN
+                    | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
                     | EditorInfo.IME_ACTION_NONE;
             return new TerminalInputConnection(this);
         }
@@ -430,6 +443,7 @@ public class MainActivity extends NativeActivity {
             InputDevice dev = InputDevice.getDevice(id);
             if (dev != null
                     && !dev.isVirtual()
+                    && (Build.VERSION.SDK_INT < 29 || dev.isExternal())
                     && (dev.getSources() & InputDevice.SOURCE_KEYBOARD) == InputDevice.SOURCE_KEYBOARD
                     && dev.getKeyboardType() == InputDevice.KEYBOARD_TYPE_ALPHABETIC) {
                 return true;
@@ -769,6 +783,49 @@ public class MainActivity extends NativeActivity {
             }
         });
     }
+
+    // === START: [2026-12-18] Явное открытие и скрытие экранной клавиатуры ===
+    public void showSoftKeyboard() {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (isHardwareKeyboardAttached() && !forceSoftKeyboard) {
+                        return;
+                    }
+                    if (!isImeVisible()) {
+                        showSoftKeyboardNow();
+                    }
+                } catch (Exception e) {
+                    Log.e(TAG, "showSoftKeyboard failed", e);
+                }
+            }
+        });
+    }
+
+    public void hideSoftKeyboard() {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    final InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+                    if (imm == null || imeBridgeView == null) {
+                        return;
+                    }
+                    if (isImeVisible()) {
+                        forceSoftKeyboard = false;
+                        imm.hideSoftInputFromWindow(imeBridgeView.getWindowToken(), 0);
+                        softKeyboardShown = false;
+                        notifyImeState(0, false);
+                        refreshImeStateDelayed();
+                    }
+                } catch (Exception e) {
+                    Log.e(TAG, "hideSoftKeyboard failed", e);
+                }
+            }
+        });
+    }
+    // === END: [2026-12-18] Явное открытие и скрытие экранной клавиатуры ===
     // === END: [2026-12-04] Надёжное переключение экранной клавиатуры, проверка KeyMapper и высоты IME ===
 
     private void ensureNotificationChannel() {

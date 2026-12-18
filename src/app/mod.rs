@@ -1,5 +1,8 @@
 // === START: [2026-11-30] Модульная структура SshApp (выделение подмодулей, кеш UI/SFTP и debounce сохранения) ===
 mod hotkeys;
+// === START: [2026-12-18] Подключение модуля панели доп. клавиш Android ===
+mod extra_keys;
+// === END: [2026-12-18] Подключение модуля панели доп. клавиш Android ===
 mod quick_connect;
 mod rdp_pane;
 mod settings;
@@ -248,10 +251,24 @@ pub struct SshApp {
     // === END: [2026-12-15] Разделение статуса обновления от синхронизации и флаг быстрого рестарта ===
     // === END: [2026-12-09] Поля авто-синхронизации, GitHub Gist и проверки релизов ===
 // === END: [2026-12-08] Состояние автодополнения команд и синхронизации в SshApp ===
+// === START: [2026-12-18] Отслеживание фокуса текстовых полей для открытия клавиатуры на Android ===
+    #[cfg(target_os = "android")]
+    android_text_edit_was_focused: bool,
+// === END: [2026-12-18] Отслеживание фокуса текстовых полей для открытия клавиатуры на Android ===
+// === START: [2026-12-18] Состояние развёрнутой сетки и кастомайзера доп. клавиш Android ===
+    pub android_extra_keys_expanded: bool,
+    pub show_extra_keys_customizer: bool,
+    pub extra_keys_new_btn_label: String,
+    pub extra_keys_new_btn_text: String,
+// === END: [2026-12-18] Состояние развёрнутой сетки и кастомайзера доп. клавиш Android ===
 }
 
 impl SshApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+// === START: [2026-12-18] Сохранение egui::Context для пробуждения Android UI ===
+        #[cfg(target_os = "android")]
+        crate::set_android_egui_ctx(&cc.egui_ctx);
+// === END: [2026-12-18] Сохранение egui::Context для пробуждения Android UI ===
         crate::sync::cleanup_old_update_artifacts();
         let store = ProfileStore::load();
         set_global_scrollback(store.scrollback_lines);
@@ -386,6 +403,16 @@ impl SshApp {
             update_status: None,
             update_rx: None,
             restarting_immediately: false,
+// === START: [2026-12-18] Инициализация флага фокуса текстового поля для Android ===
+            #[cfg(target_os = "android")]
+            android_text_edit_was_focused: false,
+// === END: [2026-12-18] Инициализация флага фокуса текстового поля для Android ===
+// === START: [2026-12-18] Инициализация состояния кастомайзера доп. клавиш Android ===
+            android_extra_keys_expanded: false,
+            show_extra_keys_customizer: false,
+            extra_keys_new_btn_label: String::new(),
+            extra_keys_new_btn_text: String::new(),
+// === END: [2026-12-18] Инициализация состояния кастомайзера доп. клавиш Android ===
         };
 
         let tabs_store = SavedTabsStore::load_with_legacy(&mut app.profile_store);
@@ -1563,7 +1590,8 @@ impl eframe::App for SshApp {
             || (cfg!(not(target_os = "android")) && self.key_picker_target.is_some())
             || self.key_paste_target.is_some()
             || self.sync_merge_plan.is_some()
-            || self.sync_show_backups_modal;
+            || self.sync_show_backups_modal
+            || self.show_extra_keys_customizer;
 
 // === START: [2026-12-15] Удержание фокуса терминала/RDP при нажатии ↑/Tab и отказ от egui_wants_keyboard_input для кнопок ===
         let wants_kb_elsewhere = ctx.text_edit_focused()
@@ -1613,6 +1641,9 @@ impl eframe::App for SshApp {
         if self.show_settings_modal {
             self.render_settings_modal(ctx);
         }
+// === START: [2026-12-18] Рендер модалки кастомайзера доп. клавиш Android ===
+        extra_keys::render_extra_keys_customizer_modal(self, ctx);
+// === END: [2026-12-18] Рендер модалки кастомайзера доп. клавиш Android ===
         if self.editing_profile.is_some() {
             self.render_profile_editor_modal(ctx);
         }
@@ -1849,6 +1880,9 @@ impl eframe::App for SshApp {
                 let mut toggle_notify_idx: Option<usize> = None;
                 let mut pending_input: Vec<u8> = Vec::new();
                 let mut pending_paste: Option<String> = None;
+// === START: [2026-12-18] Запрос открытия экранной клавиатуры при тапе по терминалу ===
+                let mut request_soft_kb = false;
+// === END: [2026-12-18] Запрос открытия экранной клавиатуры при тапе по терминалу ===
 
                 let total_panes = tab.panes.len();
                 let mut ctx_bundle = PaneRenderCtx {
@@ -1858,6 +1892,7 @@ impl eframe::App for SshApp {
                     modal_open,
                     wants_kb_elsewhere,
                     suppress_input,
+                    request_soft_kb: &mut request_soft_kb,
                     highlight_settings: &self.profile_store.highlight_settings,
 // === START: [2026-11-30] Передача timestamp_mode в PaneRenderCtx ===
                     timestamp_mode: self.profile_store.timestamp_mode,
@@ -1911,6 +1946,20 @@ impl eframe::App for SshApp {
                     "split_root",
                     &mut ctx_bundle,
                 );
+
+// === START: [2026-12-18] Открытие экранной клавиатуры при тапе по терминалу или фокусе поля ввода ===
+                #[cfg(target_os = "android")]
+                {
+                    let text_focused = ctx.text_edit_focused()
+                        && ctx.memory(|m| m.focused()) != Some(term_id);
+                    if request_soft_kb || (text_focused && !self.android_text_edit_was_focused) {
+                        crate::android_show_soft_keyboard();
+                    }
+                    self.android_text_edit_was_focused = text_focused;
+                }
+                #[cfg(not(target_os = "android"))]
+                let _ = request_soft_kb;
+// === END: [2026-12-18] Открытие экранной клавиатуры при тапе по терминалу или фокусе поля ввода ===
 
                 if !pending_input.is_empty() {
                     tab.send_input_targets(&pending_input);

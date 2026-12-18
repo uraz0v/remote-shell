@@ -33,6 +33,9 @@ pub(super) struct PaneRenderCtx<'a> {
     pub modal_open: bool,
     pub wants_kb_elsewhere: bool,
     pub suppress_input: bool,
+// === START: [2026-12-18] Запрос открытия экранной клавиатуры при тапе по терминалу ===
+    pub request_soft_kb: &'a mut bool,
+// === END: [2026-12-18] Запрос открытия экранной клавиатуры при тапе по терминалу ===
     pub highlight_settings: &'a HighlightSettings,
 // === START: [2026-11-30] Поле timestamp_mode в PaneRenderCtx ===
     pub timestamp_mode: TimestampMode,
@@ -457,6 +460,9 @@ fn render_single_pane(
     if !rcx.modal_open && (response.clicked() || response.drag_started()) {
         *rcx.focus_pane = Some(pane_idx);
         rcx.ctx.memory_mut(|m| super::lock_terminal_focus(m, rcx.term_id));
+        if response.clicked() {
+            *rcx.request_soft_kb = true;
+        }
     }
 // === END: [2026-12-15] Сохранение focus_lock_filter при клике по терминалу ===
 

@@ -581,6 +581,125 @@ impl WindowsLocalShell {
 }
 // === END: [2026-12-13] Выбор локальной оболочки для Windows (PowerShell / cmd / pwsh) ===
 
+// === START: [2026-12-18] Модель настраиваемых групп доп. клавиш Android (Termius-style) ===
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExtraKeyAction {
+    ModifierCtrl,
+    ModifierAlt,
+    ModifierShift,
+    ModifierSuper,
+    VirtualKey(String),
+    SendSequence(String),
+    SpecialAction(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtraKeyButton {
+    pub label: String,
+    pub action: ExtraKeyAction,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtraKeyGroup {
+    pub id: String,
+    pub buttons: Vec<ExtraKeyButton>,
+}
+
+pub fn default_extra_key_groups() -> Vec<ExtraKeyGroup> {
+    let vk = |label: &str, key: &str| ExtraKeyButton {
+        label: label.to_string(),
+        action: ExtraKeyAction::VirtualKey(key.to_string()),
+    };
+    let seq = |label: &str, s: &str| ExtraKeyButton {
+        label: label.to_string(),
+        action: ExtraKeyAction::SendSequence(s.to_string()),
+    };
+    let sp = |label: &str, act: &str| ExtraKeyButton {
+        label: label.to_string(),
+        action: ExtraKeyAction::SpecialAction(act.to_string()),
+    };
+    vec![
+        ExtraKeyGroup {
+            id: "g_ctrl_esc_ud".to_string(),
+            buttons: vec![
+                ExtraKeyButton { label: "ctrl".to_string(), action: ExtraKeyAction::ModifierCtrl },
+                vk("esc", "Escape"),
+                vk("↑", "ArrowUp"),
+                vk("↓", "ArrowDown"),
+            ],
+        },
+        ExtraKeyGroup {
+            id: "g_actions".to_string(),
+            buttons: vec![
+                sp("✨", "autocomplete"),
+                sp("📋", "paste"),
+                sp("📁", "sftp"),
+                sp("🔌", "quick_connect"),
+            ],
+        },
+        ExtraKeyGroup {
+            id: "g_mods".to_string(),
+            buttons: vec![
+                seq("shift+tab", "\x1b[Z"),
+                vk("tab", "Tab"),
+                ExtraKeyButton { label: "alt".to_string(), action: ExtraKeyAction::ModifierAlt },
+                ExtraKeyButton { label: "⌘".to_string(), action: ExtraKeyAction::ModifierSuper },
+            ],
+        },
+        ExtraKeyGroup {
+            id: "g_tmux_split".to_string(),
+            buttons: vec![
+                seq("ctrl+B, %", "\x02%"),
+                seq("ctrl+B, \"", "\x02\""),
+            ],
+        },
+        ExtraKeyGroup {
+            id: "g_tmux_nav".to_string(),
+            buttons: vec![
+                seq("ctrl+B, O", "\x02o"),
+                seq("ctrl+B, X", "\x02x"),
+            ],
+        },
+        ExtraKeyGroup {
+            id: "g_arrows".to_string(),
+            buttons: vec![
+                vk("←", "ArrowLeft"),
+                vk("↑", "ArrowUp"),
+                vk("↓", "ArrowDown"),
+                vk("→", "ArrowRight"),
+            ],
+        },
+        ExtraKeyGroup {
+            id: "g_nav".to_string(),
+            buttons: vec![
+                vk("home", "Home"),
+                vk("pgUp", "PageUp"),
+                vk("pgDn", "PageDown"),
+                vk("end", "End"),
+            ],
+        },
+        ExtraKeyGroup {
+            id: "g_symbols_1".to_string(),
+            buttons: vec![
+                seq("/", "/"),
+                seq("|", "|"),
+                seq("-", "-"),
+                seq("~", "~"),
+            ],
+        },
+        ExtraKeyGroup {
+            id: "g_symbols_2".to_string(),
+            buttons: vec![
+                seq(":", ":"),
+                seq(";", ";"),
+                seq("$", "$"),
+                seq("*", "*"),
+            ],
+        },
+    ]
+}
+// === END: [2026-12-18] Модель настраиваемых групп доп. клавиш Android (Termius-style) ===
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfileStore {
     pub profiles: Vec<Profile>,
@@ -662,6 +781,12 @@ pub struct ProfileStore {
     #[serde(default, skip_serializing)]
     pub saved_active_tab: usize,
 // === END: [2026-12-04] Вынос сохранённых вкладок в saved_tabs.json (обратная совместимость с profiles.json) ===
+// === START: [2026-12-18] Настройки панели доп. клавиш Android ===
+    #[serde(default = "default_extra_key_groups")]
+    pub extra_key_groups: Vec<ExtraKeyGroup>,
+    #[serde(default)]
+    pub android_always_show_extra_keys: bool,
+// === END: [2026-12-18] Настройки панели доп. клавиш Android ===
 }
 
 // === START: [2026-11-27] Подробные настройки семантической подсветки (HighlightSettings) ===
@@ -1004,6 +1129,8 @@ impl Default for ProfileStore {
             highlight_settings: HighlightSettings::default(),
             hotkeys: HotkeySettings::default(),
             scrollback_lines: default_scrollback_lines(),
+            extra_key_groups: default_extra_key_groups(),
+            android_always_show_extra_keys: false,
 // === START: [2026-11-30] Значение по умолчанию timestamp_mode в ProfileStore ===
             timestamp_mode: TimestampMode::default(),
 // === END: [2026-11-30] Значение по умолчанию timestamp_mode в ProfileStore ===
@@ -1060,6 +1187,11 @@ impl ProfileStore {
                 if store.ui_font_size < 10.0 || store.ui_font_size > 28.0 {
                     store.ui_font_size = default_ui_font_size();
                 }
+// === START: [2026-12-18] Заполнение групп доп. клавиш по умолчанию при пустом списке ===
+                if store.extra_key_groups.is_empty() {
+                    store.extra_key_groups = default_extra_key_groups();
+                }
+// === END: [2026-12-18] Заполнение групп доп. клавиш по умолчанию при пустом списке ===
                 if store.notify_output_lines > 10 {
                     store.notify_output_lines = default_notify_output_lines();
                 }
@@ -1109,6 +1241,8 @@ impl ProfileStore {
             highlight_settings: HighlightSettings::default(),
             hotkeys: HotkeySettings::default(),
             scrollback_lines: default_scrollback_lines(),
+            extra_key_groups: default_extra_key_groups(),
+            android_always_show_extra_keys: false,
 // === START: [2026-11-30] Значение по умолчанию timestamp_mode в ProfileStore ===
             timestamp_mode: TimestampMode::default(),
 // === END: [2026-11-30] Значение по умолчанию timestamp_mode в ProfileStore ===
@@ -1650,3 +1784,19 @@ mod tests {
 }
 // === END: [2026-11-27] Зашифрованное локальное хранилище паролей (vault.dat, AES-256-GCM) ===
 // === END: [2026-11-27] Модуль профилей: сохранение состояния окна, дефолтный логин и CRUD профилей ===
+
+// === START: [2026-12-18] Тесты групп доп. клавиш Android ===
+#[cfg(test)]
+mod extra_keys_tests {
+    use super::*;
+
+    #[test]
+    fn extra_key_groups_roundtrip_and_defaults() {
+        let groups = default_extra_key_groups();
+        assert!(!groups.is_empty());
+        let json = serde_json::to_string(&groups).unwrap();
+        let parsed: Vec<ExtraKeyGroup> = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, groups);
+    }
+}
+// === END: [2026-12-18] Тесты групп доп. клавиш Android ===

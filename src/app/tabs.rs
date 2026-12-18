@@ -386,8 +386,9 @@ impl SshApp {
                     .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(32, 36, 46))),
             )
             .show(ui, |ui| {
+// === START: [2026-12-18] Адаптивная верхняя панель для узких портретных экранов ===
+                let compact_bar = ui.available_width() < 620.0;
                 ui.horizontal(|ui| {
-// === START: [2026-11-27] Плавное перетаскивание вкладок мышью по центрам прямоугольников ===
                     let mut tab_to_close: Option<usize> = None;
                     let mut tab_to_reconnect: Option<usize> = None;
                     let mut swap_tabs: Option<(usize, usize)> = None;
@@ -396,7 +397,8 @@ impl SshApp {
                     let mut tab_rects: Vec<(usize, Rect)> = Vec::new();
                     let num_tabs = self.tabs.len();
 
-                    for i in 0..num_tabs {
+                    let mut render_tabs = |ui: &mut egui::Ui| {
+                        for i in 0..num_tabs {
                         let is_active = i == self.active_tab_index;
 
                         if self.renaming_tab_index == Some(i) {
@@ -576,6 +578,23 @@ impl SshApp {
                             }
                         }
                     }
+                    };
+
+                    if compact_bar {
+                        let tabs_max_w = (ui.available_width() - 185.0).max(110.0);
+                        egui::ScrollArea::horizontal()
+                            .id_salt("top_tabs_scroll")
+                            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                            .max_width(tabs_max_w)
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    render_tabs(ui);
+                                });
+                            });
+                    } else {
+                        render_tabs(ui);
+                    }
+// === END: [2026-12-18] Адаптивная верхняя панель для узких портретных экранов ===
 
                     // Плавная перестановка по координате курсора относительно центров соседних вкладок
                     if let Some(drag_idx) = self.dragging_tab_index {
@@ -638,6 +657,95 @@ impl SshApp {
 
                     // --- ПРАВАЯ ЧАСТЬ: Все управляющие кнопки в одну строку справа ---
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+// === START: [2026-12-18] Компактная правая панель кнопок для узких портретных экранов ===
+                        if compact_bar {
+                            if ui.button("⚙").on_hover_text("Настройки").clicked() {
+                                self.show_settings_modal = true;
+                            }
+                            #[cfg(target_os = "android")]
+                            if ui
+                                .button("⌨")
+                                .on_hover_text("Показать/скрыть экранную клавиатуру")
+                                .clicked()
+                            {
+                                crate::android_toggle_soft_keyboard();
+                            }
+                            ui.menu_button("⋮", |ui| {
+                                #[cfg(target_os = "android")]
+                                {
+                                    let lang_lbl = if self.android_ru_layout {
+                                        "Язык ввода: RU"
+                                    } else {
+                                        "Язык ввода: EN"
+                                    };
+                                    if ui.button(lang_lbl).clicked() {
+                                        self.android_ru_layout = !self.android_ru_layout;
+                                        ui.close();
+                                    }
+                                    ui.separator();
+                                }
+                                let is_ssh_active = self
+                                    .tabs
+                                    .get_mut(self.active_tab_index)
+                                    .and_then(|t| t.active_session_mut())
+                                    .map(|s| s.is_ssh())
+                                    .unwrap_or(false);
+                                if is_ssh_active && ui.button("📁 Файлы (SFTP)").clicked() {
+                                    if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
+                                        if let Some(sess) = tab.active_session_mut() {
+                                            sess.sftp_open = !sess.sftp_open;
+                                            if sess.sftp_open {
+                                                self.sftp_panel_gen = self.sftp_panel_gen.wrapping_add(1);
+                                                self.sftp_last_sig = (String::new(), 0);
+                                                sess.request_sftp_list("");
+                                            }
+                                        }
+                                    }
+                                    ui.close();
+                                }
+                                if ui.button("◫ Разделить по горизонтали").clicked() {
+                                    self.pending_split = Some(true);
+                                    self.open_quick_connect();
+                                    ui.close();
+                                }
+                                if ui.button("⊟ Разделить по вертикали").clicked() {
+                                    self.pending_split = Some(false);
+                                    self.open_quick_connect();
+                                    ui.close();
+                                }
+                                if ui.button("🔄 Переподключить").clicked() {
+                                    if let Some(t) = self.tabs.get_mut(self.active_tab_index) {
+                                        t.reconnect_all(Some(ctx.clone()));
+                                    }
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui.button("❓ Горячие клавиши").clicked() {
+                                    self.show_settings_modal = true;
+                                    self.settings_tab = super::SettingsTab::Hotkeys;
+                                    ui.close();
+                                }
+                            });
+                            if ui
+                                .button(
+                                    RichText::new("🔌").color(Color32::from_rgb(130, 225, 165)),
+                                )
+                                .on_hover_text("Быстрое подключение")
+                                .clicked()
+                            {
+                                self.pending_split = None;
+                                self.open_quick_connect();
+                            }
+                            if ui
+                                .button("➕")
+                                .on_hover_text("Новая локальная вкладка")
+                                .clicked()
+                            {
+                                self.open_local_tab();
+                            }
+                            return;
+                        }
+// === END: [2026-12-18] Компактная правая панель кнопок для узких портретных экранов ===
                         if ui.button("⚙").on_hover_text("Настройки и профили").clicked() {
                             self.show_settings_modal = true;
                         }
@@ -862,7 +970,7 @@ impl SshApp {
 
 // === START: [2026-12-04] Нижняя панель быстрых клавиш (Extra Keys Bar) для Android ===
     #[cfg(target_os = "android")]
-    fn push_virtual_key(&mut self, key: egui::Key, ctx: &egui::Context) {
+    pub(super) fn push_virtual_key(&mut self, key: egui::Key, ctx: &egui::Context) {
         let mods = egui::Modifiers {
             ctrl: self.vmod_ctrl,
             alt: self.vmod_alt,
@@ -892,7 +1000,7 @@ impl SshApp {
     }
 
     #[cfg(target_os = "android")]
-    fn push_virtual_text(&mut self, s: &str, ctx: &egui::Context) {
+    pub(super) fn push_virtual_text(&mut self, s: &str, ctx: &egui::Context) {
         self.pending_virtual_events
             .push(egui::Event::Text(s.to_string()));
         ctx.request_repaint();
@@ -906,7 +1014,9 @@ impl SshApp {
     ) {
         let ctx = ui.ctx().clone();
         let ime_px = crate::android_ime_bottom_inset_px();
-        let show_extra = crate::android_show_extra_keys();
+        let show_extra = crate::android_show_extra_keys()
+            || self.profile_store.android_always_show_extra_keys
+            || self.android_extra_keys_expanded;
         let ime_pt = (ime_px as f32 / ctx.pixels_per_point()).clamp(0.0, 600.0);
         if !show_extra {
             self.vmod_ctrl = false;
@@ -924,141 +1034,22 @@ impl SshApp {
             return;
         }
 
-        let primary_mod = self.profile_store.hotkeys.primary_modifier;
+// === START: [2026-12-18] Делегирование рендера Extra Keys в модуль extra_keys ===
         egui::Panel::bottom("android_extra_keys_bar")
             .frame(
                 egui::Frame::NONE
                     .fill(palette.ui_bar_bg)
                     .inner_margin(egui::Margin::symmetric(6, 4))
-                    .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(38, 44, 58))),
+                    .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(36, 42, 54))),
             )
             .show(ui, |ui| {
-                if self.android_extra_fn_row {
-                    ui.horizontal_wrapped(|ui| {
-                        let fkeys = [
-                            ("F1", egui::Key::F1),
-                            ("F2", egui::Key::F2),
-                            ("F3", egui::Key::F3),
-                            ("F4", egui::Key::F4),
-                            ("F5", egui::Key::F5),
-                            ("F6", egui::Key::F6),
-                            ("F7", egui::Key::F7),
-                            ("F8", egui::Key::F8),
-                            ("F9", egui::Key::F9),
-                            ("F10", egui::Key::F10),
-                            ("F11", egui::Key::F11),
-                            ("F12", egui::Key::F12),
-                        ];
-                        for (lbl, k) in fkeys {
-                            if ui.button(lbl).clicked() {
-                                self.push_virtual_key(k, &ctx);
-                            }
-                        }
-                    });
-                }
-
-                egui::ScrollArea::horizontal()
-                    .id_salt("android_extra_keys_scroll")
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            if ui.button("Esc").clicked() {
-                                self.push_virtual_key(egui::Key::Escape, &ctx);
-                            }
-                            if ui.button("Tab").clicked() {
-                                self.push_virtual_key(egui::Key::Tab, &ctx);
-                            }
-
-                            if ui.selectable_label(self.vmod_ctrl, "Ctrl").clicked() {
-                                self.vmod_ctrl = !self.vmod_ctrl;
-                            }
-                            match primary_mod {
-                                crate::profile::PrimaryHotkeyModifier::Alt => {
-                                    if ui.selectable_label(self.vmod_alt, "Alt").clicked() {
-                                        self.vmod_alt = !self.vmod_alt;
-                                    }
-                                }
-                                crate::profile::PrimaryHotkeyModifier::Command => {
-                                    if ui.selectable_label(self.vmod_cmd, "⌘").clicked() {
-                                        self.vmod_cmd = !self.vmod_cmd;
-                                    }
-                                    if ui.selectable_label(self.vmod_alt, "Alt").clicked() {
-                                        self.vmod_alt = !self.vmod_alt;
-                                    }
-                                }
-                                crate::profile::PrimaryHotkeyModifier::Ctrl => {
-                                    if ui.selectable_label(self.vmod_alt, "Alt").clicked() {
-                                        self.vmod_alt = !self.vmod_alt;
-                                    }
-                                }
-                            }
-                            if ui.selectable_label(self.vmod_shift, "Shift").clicked() {
-                                self.vmod_shift = !self.vmod_shift;
-                            }
-
-                            if ui.button("<").clicked() {
-                                self.push_virtual_key(egui::Key::ArrowLeft, &ctx);
-                            }
-                            if ui.button("v").clicked() {
-                                self.push_virtual_key(egui::Key::ArrowDown, &ctx);
-                            }
-                            if ui.button("^").clicked() {
-                                self.push_virtual_key(egui::Key::ArrowUp, &ctx);
-                            }
-                            if ui.button(">").clicked() {
-                                self.push_virtual_key(egui::Key::ArrowRight, &ctx);
-                            }
-                            if ui.button("Home").clicked() {
-                                self.push_virtual_key(egui::Key::Home, &ctx);
-                            }
-                            if ui.button("End").clicked() {
-                                self.push_virtual_key(egui::Key::End, &ctx);
-                            }
-                            if ui.button("PgUp").clicked() {
-                                self.push_virtual_key(egui::Key::PageUp, &ctx);
-                            }
-                            if ui.button("PgDn").clicked() {
-                                self.push_virtual_key(egui::Key::PageDown, &ctx);
-                            }
-                            if ui.button("Del").clicked() {
-                                self.push_virtual_key(egui::Key::Delete, &ctx);
-                            }
-
-                            if self.tabs.len() > 1 {
-                                if ui.button("< Вкл").clicked() {
-                                    self.active_tab_index = if self.active_tab_index == 0 {
-                                        self.tabs.len() - 1
-                                    } else {
-                                        self.active_tab_index - 1
-                                    };
-                                    self.clear_selection();
-                                }
-                                if ui.button("Вкл >").clicked() {
-                                    self.active_tab_index =
-                                        (self.active_tab_index + 1) % self.tabs.len();
-                                    self.clear_selection();
-                                }
-                            }
-
-                            for ch in ["/", "-", "|", "~"] {
-                                if ui.button(ch).clicked() {
-                                    self.push_virtual_text(ch, &ctx);
-                                }
-                            }
-
-                            if ui.selectable_label(self.android_extra_fn_row, "Fn").clicked() {
-                                self.android_extra_fn_row = !self.android_extra_fn_row;
-                            }
-                            if ui.button("⌨").clicked() {
-                                crate::android_toggle_soft_keyboard();
-                            }
-                        });
-                    });
-
+                super::extra_keys::render_android_extra_keys_bar(self, &ctx, ui);
                 if ime_pt > 1.0 {
                     ui.add_space(ime_pt);
                 }
             });
     }
+// === END: [2026-12-18] Делегирование рендера Extra Keys в модуль extra_keys ===
 // === END: [2026-12-04] Нижняя панель быстрых клавиш (Extra Keys Bar) для Android ===
 }
 

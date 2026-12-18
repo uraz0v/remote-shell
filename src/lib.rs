@@ -437,12 +437,25 @@ pub fn take_android_layout_change() -> Option<bool> {
 }
 // === END: [2026-12-04] Синхронизация системной раскладки Android (EN/RU) через JNI ===
 
+// === START: [2026-12-18] Пробуждение egui UI на Android через request_repaint ===
+#[cfg(target_os = "android")]
+static ANDROID_EGUI_CTX: std::sync::OnceLock<egui::Context> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "android")]
+pub fn set_android_egui_ctx(ctx: &egui::Context) {
+    let _ = ANDROID_EGUI_CTX.set(ctx.clone());
+}
+
 #[cfg(target_os = "android")]
 fn wake_android_ui() {
+    if let Some(ctx) = ANDROID_EGUI_CTX.get() {
+        ctx.request_repaint();
+    }
     if let Some(app) = ANDROID_APP.get() {
         app.create_waker().wake();
     }
 }
+// === END: [2026-12-18] Пробуждение egui UI на Android через request_repaint ===
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
@@ -595,6 +608,36 @@ pub fn android_toggle_soft_keyboard() {
         Ok(())
     });
 }
+
+// === START: [2026-12-18] Явное открытие и скрытие экранной клавиатуры на Android ===
+#[cfg(target_os = "android")]
+pub fn android_show_soft_keyboard() {
+    use jni::{jni_sig, jni_str};
+    let _ = with_android_activity(|env, activity| {
+        env.call_method(
+            activity,
+            jni_str!("showSoftKeyboard"),
+            jni_sig!(() -> ()),
+            &[],
+        )?;
+        Ok(())
+    });
+}
+
+#[cfg(target_os = "android")]
+pub fn android_hide_soft_keyboard() {
+    use jni::{jni_sig, jni_str};
+    let _ = with_android_activity(|env, activity| {
+        env.call_method(
+            activity,
+            jni_str!("hideSoftKeyboard"),
+            jni_sig!(() -> ()),
+            &[],
+        )?;
+        Ok(())
+    });
+}
+// === END: [2026-12-18] Явное открытие и скрытие экранной клавиатуры на Android ===
 
 // === START: [2026-12-04] Получение высоты экранной клавиатуры Android (IME bottom inset) и флага Extra Keys ===
 #[cfg(target_os = "android")]

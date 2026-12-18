@@ -159,9 +159,15 @@ impl SshApp {
 // === END: [2026-12-01] Динамический заголовок окна Quick Connect с текущим модификатором ===
             .collapsible(false)
             .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::new(0.0, -80.0))
+// === START: [2026-12-18] Адаптивная ширина и позиция Quick Connect для узких портретных экранов ===
+            .anchor(
+                egui::Align2::CENTER_TOP,
+                Vec2::new(0.0, self.top_bar_bottom_y.max(36.0) + 12.0),
+            )
             .show(ctx, |ui| {
-                ui.set_min_width(420.0);
+                let win_w = (ctx.content_rect().width() - 24.0).clamp(260.0, 460.0);
+                ui.set_width(win_w);
+// === END: [2026-12-18] Адаптивная ширина и позиция Quick Connect для узких портретных экранов ===
                 ui.horizontal(|ui| {
                     ui.label("Протокол:");
                     if ui

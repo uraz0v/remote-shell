@@ -109,6 +109,12 @@ pub struct SyncedAppSettings {
     pub default_ssh_key_mode: DefaultSshKeyMode,
     pub default_ssh_key_name: Option<String>,
     pub default_rdp_credential_id: Option<String>,
+// === START: [2026-12-18] Синхронизация настроек панели доп. клавиш Android ===
+    #[serde(default = "crate::profile::default_extra_key_groups")]
+    pub extra_key_groups: Vec<crate::profile::ExtraKeyGroup>,
+    #[serde(default)]
+    pub android_always_show_extra_keys: bool,
+// === END: [2026-12-18] Синхронизация настроек панели доп. клавиш Android ===
 }
 
 impl Default for SyncedAppSettings {
@@ -146,6 +152,10 @@ impl SyncedAppSettings {
             default_ssh_key_mode: store.default_ssh_key_mode,
             default_ssh_key_name,
             default_rdp_credential_id: store.default_rdp_credential_id.clone(),
+// === START: [2026-12-18] Копирование настроек доп. клавиш в SyncedAppSettings ===
+            extra_key_groups: store.extra_key_groups.clone(),
+            android_always_show_extra_keys: store.android_always_show_extra_keys,
+// === END: [2026-12-18] Копирование настроек доп. клавиш в SyncedAppSettings ===
         }
     }
 }
