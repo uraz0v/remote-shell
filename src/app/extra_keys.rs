@@ -106,7 +106,7 @@ fn trigger_extra_key(app: &mut SshApp, ctx: &egui::Context, action: &ExtraKeyAct
                             if sess.sftp_open {
                                 app.sftp_panel_gen = app.sftp_panel_gen.wrapping_add(1);
                                 app.sftp_last_sig = (String::new(), 0);
-                                sess.request_sftp_list("");
+                                sess.open_sftp_at_terminal_cwd();
                             }
                         }
                     }

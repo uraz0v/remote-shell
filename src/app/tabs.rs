@@ -720,7 +720,7 @@ impl SshApp {
                                             if sess.sftp_open {
                                                 self.sftp_panel_gen = self.sftp_panel_gen.wrapping_add(1);
                                                 self.sftp_last_sig = (String::new(), 0);
-                                                sess.request_sftp_list("");
+                                                sess.open_sftp_at_terminal_cwd();
                                             }
                                         }
                                     }
@@ -810,7 +810,7 @@ impl SshApp {
                                         if sess.sftp_open {
                                             self.sftp_panel_gen = self.sftp_panel_gen.wrapping_add(1);
                                             self.sftp_last_sig = (String::new(), 0);
-                                            sess.request_sftp_list("");
+                                            sess.open_sftp_at_terminal_cwd();
                                         }
                                     }
                                 }

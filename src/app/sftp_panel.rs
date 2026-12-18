@@ -6,6 +6,9 @@ use eframe::egui::{self, Color32, FontId, Key, RichText, Sense};
 
 impl SshApp {
     pub(super) fn render_sftp_panel(&mut self, ui: &mut egui::Ui) {
+        if self.profile_store.sftp_view_mode == crate::profile::SftpViewMode::DualPane {
+            return;
+        }
         let ctx = ui.ctx();
         let Some(tab) = self.tabs.get_mut(self.active_tab_index) else {
             return;
@@ -94,6 +97,24 @@ impl SshApp {
                     if loading {
                         ui.spinner();
                     }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button("◫ Far")
+                            .on_hover_text("Переключиться в двухпанельный режим (Локально ⇄ Сервер)")
+                            .clicked()
+                        {
+                            self.profile_store.sftp_view_mode =
+                                crate::profile::SftpViewMode::DualPane;
+                            let _ = self.profile_store.save();
+                        }
+                        if ui
+                            .small_button("🎯 CWD")
+                            .on_hover_text("Перейти в текущий каталог терминала")
+                            .clicked()
+                        {
+                            session.open_sftp_at_terminal_cwd();
+                        }
+                    });
                 });
 
                 ui.add_space(4.0);
@@ -471,3 +492,1005 @@ fn file_icon_and_color(entry: &RemoteFileEntry) -> (&'static str, Color32) {
     }
 }
 // === END: [2026-11-30] Модуль боковой SFTP-панели с кешированием ширины (выделен из app.rs) ===
+
+// === START: [2026-12-18] Двухпанельный файловый менеджер Far/TC (Локально <-> SFTP) ===
+#[derive(Debug, Clone)]
+pub struct LocalFileEntry {
+    pub name: String,
+    pub path: std::path::PathBuf,
+    pub is_dir: bool,
+    pub size: u64,
+    pub mtime: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub enum SftpModalAction {
+    Mkdir {
+        remote: bool,
+        name: String,
+    },
+    Rename {
+        remote: bool,
+        old_name: String,
+        new_name: String,
+    },
+    ConfirmDelete {
+        remote: bool,
+        items: Vec<(String, bool)>,
+    },
+}
+
+#[derive(Default)]
+pub struct LocalSftpPaneState {
+    pub initialized: bool,
+    pub cwd: std::path::PathBuf,
+    pub path_input: String,
+    pub entries: Vec<LocalFileEntry>,
+    pub selected: std::collections::HashSet<String>,
+    pub cursor_idx: usize,
+    pub filter: String,
+    pub status: Option<String>,
+    pub last_seen_remote_seq: u64,
+    pub active_is_remote: bool,
+    pub remote_cursor_idx: usize,
+    pub remote_path_input: String,
+    pub last_synced_remote_cwd: String,
+    pub mobile_show_remote: bool,
+    pub modal: Option<SftpModalAction>,
+}
+
+pub fn resolve_initial_local_dir(saved: &str) -> std::path::PathBuf {
+    let trimmed = saved.trim();
+    if !trimmed.is_empty() {
+        let p = std::path::PathBuf::from(trimmed);
+        if p.is_dir() {
+            return p;
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        let p = std::path::PathBuf::from(home);
+        if p.is_dir() {
+            return p;
+        }
+    }
+    #[cfg(target_os = "android")]
+    {
+        let p = crate::profile::app_data_dir();
+        if p.is_dir() {
+            return p;
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"))
+}
+
+pub fn read_local_dir_entries(dir: &std::path::Path) -> Result<Vec<LocalFileEntry>, String> {
+    let rd = std::fs::read_dir(dir).map_err(|e| format!("Ошибка чтения {}: {e}", dir.display()))?;
+    let mut out = Vec::new();
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        let meta = entry.metadata().ok();
+        let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or_else(|| path.is_dir());
+        let size = if is_dir {
+            0
+        } else {
+            meta.as_ref().map(|m| m.len()).unwrap_or(0)
+        };
+        let mtime = meta
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64);
+        out.push(LocalFileEntry {
+            name,
+            path,
+            is_dir,
+            size,
+            mtime,
+        });
+    }
+    out.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    Ok(out)
+}
+
+impl LocalSftpPaneState {
+    pub fn ensure_initialized(&mut self, saved_dir: &str) {
+        if self.initialized {
+            return;
+        }
+        self.cwd = resolve_initial_local_dir(saved_dir);
+        self.path_input = self.cwd.to_string_lossy().to_string();
+        self.active_is_remote = true;
+        self.mobile_show_remote = true;
+        self.refresh();
+        self.initialized = true;
+    }
+
+    pub fn refresh(&mut self) {
+        match read_local_dir_entries(&self.cwd) {
+            Ok(list) => {
+                self.entries = list;
+                self.status = Some(format!("Локально: {} эл.", self.entries.len()));
+            }
+            Err(e) => {
+                self.status = Some(e);
+            }
+        }
+    }
+
+    pub fn navigate_to(&mut self, dir: std::path::PathBuf) -> Option<String> {
+        if !dir.is_dir() {
+            self.status = Some(format!("Каталог не найден: {}", dir.display()));
+            return None;
+        }
+        self.cwd = dir;
+        self.path_input = self.cwd.to_string_lossy().to_string();
+        self.selected.clear();
+        self.cursor_idx = 0;
+        self.refresh();
+        Some(self.path_input.clone())
+    }
+}
+
+impl SshApp {
+    pub(super) fn is_dual_pane_sftp_active(&self) -> bool {
+        if self.profile_store.sftp_view_mode != crate::profile::SftpViewMode::DualPane {
+            return false;
+        }
+        self.tabs
+            .get(self.active_tab_index)
+            .and_then(|t| t.active_session())
+            .map(|s| s.is_ssh() && s.sftp_open)
+            .unwrap_or(false)
+    }
+
+    pub(super) fn render_dual_pane_sftp(
+        &mut self,
+        ui: &mut egui::Ui,
+        palette: &crate::terminal::ThemePalette,
+    ) {
+        self.sftp_local_pane
+            .ensure_initialized(&self.profile_store.last_local_file_dir);
+
+        let Some(tab) = self.tabs.get_mut(self.active_tab_index) else {
+            return;
+        };
+        let Some(session) = tab.active_session_mut() else {
+            return;
+        };
+        if !session.sftp_open {
+            return;
+        }
+
+        let (remote_cwd, remote_files, remote_loading, remote_status, progress, ops_seq) = {
+            let st = session.sftp_state.lock().unwrap();
+            (
+                st.cwd.clone(),
+                std::sync::Arc::clone(&st.files),
+                st.loading,
+                st.status.clone(),
+                st.progress.clone(),
+                st.completed_ops_seq,
+            )
+        };
+
+        if ops_seq != self.sftp_local_pane.last_seen_remote_seq {
+            self.sftp_local_pane.last_seen_remote_seq = ops_seq;
+            self.sftp_local_pane.refresh();
+        }
+        if remote_cwd != self.sftp_local_pane.last_synced_remote_cwd {
+            self.sftp_local_pane.last_synced_remote_cwd = remote_cwd.clone();
+            self.sftp_local_pane.remote_path_input = remote_cwd.clone();
+            self.sftp_local_pane.remote_cursor_idx = 0;
+        }
+
+        let mut local_nav_to: Option<std::path::PathBuf> = None;
+        let mut remote_nav_to: Option<String> = None;
+        let mut do_sync_cwd = false;
+        let mut do_close = false;
+        let mut do_switch_drawer = false;
+        let mut do_copy_f5 = false;
+        let mut do_rename_f6 = false;
+        let mut do_mkdir_f7 = false;
+        let mut do_delete_f8 = false;
+
+        // Верхняя шапка двухпанельного менеджера
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("📂 Файловый менеджер (Локально ⇄ SFTP)")
+                    .strong()
+                    .color(Color32::from_rgb(96, 165, 250)),
+            );
+            if remote_loading {
+                ui.spinner();
+            }
+            if let Some(st_msg) = &remote_status {
+                ui.label(
+                    RichText::new(st_msg)
+                        .small()
+                        .color(Color32::from_rgb(250, 204, 21)),
+                );
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("× Закрыть (Esc)").clicked() {
+                    do_close = true;
+                }
+                if ui
+                    .button("⇥ Боковая панель")
+                    .on_hover_text("Переключиться в компактную боковую панель")
+                    .clicked()
+                {
+                    do_switch_drawer = true;
+                }
+                if ui
+                    .button("🎯 В каталог терминала")
+                    .on_hover_text("Синхронизировать правую панель с CWD терминала")
+                    .clicked()
+                {
+                    do_sync_cwd = true;
+                }
+            });
+        });
+
+        if progress.active {
+            let frac = if progress.total_bytes > 0 {
+                (progress.done_bytes as f32 / progress.total_bytes as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let text = format!(
+                "{}  {:.1}%  ({} / {})  {:.2} MB/s",
+                progress.label,
+                frac * 100.0,
+                format_size(progress.done_bytes),
+                format_size(progress.total_bytes),
+                progress.speed_mb_s
+            );
+            ui.add(egui::ProgressBar::new(frac).text(text).animate(true));
+        }
+
+        ui.separator();
+
+        // Отфильтрованные списки для навигации и отображения
+        let local_q = self.sftp_local_pane.filter.trim().to_lowercase();
+        let local_visible: Vec<LocalFileEntry> = self
+            .sftp_local_pane
+            .entries
+            .iter()
+            .filter(|e| local_q.is_empty() || e.name.to_lowercase().contains(&local_q))
+            .cloned()
+            .collect();
+
+        let remote_q = self.sftp_filter.trim().to_lowercase();
+        let remote_visible: Vec<RemoteFileEntry> = remote_files
+            .iter()
+            .filter(|e| {
+                e.name != "."
+                    && e.name != ".."
+                    && (remote_q.is_empty() || e.name.to_lowercase().contains(&remote_q))
+            })
+            .cloned()
+            .collect();
+
+        // Обработка горячих клавиш Far/TC (когда нет модалки и фокус не в текстовом поле)
+        let text_focused = ui.ctx().text_edit_focused();
+        if self.sftp_local_pane.modal.is_none() && !text_focused {
+            ui.input(|i| {
+                if i.key_pressed(Key::Tab) {
+                    self.sftp_local_pane.active_is_remote = !self.sftp_local_pane.active_is_remote;
+                    self.sftp_local_pane.mobile_show_remote =
+                        self.sftp_local_pane.active_is_remote;
+                }
+                if i.key_pressed(Key::Escape) || i.key_pressed(Key::F10) {
+                    do_close = true;
+                }
+                if i.key_pressed(Key::F5) {
+                    do_copy_f5 = true;
+                }
+                if i.key_pressed(Key::F6) {
+                    do_rename_f6 = true;
+                }
+                if i.key_pressed(Key::F7) {
+                    do_mkdir_f7 = true;
+                }
+                if i.key_pressed(Key::F8) || i.key_pressed(Key::Delete) {
+                    do_delete_f8 = true;
+                }
+                let is_rem = self.sftp_local_pane.active_is_remote;
+                let total = if is_rem {
+                    remote_visible.len() + 1
+                } else {
+                    local_visible.len() + 1
+                };
+                if total > 0 {
+                    let cur = if is_rem {
+                        &mut self.sftp_local_pane.remote_cursor_idx
+                    } else {
+                        &mut self.sftp_local_pane.cursor_idx
+                    };
+                    if *cur >= total {
+                        *cur = total - 1;
+                    }
+                    if i.key_pressed(Key::ArrowDown) {
+                        *cur = (*cur + 1).min(total - 1);
+                    }
+                    if i.key_pressed(Key::ArrowUp) {
+                        *cur = cur.saturating_sub(1);
+                    }
+                    if i.key_pressed(Key::Space) || i.key_pressed(Key::Insert) {
+                        let idx = *cur;
+                        if idx > 0 {
+                            if is_rem {
+                                if let Some(entry) = remote_visible.get(idx - 1) {
+                                    if !self.sftp_selected.remove(&entry.name) {
+                                        self.sftp_selected.insert(entry.name.clone());
+                                    }
+                                }
+                            } else if let Some(entry) = local_visible.get(idx - 1) {
+                                if !self.sftp_local_pane.selected.remove(&entry.name) {
+                                    self.sftp_local_pane.selected.insert(entry.name.clone());
+                                }
+                            }
+                        }
+                        if idx + 1 < total {
+                            *cur = idx + 1;
+                        }
+                    }
+                    if i.key_pressed(Key::Backspace) {
+                        if is_rem {
+                            let parent = std::path::Path::new(&remote_cwd)
+                                .parent()
+                                .map(|p| p.to_string_lossy().to_string())
+                                .unwrap_or_else(|| "/".to_string());
+                            remote_nav_to = Some(parent);
+                        } else if let Some(parent) = self.sftp_local_pane.cwd.parent() {
+                            local_nav_to = Some(parent.to_path_buf());
+                        }
+                    }
+                    if i.key_pressed(Key::Enter) {
+                        let idx = *cur;
+                        if idx == 0 {
+                            if is_rem {
+                                let parent = std::path::Path::new(&remote_cwd)
+                                    .parent()
+                                    .map(|p| p.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| "/".to_string());
+                                remote_nav_to = Some(parent);
+                            } else if let Some(parent) = self.sftp_local_pane.cwd.parent() {
+                                local_nav_to = Some(parent.to_path_buf());
+                            }
+                        } else if is_rem {
+                            if let Some(entry) = remote_visible.get(idx - 1) {
+                                if entry.is_dir {
+                                    remote_nav_to = Some(join_remote_path(&remote_cwd, &entry.name));
+                                }
+                            }
+                        } else if let Some(entry) = local_visible.get(idx - 1) {
+                            if entry.is_dir {
+                                local_nav_to = Some(entry.path.clone());
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        let compact = ui.available_width() < 620.0;
+        let pane_h = (ui.available_height() - 44.0).max(160.0);
+
+        if compact {
+            ui.horizontal(|ui| {
+                if ui
+                    .selectable_label(
+                        !self.sftp_local_pane.mobile_show_remote,
+                        "📱 Локально",
+                    )
+                    .clicked()
+                {
+                    self.sftp_local_pane.mobile_show_remote = false;
+                    self.sftp_local_pane.active_is_remote = false;
+                }
+                if ui
+                    .selectable_label(self.sftp_local_pane.mobile_show_remote, "🌐 Сервер")
+                    .clicked()
+                {
+                    self.sftp_local_pane.mobile_show_remote = true;
+                    self.sftp_local_pane.active_is_remote = true;
+                }
+            });
+        }
+
+        let render_local = |ui: &mut egui::Ui,
+                            pane: &mut LocalSftpPaneState,
+                            local_nav_to: &mut Option<std::path::PathBuf>| {
+            let active = !pane.active_is_remote;
+            let border = if active {
+                Color32::from_rgb(59, 130, 246)
+            } else {
+                Color32::from_rgb(42, 48, 62)
+            };
+            egui::Frame::NONE
+                .fill(palette.bg)
+                .stroke(egui::Stroke::new(1.5, border))
+                .corner_radius(6.0)
+                .inner_margin(egui::Margin::same(6))
+                .show(ui, |ui| {
+                    ui.set_min_height(pane_h - 12.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("💻 Локально")
+                                .strong()
+                                .color(Color32::from_rgb(130, 225, 165)),
+                        );
+                        if ui.small_button("⬆ ..").clicked() {
+                            pane.active_is_remote = false;
+                            if let Some(p) = pane.cwd.parent() {
+                                *local_nav_to = Some(p.to_path_buf());
+                            }
+                        }
+                        if ui.small_button("🔄").clicked() {
+                            pane.active_is_remote = false;
+                            pane.refresh();
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        let ed = ui.add(
+                            egui::TextEdit::singleline(&mut pane.path_input)
+                                .desired_width(ui.available_width() - 40.0),
+                        );
+                        if ed.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            *local_nav_to = Some(std::path::PathBuf::from(pane.path_input.trim()));
+                        }
+                        if ui.small_button("Перейти").clicked() {
+                            *local_nav_to = Some(std::path::PathBuf::from(pane.path_input.trim()));
+                        }
+                    });
+                    ui.add(
+                        egui::TextEdit::singleline(&mut pane.filter)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("🔍 Фильтр локально…"),
+                    );
+                    ui.separator();
+                    let list_h = (pane_h - 110.0).max(90.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("dual_sftp_local_scroll")
+                        .max_height(list_h)
+                        .show(ui, |ui| {
+                            let is_cur_up = active && pane.cursor_idx == 0;
+                            if ui.selectable_label(is_cur_up, "📁 ..").double_clicked() {
+                                pane.active_is_remote = false;
+                                if let Some(p) = pane.cwd.parent() {
+                                    *local_nav_to = Some(p.to_path_buf());
+                                }
+                            }
+                            for (idx, entry) in local_visible.iter().enumerate() {
+                                let row_idx = idx + 1;
+                                let is_cur = active && pane.cursor_idx == row_idx;
+                                let mut checked = pane.selected.contains(&entry.name);
+                                ui.horizontal(|ui| {
+                                    if ui.checkbox(&mut checked, "").changed() {
+                                        pane.active_is_remote = false;
+                                        if checked {
+                                            pane.selected.insert(entry.name.clone());
+                                        } else {
+                                            pane.selected.remove(&entry.name);
+                                        }
+                                    }
+                                    let icon = if entry.is_dir { "📁" } else { "📄" };
+                                    let size_str = if entry.is_dir {
+                                        "<DIR>".to_string()
+                                    } else {
+                                        format_size(entry.size)
+                                    };
+                                    let resp = ui.selectable_label(
+                                        is_cur,
+                                        format!("{icon} {}  ({size_str})", entry.name),
+                                    );
+                                    if resp.clicked() {
+                                        pane.active_is_remote = false;
+                                        pane.cursor_idx = row_idx;
+                                    }
+                                    if resp.double_clicked() && entry.is_dir {
+                                        *local_nav_to = Some(entry.path.clone());
+                                    }
+                                });
+                            }
+                        });
+                });
+        };
+
+        let render_remote = |ui: &mut egui::Ui,
+                             pane: &mut LocalSftpPaneState,
+                             sftp_selected: &mut std::collections::HashSet<String>,
+                             sftp_filter: &mut String,
+                             remote_nav_to: &mut Option<String>| {
+            let active = pane.active_is_remote;
+            let border = if active {
+                Color32::from_rgb(59, 130, 246)
+            } else {
+                Color32::from_rgb(42, 48, 62)
+            };
+            egui::Frame::NONE
+                .fill(palette.bg)
+                .stroke(egui::Stroke::new(1.5, border))
+                .corner_radius(6.0)
+                .inner_margin(egui::Margin::same(6))
+                .show(ui, |ui| {
+                    ui.set_min_height(pane_h - 12.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("🌐 Сервер (SFTP)")
+                                .strong()
+                                .color(Color32::from_rgb(96, 165, 250)),
+                        );
+                        if ui.small_button("⬆ ..").clicked() {
+                            pane.active_is_remote = true;
+                            let parent = std::path::Path::new(&remote_cwd)
+                                .parent()
+                                .map(|p| p.to_string_lossy().to_string())
+                                .unwrap_or_else(|| "/".to_string());
+                            *remote_nav_to = Some(parent);
+                        }
+                        if ui.small_button("🔄").clicked() {
+                            pane.active_is_remote = true;
+                            *remote_nav_to = Some(remote_cwd.clone());
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        let ed = ui.add(
+                            egui::TextEdit::singleline(&mut pane.remote_path_input)
+                                .desired_width(ui.available_width() - 40.0),
+                        );
+                        if ed.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            *remote_nav_to = Some(pane.remote_path_input.trim().to_string());
+                        }
+                        if ui.small_button("Перейти").clicked() {
+                            *remote_nav_to = Some(pane.remote_path_input.trim().to_string());
+                        }
+                    });
+                    ui.add(
+                        egui::TextEdit::singleline(sftp_filter)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("🔍 Фильтр на сервере…"),
+                    );
+                    ui.separator();
+                    let list_h = (pane_h - 110.0).max(90.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("dual_sftp_remote_scroll")
+                        .max_height(list_h)
+                        .show(ui, |ui| {
+                            let is_cur_up = active && pane.remote_cursor_idx == 0;
+                            if ui.selectable_label(is_cur_up, "📁 ..").double_clicked() {
+                                pane.active_is_remote = true;
+                                let parent = std::path::Path::new(&remote_cwd)
+                                    .parent()
+                                    .map(|p| p.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| "/".to_string());
+                                *remote_nav_to = Some(parent);
+                            }
+                            for (idx, entry) in remote_visible.iter().enumerate() {
+                                let row_idx = idx + 1;
+                                let is_cur = active && pane.remote_cursor_idx == row_idx;
+                                let mut checked = sftp_selected.contains(&entry.name);
+                                ui.horizontal(|ui| {
+                                    if ui.checkbox(&mut checked, "").changed() {
+                                        pane.active_is_remote = true;
+                                        if checked {
+                                            sftp_selected.insert(entry.name.clone());
+                                        } else {
+                                            sftp_selected.remove(&entry.name);
+                                        }
+                                    }
+                                    let (icon, _) = file_icon_and_color(entry);
+                                    let size_str = if entry.is_dir {
+                                        "<DIR>".to_string()
+                                    } else {
+                                        format_size(entry.size)
+                                    };
+                                    let resp = ui.selectable_label(
+                                        is_cur,
+                                        format!("{icon} {}  ({size_str})", entry.name),
+                                    );
+                                    if resp.clicked() {
+                                        pane.active_is_remote = true;
+                                        pane.remote_cursor_idx = row_idx;
+                                    }
+                                    if resp.double_clicked() && entry.is_dir {
+                                        *remote_nav_to =
+                                            Some(join_remote_path(&remote_cwd, &entry.name));
+                                    }
+                                });
+                            }
+                        });
+                });
+        };
+
+        if compact {
+            if self.sftp_local_pane.mobile_show_remote {
+                render_remote(
+                    ui,
+                    &mut self.sftp_local_pane,
+                    &mut self.sftp_selected,
+                    &mut self.sftp_filter,
+                    &mut remote_nav_to,
+                );
+            } else {
+                render_local(ui, &mut self.sftp_local_pane, &mut local_nav_to);
+            }
+        } else {
+            ui.columns(2, |cols| {
+                render_local(&mut cols[0], &mut self.sftp_local_pane, &mut local_nav_to);
+                render_remote(
+                    &mut cols[1],
+                    &mut self.sftp_local_pane,
+                    &mut self.sftp_selected,
+                    &mut self.sftp_filter,
+                    &mut remote_nav_to,
+                );
+            });
+        }
+
+        // Нижняя функциональная панель Far / Total Commander
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Tab Панель").clicked() {
+                self.sftp_local_pane.active_is_remote = !self.sftp_local_pane.active_is_remote;
+                self.sftp_local_pane.mobile_show_remote = self.sftp_local_pane.active_is_remote;
+            }
+            let copy_lbl = if self.sftp_local_pane.active_is_remote {
+                "F5 Скачать ←"
+            } else {
+                "F5 Загрузить →"
+            };
+            if ui.button(copy_lbl).clicked() {
+                do_copy_f5 = true;
+            }
+            if ui.button("F6 Переим.").clicked() {
+                do_rename_f6 = true;
+            }
+            if ui.button("F7 Каталог").clicked() {
+                do_mkdir_f7 = true;
+            }
+            if ui.button("F8 Удалить").clicked() {
+                do_delete_f8 = true;
+            }
+            if ui.button("Esc Выход").clicked() {
+                do_close = true;
+            }
+        });
+
+        // Выполнение отложенных действий
+        if let Some(dir) = local_nav_to {
+            if let Some(saved_str) = self.sftp_local_pane.navigate_to(dir) {
+                self.profile_store.last_local_file_dir = saved_str;
+                let _ = self.profile_store.save();
+            }
+        }
+        if let Some(path) = remote_nav_to {
+            self.sftp_selected.clear();
+            session.request_sftp_list(&path);
+        }
+        if do_sync_cwd {
+            session.open_sftp_at_terminal_cwd();
+        }
+        if do_copy_f5 {
+            if self.sftp_local_pane.active_is_remote {
+                let mut items = Vec::new();
+                for f in &remote_visible {
+                    if self.sftp_selected.contains(&f.name) {
+                        items.push((join_remote_path(&remote_cwd, &f.name), f.name.clone(), f.is_dir));
+                    }
+                }
+                if items.is_empty() && self.sftp_local_pane.remote_cursor_idx > 0 {
+                    if let Some(f) = remote_visible.get(self.sftp_local_pane.remote_cursor_idx - 1) {
+                        items.push((join_remote_path(&remote_cwd, &f.name), f.name.clone(), f.is_dir));
+                    }
+                }
+                if !items.is_empty() {
+                    session.request_sftp_download_items(items, self.sftp_local_pane.cwd.clone());
+                }
+            } else {
+                let mut paths = Vec::new();
+                for f in &local_visible {
+                    if self.sftp_local_pane.selected.contains(&f.name) {
+                        paths.push(f.path.clone());
+                    }
+                }
+                if paths.is_empty() && self.sftp_local_pane.cursor_idx > 0 {
+                    if let Some(f) = local_visible.get(self.sftp_local_pane.cursor_idx - 1) {
+                        paths.push(f.path.clone());
+                    }
+                }
+                if !paths.is_empty() {
+                    session.request_sftp_upload_items(paths, remote_cwd.clone());
+                }
+            }
+        }
+        if do_mkdir_f7 {
+            self.sftp_local_pane.modal = Some(SftpModalAction::Mkdir {
+                remote: self.sftp_local_pane.active_is_remote,
+                name: String::new(),
+            });
+        }
+        if do_rename_f6 {
+            let is_rem = self.sftp_local_pane.active_is_remote;
+            let target_name = if is_rem {
+                self.sftp_selected
+                    .iter()
+                    .next()
+                    .cloned()
+                    .or_else(|| {
+                        self.sftp_local_pane
+                            .remote_cursor_idx
+                            .checked_sub(1)
+                            .and_then(|i| remote_visible.get(i))
+                            .map(|e| e.name.clone())
+                    })
+            } else {
+                self.sftp_local_pane
+                    .selected
+                    .iter()
+                    .next()
+                    .cloned()
+                    .or_else(|| {
+                        self.sftp_local_pane
+                            .cursor_idx
+                            .checked_sub(1)
+                            .and_then(|i| local_visible.get(i))
+                            .map(|e| e.name.clone())
+                    })
+            };
+            if let Some(old_name) = target_name {
+                self.sftp_local_pane.modal = Some(SftpModalAction::Rename {
+                    remote: is_rem,
+                    new_name: old_name.clone(),
+                    old_name,
+                });
+            }
+        }
+        if do_delete_f8 {
+            let is_rem = self.sftp_local_pane.active_is_remote;
+            let mut items: Vec<(String, bool)> = Vec::new();
+            if is_rem {
+                for f in &remote_visible {
+                    if self.sftp_selected.contains(&f.name) {
+                        items.push((f.name.clone(), f.is_dir));
+                    }
+                }
+                if items.is_empty() && self.sftp_local_pane.remote_cursor_idx > 0 {
+                    if let Some(f) = remote_visible.get(self.sftp_local_pane.remote_cursor_idx - 1) {
+                        items.push((f.name.clone(), f.is_dir));
+                    }
+                }
+            } else {
+                for f in &local_visible {
+                    if self.sftp_local_pane.selected.contains(&f.name) {
+                        items.push((f.name.clone(), f.is_dir));
+                    }
+                }
+                if items.is_empty() && self.sftp_local_pane.cursor_idx > 0 {
+                    if let Some(f) = local_visible.get(self.sftp_local_pane.cursor_idx - 1) {
+                        items.push((f.name.clone(), f.is_dir));
+                    }
+                }
+            }
+            if !items.is_empty() {
+                self.sftp_local_pane.modal = Some(SftpModalAction::ConfirmDelete {
+                    remote: is_rem,
+                    items,
+                });
+            }
+        }
+        if do_switch_drawer {
+            self.profile_store.sftp_view_mode = crate::profile::SftpViewMode::SideDrawer;
+            let _ = self.profile_store.save();
+        }
+        if do_close {
+            session.sftp_open = false;
+        }
+
+        // Модальные окна Mkdir / Rename / ConfirmDelete
+        if let Some(mut modal) = self.sftp_local_pane.modal.take() {
+            let mut keep = true;
+            let mut apply = false;
+            let ctx = ui.ctx();
+            match &mut modal {
+                SftpModalAction::Mkdir { name, .. } => {
+                    egui::Window::new("📁 Создать каталог")
+                        .collapsible(false)
+                        .resizable(false)
+                        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                        .show(ctx, |ui| {
+                            let ed = ui.add(
+                                egui::TextEdit::singleline(name)
+                                    .desired_width(240.0)
+                                    .hint_text("Имя каталога"),
+                            );
+                            ed.request_focus();
+                            if ui.input(|i| i.key_pressed(Key::Enter)) && !name.trim().is_empty() {
+                                apply = true;
+                                keep = false;
+                            }
+                            if ui.input(|i| i.key_pressed(Key::Escape)) {
+                                keep = false;
+                            }
+                            ui.horizontal(|ui| {
+                                if ui.button("Создать").clicked() && !name.trim().is_empty() {
+                                    apply = true;
+                                    keep = false;
+                                }
+                                if ui.button("Отмена").clicked() {
+                                    keep = false;
+                                }
+                            });
+                        });
+                }
+                SftpModalAction::Rename { old_name, new_name, .. } => {
+                    egui::Window::new(format!("✏ Переименовать «{old_name}»"))
+                        .collapsible(false)
+                        .resizable(false)
+                        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                        .show(ctx, |ui| {
+                            let ed = ui.add(
+                                egui::TextEdit::singleline(new_name).desired_width(240.0),
+                            );
+                            ed.request_focus();
+                            if ui.input(|i| i.key_pressed(Key::Enter))
+                                && !new_name.trim().is_empty()
+                            {
+                                apply = true;
+                                keep = false;
+                            }
+                            if ui.input(|i| i.key_pressed(Key::Escape)) {
+                                keep = false;
+                            }
+                            ui.horizontal(|ui| {
+                                if ui.button("Сохранить").clicked() && !new_name.trim().is_empty() {
+                                    apply = true;
+                                    keep = false;
+                                }
+                                if ui.button("Отмена").clicked() {
+                                    keep = false;
+                                }
+                            });
+                        });
+                }
+                SftpModalAction::ConfirmDelete { items, .. } => {
+                    egui::Window::new("🗑 Подтверждение удаления")
+                        .collapsible(false)
+                        .resizable(false)
+                        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                        .show(ctx, |ui| {
+                            ui.label(format!("Удалить выбранные элементы ({} шт.)?", items.len()));
+                            if ui.input(|i| i.key_pressed(Key::Enter)) {
+                                apply = true;
+                                keep = false;
+                            }
+                            if ui.input(|i| i.key_pressed(Key::Escape)) {
+                                keep = false;
+                            }
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .button(
+                                        RichText::new("Удалить")
+                                            .color(Color32::from_rgb(248, 113, 113)),
+                                    )
+                                    .clicked()
+                                {
+                                    apply = true;
+                                    keep = false;
+                                }
+                                if ui.button("Отмена").clicked() {
+                                    keep = false;
+                                }
+                            });
+                        });
+                }
+            }
+            if apply {
+                match &modal {
+                    SftpModalAction::Mkdir { remote, name } => {
+                        let clean = name.trim();
+                        if *remote {
+                            session.request_sftp_mkdir(&join_remote_path(&remote_cwd, clean));
+                        } else {
+                            let _ = std::fs::create_dir_all(self.sftp_local_pane.cwd.join(clean));
+                            self.sftp_local_pane.refresh();
+                        }
+                    }
+                    SftpModalAction::Rename {
+                        remote,
+                        old_name,
+                        new_name,
+                    } => {
+                        let clean = new_name.trim();
+                        if *remote {
+                            let from = std::path::PathBuf::from(join_remote_path(&remote_cwd, old_name));
+                            let to = std::path::PathBuf::from(join_remote_path(&remote_cwd, clean));
+                            session.request_sftp_rename(from, to);
+                        } else {
+                            let from = self.sftp_local_pane.cwd.join(old_name);
+                            let to = self.sftp_local_pane.cwd.join(clean);
+                            let _ = std::fs::rename(from, to);
+                            self.sftp_local_pane.refresh();
+                        }
+                    }
+                    SftpModalAction::ConfirmDelete { remote, items } => {
+                        if *remote {
+                            let req_items: Vec<(std::path::PathBuf, bool)> = items
+                                .iter()
+                                .map(|(n, is_dir)| {
+                                    (
+                                        std::path::PathBuf::from(join_remote_path(&remote_cwd, n)),
+                                        *is_dir,
+                                    )
+                                })
+                                .collect();
+                            session.request_sftp_delete(req_items);
+                            self.sftp_selected.clear();
+                        } else {
+                            for (n, is_dir) in items {
+                                let p = self.sftp_local_pane.cwd.join(n);
+                                if *is_dir {
+                                    let _ = std::fs::remove_dir_all(p);
+                                } else {
+                                    let _ = std::fs::remove_file(p);
+                                }
+                            }
+                            self.sftp_local_pane.selected.clear();
+                            self.sftp_local_pane.refresh();
+                        }
+                    }
+                }
+            }
+            if keep {
+                self.sftp_local_pane.modal = Some(modal);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod dual_pane_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_initial_local_dir_prefers_existing_saved_dir_and_falls_back() {
+        let tmp = std::env::temp_dir();
+        assert_eq!(
+            resolve_initial_local_dir(&tmp.to_string_lossy()),
+            tmp
+        );
+        let missing = tmp.join("non_existent_remote_shell_dir_99999");
+        assert_ne!(
+            resolve_initial_local_dir(&missing.to_string_lossy()),
+            missing
+        );
+    }
+
+    #[test]
+    fn local_pane_reads_creates_and_navigates_temp_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "rshell_dual_pane_test_{}",
+            chrono::Local::now().timestamp_millis()
+        ));
+        let _ = std::fs::create_dir_all(&base);
+        let sub = base.join("sub_dir");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(base.join("a.txt"), b"hello").unwrap();
+
+        let mut pane = LocalSftpPaneState::default();
+        pane.ensure_initialized(&base.to_string_lossy());
+        assert_eq!(pane.cwd, base);
+        assert!(pane.entries.iter().any(|e| e.name == "sub_dir" && e.is_dir));
+        assert!(pane.entries.iter().any(|e| e.name == "a.txt" && !e.is_dir));
+
+        let saved = pane.navigate_to(sub.clone());
+        assert_eq!(saved.as_deref(), Some(sub.to_string_lossy().as_ref()));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+// === END: [2026-12-18] Двухпанельный файловый менеджер Far/TC (Локально <-> SFTP) ===

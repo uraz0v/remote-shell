@@ -586,6 +586,15 @@ impl WindowsLocalShell {
 }
 // === END: [2026-12-13] Выбор локальной оболочки для Windows (PowerShell / cmd / pwsh) ===
 
+// === START: [2026-12-18] Режим отображения SFTP (Две панели Far/TC или боковая панель) и последний локальный каталог ===
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum SftpViewMode {
+    #[default]
+    DualPane,
+    SideDrawer,
+}
+// === END: [2026-12-18] Режим отображения SFTP (Две панели Far/TC или боковая панель) и последний локальный каталог ===
+
 // === START: [2026-12-18] Модель настраиваемых групп доп. клавиш Android (Termius-style) ===
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExtraKeyAction {
@@ -802,6 +811,12 @@ pub struct ProfileStore {
     #[serde(default)]
     pub collapsed_profile_folders: Vec<String>,
 // === END: [2026-12-18] Иерархия папок и левая боковая панель профилей (mRemoteNG) ===
+// === START: [2026-12-18] Настройки режима SFTP и последнего локального каталога ===
+    #[serde(default)]
+    pub sftp_view_mode: SftpViewMode,
+    #[serde(default)]
+    pub last_local_file_dir: String,
+// === END: [2026-12-18] Настройки режима SFTP и последнего локального каталога ===
 }
 
 fn default_profiles_sidebar_width() -> f32 {
@@ -1163,6 +1178,8 @@ impl Default for ProfileStore {
             profiles_sidebar_open: false,
             profiles_sidebar_width: default_profiles_sidebar_width(),
             collapsed_profile_folders: Vec::new(),
+            sftp_view_mode: SftpViewMode::default(),
+            last_local_file_dir: String::new(),
 // === START: [2026-11-30] Значение по умолчанию timestamp_mode в ProfileStore ===
             timestamp_mode: TimestampMode::default(),
 // === END: [2026-11-30] Значение по умолчанию timestamp_mode в ProfileStore ===
@@ -1279,6 +1296,8 @@ impl ProfileStore {
             profiles_sidebar_open: false,
             profiles_sidebar_width: default_profiles_sidebar_width(),
             collapsed_profile_folders: Vec::new(),
+            sftp_view_mode: SftpViewMode::default(),
+            last_local_file_dir: String::new(),
 // === START: [2026-11-30] Значение по умолчанию timestamp_mode в ProfileStore ===
             timestamp_mode: TimestampMode::default(),
 // === END: [2026-11-30] Значение по умолчанию timestamp_mode в ProfileStore ===

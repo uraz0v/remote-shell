@@ -1132,6 +1132,9 @@ pub struct SharedTerminal {
     progress: Arc<Mutex<Option<(f32, Instant)>>>,
     repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
     hl_cache: Arc<Mutex<HighlightCache>>,
+// === START: [2026-12-18] Отслеживание CWD терминала через OSC 7 ===
+    osc7_cwd: Arc<Mutex<Option<String>>>,
+// === END: [2026-12-18] Отслеживание CWD терминала через OSC 7 ===
 }
 
 impl SharedTerminal {
@@ -1149,6 +1152,7 @@ impl SharedTerminal {
             progress: Arc::new(Mutex::new(None)),
             repaint_ctx: Arc::new(Mutex::new(None)),
             hl_cache: Arc::new(Mutex::new(HighlightCache::default())),
+            osc7_cwd: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -1166,6 +1170,7 @@ impl SharedTerminal {
             progress: Arc::new(Mutex::new(None)),
             repaint_ctx: Arc::new(Mutex::new(None)),
             hl_cache: Arc::new(Mutex::new(HighlightCache::default())),
+            osc7_cwd: Arc::new(Mutex::new(None)),
         }
     }
 // === END: [2026-11-30] Лёгкая заглушка SharedTerminal для RDP-вкладок (без лишнего scrollback буфера) ===
@@ -1262,6 +1267,13 @@ impl SharedTerminal {
             Cow::Borrowed(bytes)
         };
         let data: &[u8] = normalized.as_ref();
+// === START: [2026-12-18] Обновление osc7_cwd из входящего потока терминала ===
+        if let Some(cwd) = parse_osc7_cwd(data) {
+            if let Ok(mut g) = self.osc7_cwd.lock() {
+                *g = Some(cwd);
+            }
+        }
+// === END: [2026-12-18] Обновление osc7_cwd из входящего потока терминала ===
 
 // === START: [2026-11-30] Запись маркеров времени в raw_history и трекинг скролла ===
         let now_sec = Local::now().timestamp();
@@ -3266,3 +3278,184 @@ mod tests {
 // === END: [2026-11-30] Unit-тесты подсветки, прогресса и безопасной обрезки raw_history ===
 // === END: [2026-11-27] Семантическая подсветка вывода терминала (IPv4, IPv6, MAC, URL, ошибки и статусы) ===
 // === END: [2026-11-27] Эмулятор vt100 с поддержкой тем оформления (PureBlack, DarkPro, Dracula, Solarized, Gruvbox) ===
+
+// === START: [2026-12-18] Парсинг OSC 7 и извлечение CWD из промпта терминала ===
+fn percent_decode_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+pub(crate) fn parse_osc7_cwd(data: &[u8]) -> Option<String> {
+    let marker = b"\x1b]7;";
+    let mut pos = 0;
+    let mut last_cwd: Option<String> = None;
+    while let Some(rel) = data[pos..].windows(marker.len()).position(|w| w == marker) {
+        let start = pos + rel + marker.len();
+        let rest = &data[start..];
+        let mut end = None;
+        for i in 0..rest.len() {
+            if rest[i] == 0x07 {
+                end = Some((i, i + 1));
+                break;
+            }
+            if rest[i] == 0x1b && i + 1 < rest.len() && rest[i + 1] == b'\\' {
+                end = Some((i, i + 2));
+                break;
+            }
+        }
+        let Some((len, advance)) = end else {
+            break;
+        };
+        let uri = String::from_utf8_lossy(&rest[..len]);
+        if let Some(after_scheme) = uri.strip_prefix("file://") {
+            if let Some(slash_idx) = after_scheme.find('/') {
+                let decoded = percent_decode_path(&after_scheme[slash_idx..]);
+                if !decoded.is_empty() {
+                    last_cwd = Some(decoded);
+                }
+            }
+        }
+        pos = start + advance;
+    }
+    last_cwd
+}
+
+pub(crate) fn parse_prompt_cwd_line(line: &str) -> (Option<String>, Option<String>) {
+    let trimmed = line.trim_end();
+    if trimmed.is_empty() {
+        return (None, None);
+    }
+    // Ищем завершающий символ приглашения ($ / # / %)
+    let Some(prompt_end_idx) = trimmed.rfind(['$', '#', '%']) else {
+        return (None, None);
+    };
+    let head = trimmed[..prompt_end_idx].trim_end();
+    if head.is_empty() {
+        return (None, None);
+    }
+    // Вариант 1: [user@host dir] (RHEL/CentOS/AlmaLinux)
+    if let Some(without_bracket) = head.strip_suffix(']') {
+        if let Some(open_idx) = without_bracket.rfind('[') {
+            let inside = without_bracket[open_idx + 1..].trim();
+            if let Some((_, dir_part)) = inside.rsplit_once(' ') {
+                let dir = dir_part.trim();
+                if dir == "~" || dir.starts_with("~/") || dir.starts_with('/') {
+                    return (Some(dir.to_string()), None);
+                }
+                if !dir.is_empty() && !dir.contains('@') {
+                    return (None, Some(dir.to_string()));
+                }
+            }
+        }
+    }
+    // Вариант 2: user@host:/path или :/path (Ubuntu/Debian/OpenWrt/Android)
+    if let Some((_, after_colon)) = head.rsplit_once(':') {
+        let dir = after_colon.trim();
+        if dir == "~" || dir.starts_with("~/") || dir.starts_with('/') {
+            return (Some(dir.to_string()), None);
+        }
+    }
+    (None, None)
+}
+
+impl SharedTerminal {
+    pub fn detect_terminal_cwd_hints(&self) -> (Option<String>, Option<String>) {
+        if let Ok(g) = self.osc7_cwd.lock() {
+            if let Some(cwd) = g.as_ref() {
+                if !cwd.trim().is_empty() {
+                    return (Some(cwd.clone()), None);
+                }
+            }
+        }
+        let Ok(parser) = self.parser.lock() else {
+            return (None, None);
+        };
+        let screen = parser.screen();
+        let (cur_row, _) = screen.cursor_position();
+        let (rows, cols) = screen.size();
+        let start_row = cur_row.min(rows.get().saturating_sub(1));
+        let mut checked = 0usize;
+        for r in (0..=start_row).rev() {
+            let mut line = String::with_capacity(cols.get() as usize);
+            for c in 0..cols.get() {
+                if let Some(cell) = screen.cell(r, c) {
+                    let s = cell.contents();
+                    if s.is_empty() {
+                        line.push(' ');
+                    } else {
+                        line.push_str(s);
+                    }
+                } else {
+                    line.push(' ');
+                }
+            }
+            if line.trim().is_empty() {
+                continue;
+            }
+            let (full, base) = parse_prompt_cwd_line(&line);
+            if full.is_some() || base.is_some() {
+                return (full, base);
+            }
+            checked += 1;
+            if checked >= 3 {
+                break;
+            }
+        }
+        (None, None)
+    }
+}
+
+#[cfg(test)]
+mod cwd_hint_tests {
+    use super::*;
+
+    #[test]
+    fn parse_osc7_handles_bel_and_st_and_percent_encoding() {
+        let bel = b"\x1b]7;file://srv01/var/log/my%20app\x07prompt";
+        assert_eq!(parse_osc7_cwd(bel).as_deref(), Some("/var/log/my app"));
+
+        let st = b"\x1b]7;file://localhost/etc/nginx\x1b\\";
+        assert_eq!(parse_osc7_cwd(st).as_deref(), Some("/etc/nginx"));
+    }
+
+    #[test]
+    fn parse_prompt_cwd_line_recognizes_ubuntu_openwrt_android_and_rhel() {
+        assert_eq!(
+            parse_prompt_cwd_line("root@gate:/etc/config# "),
+            (Some("/etc/config".to_string()), None)
+        );
+        assert_eq!(
+            parse_prompt_cwd_line("user@ubuntu:~/projects/app$ "),
+            (Some("~/projects/app".to_string()), None)
+        );
+        assert_eq!(
+            parse_prompt_cwd_line(":/data/data/com.remoteshell.app/files $ "),
+            (Some("/data/data/com.remoteshell.app/files".to_string()), None)
+        );
+        assert_eq!(
+            parse_prompt_cwd_line("[root@kafka1 nginx]# "),
+            (None, Some("nginx".to_string()))
+        );
+        assert_eq!(
+            parse_prompt_cwd_line("[root@kafka1 ~]# "),
+            (Some("~".to_string()), None)
+        );
+    }
+}
+// === END: [2026-12-18] Парсинг OSC 7 и извлечение CWD из промпта терминала ===

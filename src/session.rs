@@ -121,6 +121,9 @@ pub struct SftpState {
     pub loading: bool,
     pub status: Option<String>,
     pub progress: SftpProgress,
+// === START: [2026-12-18] Счётчик завершённых операций SFTP для автообновления локальной панели ===
+    pub completed_ops_seq: u64,
+// === END: [2026-12-18] Счётчик завершённых операций SFTP для автообновления локальной панели ===
 }
 
 pub enum SessionCommand {
@@ -133,6 +136,19 @@ pub enum SessionCommand {
 
 pub enum SftpCommand {
     ListDir(String),
+// === START: [2026-12-18] Команды синхронизации CWD терминала, переименования и удаления в SFTP ===
+    OpenAtTerminalCwd {
+        prompt_full_cwd: Option<String>,
+        prompt_basename: Option<String>,
+    },
+    Rename {
+        from: PathBuf,
+        to: PathBuf,
+    },
+    Delete {
+        items: Vec<(PathBuf, bool)>,
+    },
+// === END: [2026-12-18] Команды синхронизации CWD терминала, переименования и удаления в SFTP ===
     Mkdir(String),
     /// Скачивание одного или нескольких файлов/каталогов: (remote_full_path, item_name, is_dir)
     DownloadItems {
@@ -1678,6 +1694,7 @@ impl Session {
             loading: false,
             status: None,
             progress: SftpProgress::default(),
+            completed_ops_seq: 0,
         }));
         let sftp_state_bg = sftp_state.clone();
         let p_sftp = profile.clone();
@@ -1743,6 +1760,150 @@ impl Session {
                 };
 
                 match cmd {
+// === START: [2026-12-18] Обработка OpenAtTerminalCwd, Rename и Delete в SFTP-воркере ===
+                    SftpCommand::OpenAtTerminalCwd {
+                        prompt_full_cwd,
+                        prompt_basename,
+                    } => {
+                        let home = sftp
+                            .realpath(Path::new("."))
+                            .unwrap_or_else(|_| PathBuf::from("/"));
+                        let resolve_dir = |cand: &str| -> Option<PathBuf> {
+                            let c = cand.trim();
+                            if c.is_empty() {
+                                return None;
+                            }
+                            let p = if c == "~" {
+                                home.clone()
+                            } else if let Some(rest) = c.strip_prefix("~/") {
+                                home.join(rest)
+                            } else {
+                                PathBuf::from(c)
+                            };
+                            let st = sftp.stat(&p).ok()?;
+                            if st.is_dir() {
+                                sftp.realpath(&p).ok().or(Some(p))
+                            } else {
+                                None
+                            }
+                        };
+
+                        let chosen = prompt_full_cwd
+                            .as_deref()
+                            .and_then(&resolve_dir)
+                            .or_else(|| {
+                                prompt_basename.as_deref().and_then(|base| {
+                                    let safe = !base.is_empty()
+                                        && !base.contains('/')
+                                        && !base.contains('\0');
+                                    if !safe {
+                                        return None;
+                                    }
+                                    probe_remote_shell_cwd(sess, Some(base))
+                                        .as_deref()
+                                        .and_then(&resolve_dir)
+                                        .or_else(|| resolve_dir(&home.join(base).to_string_lossy()))
+                                })
+                            })
+                            .or_else(|| {
+                                probe_remote_shell_cwd(sess, None)
+                                    .as_deref()
+                                    .and_then(&resolve_dir)
+                            })
+                            .unwrap_or(home);
+
+                        let resolved_str = chosen.to_string_lossy().to_string();
+                        match read_dir_entries(sftp, &chosen) {
+                            Ok(entries) => {
+                                if let Ok(mut st) = sftp_state_bg.lock() {
+                                    st.cwd = resolved_str;
+                                    st.files = Arc::new(entries);
+                                    st.loading = false;
+                                    st.status = Some(format!("Элементов: {}", st.files.len()));
+                                }
+                            }
+                            Err(e) => {
+                                if let Ok(mut st) = sftp_state_bg.lock() {
+                                    st.loading = false;
+                                    st.status = Some(format!("Ошибка SFTP: {e}"));
+                                }
+                            }
+                        }
+                    }
+                    SftpCommand::Rename { from, to } => {
+                        let res = sftp.rename(&from, &to, None);
+                        let cur_cwd = sftp_state_bg
+                            .lock()
+                            .map(|s| s.cwd.clone())
+                            .unwrap_or_else(|_| "/".to_string());
+                        let entries = read_dir_entries(sftp, Path::new(&cur_cwd)).ok();
+                        if let Ok(mut st) = sftp_state_bg.lock() {
+                            if let Some(e) = entries {
+                                st.files = Arc::new(e);
+                            }
+                            st.loading = false;
+                            st.completed_ops_seq = st.completed_ops_seq.wrapping_add(1);
+                            st.status = Some(match res {
+                                Ok(()) => "Переименовано".to_string(),
+                                Err(e) => format!("Ошибка переименования: {e}"),
+                            });
+                        }
+                    }
+                    SftpCommand::Delete { items } => {
+                        fn remove_sftp_dir_recursive(
+                            sftp: &ssh2::Sftp,
+                            dir: &Path,
+                        ) -> Result<(), ssh2::Error> {
+                            if let Ok(entries) = sftp.readdir(dir) {
+                                for (path, stat) in entries {
+                                    let name = path
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().to_string())
+                                        .unwrap_or_default();
+                                    if name == "." || name == ".." {
+                                        continue;
+                                    }
+                                    if stat.is_dir() {
+                                        remove_sftp_dir_recursive(sftp, &path)?;
+                                    } else {
+                                        sftp.unlink(&path)?;
+                                    }
+                                }
+                            }
+                            sftp.rmdir(dir)
+                        }
+                        let mut ok_cnt = 0usize;
+                        let mut last_err: Option<String> = None;
+                        for (path, is_dir) in items {
+                            let res = if is_dir {
+                                remove_sftp_dir_recursive(sftp, &path)
+                            } else {
+                                sftp.unlink(&path)
+                            };
+                            match res {
+                                Ok(()) => ok_cnt += 1,
+                                Err(e) => last_err = Some(e.to_string()),
+                            }
+                        }
+                        let cur_cwd = sftp_state_bg
+                            .lock()
+                            .map(|s| s.cwd.clone())
+                            .unwrap_or_else(|_| "/".to_string());
+                        let entries = read_dir_entries(sftp, Path::new(&cur_cwd)).ok();
+                        if let Ok(mut st) = sftp_state_bg.lock() {
+                            if let Some(e) = entries {
+                                st.files = Arc::new(e);
+                            }
+                            st.loading = false;
+                            st.completed_ops_seq = st.completed_ops_seq.wrapping_add(1);
+                            st.status = Some(if let Some(err) = last_err {
+                                format!("Удалено: {ok_cnt}, ошибка: {err}")
+                            } else {
+                                format!("Удалено элементов: {ok_cnt}")
+                            });
+                        }
+                    }
+// === END: [2026-12-18] Обработка OpenAtTerminalCwd, Rename и Delete в SFTP-воркере ===
                     SftpCommand::ListDir(req_path) => {
                         let target_path = if req_path.is_empty() {
                             sftp_state_bg
@@ -1789,6 +1950,7 @@ impl Session {
                                 if let Ok(entries) = read_dir_entries(sftp, Path::new(&cur_cwd)) {
                                     if let Ok(mut st) = sftp_state_bg.lock() {
                                         st.files = Arc::new(entries);
+                                        st.completed_ops_seq = st.completed_ops_seq.wrapping_add(1);
                                         st.status = Some(format!("Создана папка: {}", dir_path));
                                     }
                                 }
@@ -1821,6 +1983,7 @@ impl Session {
                         if let Ok(mut st) = sftp_state_bg.lock() {
                             st.loading = false;
                             st.progress.active = false;
+                            st.completed_ops_seq = st.completed_ops_seq.wrapping_add(1);
                             if errors.is_empty() {
                                 st.status = Some(format!(
                                     "Скачано ({} шт.) -> {}",
@@ -1862,6 +2025,7 @@ impl Session {
                         if let Ok(mut st) = sftp_state_bg.lock() {
                             st.loading = false;
                             st.progress.active = false;
+                            st.completed_ops_seq = st.completed_ops_seq.wrapping_add(1);
                             if errors.is_empty() {
                                 st.status = Some(format!(
                                     "Загружено ({} шт.) в {}",
@@ -2554,6 +2718,39 @@ fn has_error_keyword(text: &str, keywords_csv: &str) -> bool {
         }
     }
 
+// === START: [2026-12-18] Открытие SFTP в текущем CWD терминала и команды Rename/Delete ===
+    pub fn open_sftp_at_terminal_cwd(&self) {
+        if let SessionKind::Ssh { tx_sftp, .. } = &self.kind {
+            let (prompt_full_cwd, prompt_basename) = self.terminal.detect_terminal_cwd_hints();
+            if let Ok(mut st) = self.sftp_state.lock() {
+                st.loading = true;
+            }
+            let _ = tx_sftp.send(SftpCommand::OpenAtTerminalCwd {
+                prompt_full_cwd,
+                prompt_basename,
+            });
+        }
+    }
+
+    pub fn request_sftp_rename(&self, from: PathBuf, to: PathBuf) {
+        if let SessionKind::Ssh { tx_sftp, .. } = &self.kind {
+            if let Ok(mut st) = self.sftp_state.lock() {
+                st.loading = true;
+            }
+            let _ = tx_sftp.send(SftpCommand::Rename { from, to });
+        }
+    }
+
+    pub fn request_sftp_delete(&self, items: Vec<(PathBuf, bool)>) {
+        if let SessionKind::Ssh { tx_sftp, .. } = &self.kind {
+            if let Ok(mut st) = self.sftp_state.lock() {
+                st.loading = true;
+            }
+            let _ = tx_sftp.send(SftpCommand::Delete { items });
+        }
+    }
+// === END: [2026-12-18] Открытие SFTP в текущем CWD терминала и команды Rename/Delete ===
+
     pub fn request_sftp_mkdir(&self, dir_path: &str) {
         if let SessionKind::Ssh { tx_sftp, .. } = &self.kind {
             let _ = tx_sftp.send(SftpCommand::Mkdir(dir_path.to_string()));
@@ -2897,3 +3094,42 @@ mod tests {
 }
 // === END: [2026-11-30] Unit-тесты распознавания промпта и ключевых слов ошибок ===
 // === END: [2026-11-27] Высокоскоростной SFTP (буфер 1 МБ, pipelining, tcp_nodelay), прогресс, папки и мультивыбор ===
+
+// === START: [2026-12-18] Определение CWD активного shell на удалённом Linux-сервере через /proc ===
+#[allow(clippy::items_after_test_module)]
+fn probe_remote_shell_cwd(sess: &ssh2::Session, basename_filter: Option<&str>) -> Option<String> {
+    use std::io::Read;
+    let cmd = match basename_filter {
+        Some(base) => {
+            if base.is_empty()
+                || !base
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+            {
+                return None;
+            }
+            format!(
+                "sh -c 'for p in $(ls -1dt /proc/[0-9]* 2>/dev/null); do [ -O \"$p\" ] || continue; comm=$(cat \"$p/comm\" 2>/dev/null); case \"$comm\" in bash|zsh|ash|sh|fish|ksh|dash) d=$(readlink \"$p/cwd\" 2>/dev/null); case \"$d\" in */{base}) printf \"%s\\n\" \"$d\"; exit 0;; esac;; esac; done'"
+            )
+        }
+        None => {
+            "sh -c 'for p in $(ls -1dt /proc/[0-9]* 2>/dev/null); do [ -O \"$p\" ] || continue; comm=$(cat \"$p/comm\" 2>/dev/null); case \"$comm\" in bash|zsh|ash|sh|fish|ksh|dash) tty=$(readlink \"$p/fd/0\" 2>/dev/null); case \"$tty\" in /dev/pts/*) d=$(readlink \"$p/cwd\" 2>/dev/null); [ -n \"$d\" ] && printf \"%s\\n\" \"$d\" && exit 0;; esac;; esac; done'".to_string()
+        }
+    };
+    sess.set_timeout(2_500);
+    let res = (|| {
+        let mut ch = sess.channel_session().ok()?;
+        ch.exec(&cmd).ok()?;
+        let mut buf = [0u8; 1024];
+        let n = ch.read(&mut buf).ok()?;
+        let _ = ch.close();
+        let text = String::from_utf8_lossy(&buf[..n]);
+        text.lines()
+            .map(str::trim)
+            .find(|l| l.starts_with('/'))
+            .map(|s| s.to_string())
+    })();
+    sess.set_timeout(15_000);
+    res
+}
+// === END: [2026-12-18] Определение CWD активного shell на удалённом Linux-сервере через /proc ===

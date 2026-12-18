@@ -269,6 +269,9 @@ pub struct SshApp {
     pub folder_modal_mode: Option<profiles_panel::FolderModalMode>,
     pub folder_modal_input: String,
 // === END: [2026-12-18] Состояние левой боковой панели профилей ===
+// === START: [2026-12-18] Состояние локальной панели двухпанельного SFTP-менеджера ===
+    pub sftp_local_pane: sftp_panel::LocalSftpPaneState,
+// === END: [2026-12-18] Состояние локальной панели двухпанельного SFTP-менеджера ===
 }
 
 impl SshApp {
@@ -427,6 +430,7 @@ impl SshApp {
             folder_modal_mode: None,
             folder_modal_input: String::new(),
 // === END: [2026-12-18] Инициализация состояния левой боковой панели профилей ===
+            sftp_local_pane: sftp_panel::LocalSftpPaneState::default(),
         };
 
         let tabs_store = SavedTabsStore::load_with_legacy(&mut app.profile_store);
@@ -1112,6 +1116,7 @@ impl eframe::App for SshApp {
             || self.editing_profile.is_some()
             || self.renaming_tab_index.is_some()
             || self.show_sftp_mkdir
+            || self.sftp_local_pane.modal.is_some()
             || self.key_paste_target.is_some()
             || self.sync_merge_plan.is_some()
             || self.sync_show_backups_modal
@@ -1524,7 +1529,7 @@ impl eframe::App for SshApp {
                         if session.is_ssh() {
                             if !session.sftp_open {
                                 session.sftp_open = true;
-                                session.request_sftp_list("");
+                                session.open_sftp_at_terminal_cwd();
                             }
                             let cwd = session
                                 .sftp_state
@@ -1601,6 +1606,7 @@ impl eframe::App for SshApp {
             || self.editing_profile.is_some()
             || self.renaming_tab_index.is_some()
             || self.show_sftp_mkdir
+            || self.sftp_local_pane.modal.is_some()
             || (cfg!(not(target_os = "android")) && self.key_picker_target.is_some())
             || self.key_paste_target.is_some()
             || self.sync_merge_plan.is_some()
@@ -1629,6 +1635,7 @@ impl eframe::App for SshApp {
         if !modal_open
             && !wants_kb_elsewhere
             && !active_rdp_auth
+            && !self.is_dual_pane_sftp_active()
             && !self.tabs.is_empty()
         {
             ctx.memory_mut(|m| lock_terminal_focus(m, term_id));
@@ -1834,12 +1841,19 @@ impl eframe::App for SshApp {
 
         let dropped_files = ctx.input(|i| i.raw.dropped_files.clone());
         if !dropped_files.is_empty() {
-            if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
+    // === START: [2026-12-18] Отрисовка двухпанельного SFTP-менеджера вместо терминала при активном режиме Far/TC ===
+        if self.is_dual_pane_sftp_active() {
+            let frame = egui::Frame::NONE.fill(palette.bg).inner_margin(egui::Margin::same(6));
+            egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+                self.render_dual_pane_sftp(ui, &palette);
+            });
+        } else if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
+// === END: [2026-12-18] Отрисовка двухпанельного SFTP-менеджера вместо терминала при активном режиме Far/TC ===
                 if let Some(session) = tab.active_session_mut() {
                     if session.is_ssh() {
                         if !session.sftp_open {
                             session.sftp_open = true;
-                            session.request_sftp_list("");
+                            session.open_sftp_at_terminal_cwd();
                         }
                         let cwd = session
                             .sftp_state
@@ -1889,7 +1903,14 @@ impl eframe::App for SshApp {
         let mut sync_dirty_after = false;
 
         let total_tabs = self.tabs.len();
-        if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
+// === START: [2026-12-18] Отрисовка двухпанельного SFTP-менеджера вместо терминала при активном режиме Far/TC ===
+        if self.is_dual_pane_sftp_active() {
+            let frame = egui::Frame::NONE.fill(palette.bg).inner_margin(egui::Margin::same(6));
+            egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+                self.render_dual_pane_sftp(ui, &palette);
+            });
+        } else if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
+// === END: [2026-12-18] Отрисовка двухпанельного SFTP-менеджера вместо терминала при активном режиме Far/TC ===
             let frame = egui::Frame::NONE.fill(palette.bg).inner_margin(4);
             egui::CentralPanel::default().frame(frame).show(ui, |ui| {
                 let full_rect = ui.available_rect_before_wrap();
