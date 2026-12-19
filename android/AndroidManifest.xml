@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- === START: [2026-12-19] Обновление версии Android APK до 0.2.11 (versionCode 211) === -->
+<!-- === START: [2026-12-19] Обновление версии Android APK до 0.2.12 (versionCode 212) === -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.remoteshell.app"
-    android:versionCode="211"
-    android:versionName="0.2.11">
-<!-- === END: [2026-12-19] Обновление версии Android APK до 0.2.11 (versionCode 211) === -->
+    android:versionCode="212"
+    android:versionName="0.2.12">
+<!-- === END: [2026-12-19] Обновление версии Android APK до 0.2.12 (versionCode 212) === -->
 
     <!-- === START: [2026-12-01] targetSdkVersion 34 без принудительного edge-to-edge, hardwareAccelerated и тема Fullscreen === -->
     <uses-sdk
