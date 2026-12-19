@@ -543,7 +543,7 @@ pub(super) fn render_rdp_pane(
                                     overlay_reconnect = true;
                                 }
                                 if rdp_auto_info.is_some()
-                                    && ui.button("✕ Отмена").clicked()
+                                    && ui.button("× Отмена").clicked()
                                 {
                                     *rcx.cancel_auto_reconnect_idx = Some(pane_idx);
                                 }
@@ -886,7 +886,7 @@ pub(super) fn render_rdp_pane(
                                     let drag_resp = ui
                                         .add(
                                             egui::Label::new(
-                                                RichText::new("⠿")
+                                                RichText::new("::")
                                                     .color(Color32::from_rgb(148, 163, 184))
                                                     .strong(),
                                             )
@@ -1030,7 +1030,7 @@ pub(super) fn render_rdp_pane(
                             .show(ui, |ui| {
                                 let resp = ui.add(
                                     egui::Label::new(
-                                        RichText::new("⠿ ▾ RDP")
+                                        RichText::new(":: ▾ RDP")
                                             .small()
                                             .color(Color32::from_rgb(203, 213, 225)),
                                     )

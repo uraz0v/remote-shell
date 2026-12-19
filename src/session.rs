@@ -196,6 +196,10 @@ pub struct Session {
     paste_delay_ms: u64,
     pub sftp_open: bool,
     pub sftp_state: Arc<Mutex<SftpState>>,
+// === START: [2026-12-19] Состояние панели и движка SSH-пробросов портов ===
+    pub tunnels_open: bool,
+    pub tunnels: Option<crate::port_forward::SessionTunnels>,
+// === END: [2026-12-19] Состояние панели и движка SSH-пробросов портов ===
     pub last_seen_seq: u64,
     pub has_unread: bool,
     pub notify_on_finish: bool,
@@ -1338,6 +1342,8 @@ impl Session {
             tx_cmd: tx,
             paste_delay_ms: 0,
             sftp_open: false,
+            tunnels_open: false,
+            tunnels: None,
             sftp_state: Arc::new(Mutex::new(SftpState::default())),
             last_seen_seq: 0,
             has_unread: false,
@@ -2116,6 +2122,8 @@ impl Session {
             tx_cmd: tx,
             paste_delay_ms: paste_delay,
             sftp_open: false,
+            tunnels_open: false,
+            tunnels: None,
             sftp_state,
             last_seen_seq: 0,
             has_unread: false,
@@ -2190,6 +2198,8 @@ impl Session {
             tx_cmd: tx,
             paste_delay_ms: 0,
             sftp_open: false,
+            tunnels_open: false,
+            tunnels: None,
             sftp_state: Arc::new(Mutex::new(SftpState::default())),
             last_seen_seq: 0,
             has_unread: false,
@@ -2260,6 +2270,13 @@ impl Session {
         }
     }
 // === END: [2026-11-30] Использование empty_stub, RdpPaneState, scale_pct и ctx в new_rdp / reconnect_clone ===
+
+    pub fn active_tunnels_count(&self) -> usize {
+        self.tunnels
+            .as_ref()
+            .map(|t| t.active_count())
+            .unwrap_or(0)
+    }
 
     pub fn is_ssh(&self) -> bool {
         matches!(self.kind, SessionKind::Ssh { .. })

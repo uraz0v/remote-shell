@@ -764,7 +764,7 @@ impl SshApp {
                             {
                                 crate::android_toggle_soft_keyboard();
                             }
-                            ui.menu_button("⋮", |ui| {
+                            ui.menu_button("...", |ui| {
                                 #[cfg(target_os = "android")]
                                 {
                                     let lang_lbl = if self.android_ru_layout {
@@ -789,6 +789,7 @@ impl SshApp {
                                         if let Some(sess) = tab.active_session_mut() {
                                             sess.sftp_open = !sess.sftp_open;
                                             if sess.sftp_open {
+                                                sess.tunnels_open = false;
                                                 self.sftp_panel_gen = self.sftp_panel_gen.wrapping_add(1);
                                                 self.sftp_last_sig = (String::new(), 0);
                                                 sess.open_sftp_at_terminal_cwd();
@@ -797,7 +798,18 @@ impl SshApp {
                                     }
                                     ui.close();
                                 }
-                                if ui.button("◫ Разделить по горизонтали").clicked() {
+                                if is_ssh_active && ui.button("⇄ Туннели (SSH)").clicked() {
+                                    if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
+                                        if let Some(sess) = tab.active_session_mut() {
+                                            sess.tunnels_open = !sess.tunnels_open;
+                                            if sess.tunnels_open {
+                                                sess.sftp_open = false;
+                                            }
+                                        }
+                                    }
+                                    ui.close();
+                                }
+                                if ui.button("▸ Разделить по горизонтали").clicked() {
                                     self.pending_split = Some(true);
                                     self.open_quick_connect();
                                     ui.close();
@@ -867,10 +879,33 @@ impl SshApp {
 
                         ui.separator();
 
-                        // Кнопка SFTP Файлы для текущей активной панели
+                        // Кнопки SFTP Файлы и SSH-туннели для текущей активной панели
                         if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
                             if let Some(sess) = tab.active_session_mut() {
                                 if sess.is_ssh() {
+                                    let active_tun = sess.active_tunnels_count();
+                                    let tun_lbl = if active_tun > 0 {
+                                        format!("⇄ Туннели ({active_tun})")
+                                    } else {
+                                        "⇄ Туннели".to_string()
+                                    };
+                                    let tun_btn = if sess.tunnels_open || active_tun > 0 {
+                                        RichText::new(tun_lbl)
+                                            .color(Color32::from_rgb(74, 222, 128))
+                                            .strong()
+                                    } else {
+                                        RichText::new(tun_lbl)
+                                            .color(Color32::from_rgb(226, 232, 240))
+                                    };
+                                    if ui.button(tun_btn).clicked() {
+                                        sess.tunnels_open = !sess.tunnels_open;
+                                        if sess.tunnels_open
+                                            && ui.ctx().content_rect().width() < 900.0
+                                        {
+                                            sess.sftp_open = false;
+                                        }
+                                    }
+
                                     let btn = if sess.sftp_open {
                                         RichText::new("📁 Файлы").color(Color32::from_rgb(96, 165, 250)).strong()
                                     } else {
@@ -879,6 +914,9 @@ impl SshApp {
                                     if ui.button(btn).clicked() {
                                         sess.sftp_open = !sess.sftp_open;
                                         if sess.sftp_open {
+                                            if ui.ctx().content_rect().width() < 900.0 {
+                                                sess.tunnels_open = false;
+                                            }
                                             self.sftp_panel_gen = self.sftp_panel_gen.wrapping_add(1);
                                             self.sftp_last_sig = (String::new(), 0);
                                             sess.open_sftp_at_terminal_cwd();

@@ -6,7 +6,9 @@ mod extra_keys;
 // === START: [2026-12-18] Подключение модуля левой боковой панели профилей ===
 mod profiles_panel;
 // === END: [2026-12-18] Подключение модуля левой боковой панели профилей ===
-// === START: [2026-12-18] Подключение общего UI-кита ===
+// === START: [2026-12-19] Подключение модуля панели SSH-пробросов портов ===
+mod port_forward_panel;
+// === END: [2026-12-19] Подключение модуля панели SSH-пробросов портов ===
 pub(super) mod ui_kit;
 // === END: [2026-12-18] Подключение общего UI-кита ===
 mod quick_connect;
@@ -275,9 +277,10 @@ pub struct SshApp {
 // === START: [2026-12-18] Состояние локальной панели двухпанельного SFTP-менеджера ===
     pub sftp_local_pane: sftp_panel::LocalSftpPaneState,
 // === END: [2026-12-18] Состояние локальной панели двухпанельного SFTP-менеджера ===
-// === START: [2026-12-18] Путь к последнему скачанному APK/пакету обновления ===
+// === START: [2026-12-19] Состояние панели SSH-пробросов портов ===
     pub last_downloaded_update_path: Option<String>,
-// === END: [2026-12-18] Путь к последнему скачанному APK/пакету обновления ===
+    pub port_forward_ui: port_forward_panel::PortForwardPanelState,
+// === END: [2026-12-19] Состояние панели SSH-пробросов портов ===
 }
 
 impl SshApp {
@@ -438,6 +441,7 @@ impl SshApp {
 // === END: [2026-12-18] Инициализация состояния левой боковой панели профилей ===
             sftp_local_pane: sftp_panel::LocalSftpPaneState::default(),
             last_downloaded_update_path: None,
+            port_forward_ui: port_forward_panel::PortForwardPanelState::default(),
         };
 
         let tabs_store = SavedTabsStore::load_with_legacy(&mut app.profile_store);
@@ -648,8 +652,20 @@ impl SshApp {
         }
     }
 
-    fn setup_fonts(ctx: &egui::Context, preferred: &str) {
+// === START: [2026-12-19] Портативная конфигурация шрифтов egui с Hack в Proportional для стрелок/шевронов на Android ===
+    pub(super) fn build_portable_font_definitions() -> FontDefinitions {
         let mut fonts = FontDefinitions::default();
+        if let Some(family) = fonts.families.get_mut(&FontFamily::Proportional) {
+            let hack = "Hack".to_owned();
+            if fonts.font_data.contains_key(&hack) && !family.contains(&hack) {
+                family.push(hack);
+            }
+        }
+        fonts
+    }
+
+    fn setup_fonts(ctx: &egui::Context, preferred: &str) {
+        let mut fonts = Self::build_portable_font_definitions();
         let mut candidates: Vec<&str> = Vec::new();
         match preferred {
             "SF Mono" => candidates.push("/System/Library/Fonts/SFNSMono.ttf"),
@@ -687,6 +703,8 @@ impl SshApp {
         let fallback_candidates = [
             "/System/Library/Fonts/Apple Braille.ttf",
             "/System/Library/Fonts/Apple Symbols.ttf",
+            "/system/fonts/NotoSansSymbols-Regular-Subsetted.ttf",
+            "/system/fonts/NotoSansSymbols-Regular-Subsetted2.ttf",
             "C:\\Windows\\Fonts\\seguisym.ttf",
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         ];
@@ -1674,6 +1692,18 @@ impl eframe::App for SshApp {
 
         self.handle_global_shortcuts(ctx, modal_open, wants_kb_elsewhere);
 
+// === START: [2026-12-19] Глобальное отслеживание фокуса текстовых полей для открытия клавиатуры на Android ===
+        #[cfg(target_os = "android")]
+        {
+            let text_focused =
+                ctx.text_edit_focused() && ctx.memory(|m| m.focused()) != Some(term_id);
+            if text_focused && !self.android_text_edit_was_focused {
+                crate::android_show_soft_keyboard();
+            }
+            self.android_text_edit_was_focused = text_focused;
+        }
+// === END: [2026-12-19] Глобальное отслеживание фокуса текстовых полей для открытия клавиатуры на Android ===
+
         let active_rdp_auth = self
             .tabs
             .get(self.active_tab_index)
@@ -1765,7 +1795,7 @@ impl eframe::App for SshApp {
             self.save_config_now();
             self.sync_status = Some((
                 if writable {
-                    "✓ Файл синхронизации привязан".to_string()
+                    "✔ Файл синхронизации привязан".to_string()
                 } else {
                     "⚠ Файл привязан только для чтения (SAF). Для записи используйте «Создать новый»".to_string()
                 },
@@ -1813,7 +1843,7 @@ impl eframe::App for SshApp {
                         crate::sync::SelfUpdateOutcome::DownloadedTo(path) => {
                             self.last_downloaded_update_path = Some(path.clone());
                             self.update_status =
-                                Some((format!("✓ Пакет обновления сохранён: {path}"), false));
+                                Some((format!("✔ Пакет обновления сохранён: {path}"), false));
                         }
                     },
                     SyncBgEvent::Error(err) => {
@@ -1852,7 +1882,7 @@ impl eframe::App for SshApp {
                                 self.start_sync_push();
                             } else {
                                 self.sync_status = Some((
-                                    "✓ Все данные идентичны, изменений не требуется".to_string(),
+                                    "✔ Все данные идентичны, изменений не требуется".to_string(),
                                     false,
                                 ));
                             }
@@ -1883,7 +1913,7 @@ impl eframe::App for SshApp {
                     SyncBgEvent::GistRevisions(revs) => {
                         self.sync_gist_revisions = revs;
                         self.sync_status = Some((
-                            "✓ История ревизий Gist загружена".to_string(),
+                            "✔ История ревизий Gist загружена".to_string(),
                             false,
                         ));
                     }
@@ -1897,7 +1927,7 @@ impl eframe::App for SshApp {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                         crate::sync::SelfUpdateOutcome::DownloadedTo(path) => {
-                            self.sync_status = Some((format!("✓ Пакет обновления сохранён: {path}"), false));
+                            self.sync_status = Some((format!("✔ Пакет обновления сохранён: {path}"), false));
                         }
                     },
                     SyncBgEvent::Error(err) => {
@@ -1949,6 +1979,7 @@ impl eframe::App for SshApp {
         }
 
         self.render_sftp_panel(ui);
+        self.render_port_forward_panel(ui);
 
         #[cfg(target_os = "android")]
         self.render_android_extra_keys_bar(ui, &palette);

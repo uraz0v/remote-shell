@@ -165,6 +165,80 @@ pub enum AuthType {
 }
 // === END: [2026-12-01] Режим приватного SSH-ключа по умолчанию и варианты AuthType::Default ===
 
+// === START: [2026-12-19] Модель правил SSH-проброса портов (Local -L, Remote -R, Dynamic SOCKS5 -D) ===
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum PortForwardKind {
+    #[default]
+    Local,
+    Remote,
+    Dynamic,
+}
+
+impl PortForwardKind {
+    pub fn short_flag(self) -> &'static str {
+        match self {
+            PortForwardKind::Local => "-L",
+            PortForwardKind::Remote => "-R",
+            PortForwardKind::Dynamic => "-D",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PortForwardKind::Local => "Local (-L)",
+            PortForwardKind::Remote => "Remote (-R)",
+            PortForwardKind::Dynamic => "SOCKS5 (-D)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PortForwardRule {
+    pub id: String,
+    pub label: String,
+    pub kind: PortForwardKind,
+    pub bind_addr: String,
+    pub bind_port: u16,
+    pub target_host: String,
+    pub target_port: u16,
+    pub auto_start: bool,
+}
+
+impl Default for PortForwardRule {
+    fn default() -> Self {
+        Self {
+            id: uuid_simple(),
+            label: String::new(),
+            kind: PortForwardKind::Local,
+            bind_addr: "127.0.0.1".to_string(),
+            bind_port: 8080,
+            target_host: "127.0.0.1".to_string(),
+            target_port: 80,
+            auto_start: false,
+        }
+    }
+}
+
+impl PortForwardRule {
+    pub fn summary(&self) -> String {
+        match self.kind {
+            PortForwardKind::Dynamic => {
+                format!("-D {}:{} (SOCKS5)", self.bind_addr, self.bind_port)
+            }
+            PortForwardKind::Local | PortForwardKind::Remote => format!(
+                "{} {}:{} -> {}:{}",
+                self.kind.short_flag(),
+                self.bind_addr,
+                self.bind_port,
+                self.target_host,
+                self.target_port
+            ),
+        }
+    }
+}
+// === END: [2026-12-19] Модель правил SSH-проброса портов (Local -L, Remote -R, Dynamic SOCKS5 -D) ===
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Profile {
     pub id: String,
@@ -230,6 +304,10 @@ pub struct Profile {
     #[serde(default)]
     pub folder_path: String,
 // === END: [2026-12-18] Путь папки профиля для иерархического дерева ===
+// === START: [2026-12-19] Список правил SSH-проброса портов профиля ===
+    #[serde(default)]
+    pub port_forwards: Vec<PortForwardRule>,
+// === END: [2026-12-19] Список правил SSH-проброса портов профиля ===
     /// Пароль для текущей сессии (не сериализуется в открытый файл)
     #[serde(skip)]
     pub session_password: Option<String>,
@@ -277,6 +355,7 @@ impl Default for Profile {
 // === END: [2026-12-15] Значения по умолчанию rdp_sharp_text и rdp_logical_scale ===
             updated_at: chrono::Local::now().timestamp(),
             folder_path: String::new(),
+            port_forwards: Vec::new(),
             session_password: None,
         }
     }

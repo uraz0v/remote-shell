@@ -537,6 +537,13 @@ fn describe_profile_changes(local: &Profile, remote: &Profile) -> Vec<String> {
     if local.cisco_mode != remote.cisco_mode || local.term_type != remote.term_type {
         diffs.push("Параметры терминала/Cisco изменены".to_string());
     }
+    if local.port_forwards != remote.port_forwards {
+        diffs.push(format!(
+            "SSH-туннели: {} -> {}",
+            local.port_forwards.len(),
+            remote.port_forwards.len()
+        ));
+    }
     if local.rdp_quality != remote.rdp_quality
         || local.rdp_stretch_to_fit != remote.rdp_stretch_to_fit
         || local.rdp_domain != remote.rdp_domain

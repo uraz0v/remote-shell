@@ -53,7 +53,7 @@ impl SshApp {
             if let Some(rel) = &self.update_release_info {
                 if !crate::sync::is_newer_version(&rel.tag_name, env!("CARGO_PKG_VERSION")) {
                     ui.label(
-                        RichText::new("✓ Актуальная версия")
+                        RichText::new("✔ Актуальная версия")
                             .small()
                             .color(Color32::from_rgb(74, 222, 128)),
                     );
@@ -172,22 +172,36 @@ impl SshApp {
         let mut save_now = false;
         let mut save_dirty = false;
 
-// === START: [2026-12-04] Позиционирование окна настроек строго ниже верхней панели и адаптация ширины/скролла ===
+// === START: [2026-12-19] Адаптивное позиционирование окна Настроек с учётом Android IME и узких экранов ===
         let screen = ctx.content_rect();
+        #[cfg(target_os = "android")]
+        let ime_pt = (crate::android_ime_bottom_inset_px() as f32 / ctx.pixels_per_point())
+            .clamp(0.0, 500.0);
+        #[cfg(not(target_os = "android"))]
+        let ime_pt = 0.0;
         let top_y = (self.top_bar_bottom_y + 4.0).max(screen.min.y + 40.0);
-        let avail_h = (screen.max.y - top_y - 8.0).max(200.0);
-        let avail_w = (screen.width() - 16.0).max(320.0);
-        let win_w = avail_w.min(920.0);
-        let min_w = avail_w.min(780.0);
+        let avail_h = (screen.max.y - ime_pt - top_y - 8.0).max(160.0);
+        let avail_w = (screen.width() - 12.0).max(240.0);
+        let is_mobile_narrow = screen.width() < 620.0;
+        let win_w = if is_mobile_narrow {
+            avail_w
+        } else {
+            avail_w.min(900.0)
+        };
+        let min_w = if is_mobile_narrow {
+            avail_w
+        } else {
+            avail_w.min(460.0)
+        };
         let win_h = avail_h.min(580.0);
         let safe_rect = egui::Rect::from_min_max(
             egui::Pos2::new(screen.min.x + 6.0, top_y),
-            egui::Pos2::new(screen.max.x - 6.0, screen.max.y - 6.0),
+            egui::Pos2::new(screen.max.x - 6.0, (screen.max.y - ime_pt - 6.0).max(top_y + 120.0)),
         );
 
         egui::Window::new("⚙ Настройки")
             .open(&mut open_flag)
-            .resizable(true)
+            .resizable(!is_mobile_narrow)
             .constrain_to(safe_rect)
             .default_pos([
                 screen.min.x + ((screen.width() - win_w) * 0.5).max(6.0),
@@ -199,7 +213,7 @@ impl SshApp {
             .max_height(avail_h)
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
-// === END: [2026-12-04] Позиционирование окна настроек строго ниже верхней панели и адаптация ширины/скролла ===
+// === END: [2026-12-19] Адаптивное позиционирование окна Настроек с учётом Android IME и узких экранов ===
                     if ui
                         .selectable_label(
                             self.settings_tab == SettingsTab::Appearance,
@@ -254,10 +268,15 @@ impl SshApp {
 
                 match self.settings_tab {
                     SettingsTab::Appearance => {
-                        // === START: [2026-12-18] Единый скролл-контейнер для вкладки Внешний вид ===
+                        // === START: [2026-12-19] Адаптивный скролл-контейнер и ширина слайдеров для узких экранов ===
                         super::ui_kit::settings_tab_scroll(ui, "settings_appearance_scroll", |ui| {
+                        let is_narrow_form = ui.available_width() < 540.0;
+                        if is_narrow_form {
+                            ui.spacing_mut().slider_width =
+                                (ui.available_width() - 95.0).clamp(90.0, 220.0);
+                        }
                         egui::Grid::new("appearance_grid")
-                            .num_columns(2)
+                            .num_columns(if is_narrow_form { 1 } else { 2 })
                             .spacing([12.0, 10.0])
                             .show(ui, |ui| {
 // === START: [2026-12-01] Переключатель системного статус-бара Android в настройках ===
@@ -1498,7 +1517,7 @@ impl SshApp {
                                                 {
                                                     if std::fs::write(&p, &bytes).is_ok() {
                                                         self.sync_status = Some((
-                                                            format!("✓ Экспортировано в {}", p.display()),
+                                                            format!("✔ Экспортировано в {}", p.display()),
                                                             false,
                                                         ));
                                                     }
@@ -1509,7 +1528,7 @@ impl SshApp {
                                                     if std::fs::write(&p, &bytes).is_ok() {
                                                         crate::android_share_sync_file(&p.to_string_lossy());
                                                         self.sync_status = Some((
-                                                            "✓ Файл подготовлен для отправки".to_string(),
+                                                            "✔ Файл подготовлен для отправки".to_string(),
                                                             false,
                                                         ));
                                                     }
@@ -1543,7 +1562,7 @@ impl SshApp {
                                                     );
                                                     if plan.is_empty() {
                                                         self.sync_status = Some((
-                                                            "✓ Все данные идентичны, изменений не требуется".to_string(),
+                                                            "✔ Все данные идентичны, изменений не требуется".to_string(),
                                                             false,
                                                         ));
                                                     } else {
@@ -1945,7 +1964,7 @@ impl SshApp {
                     for (idx, f) in prof.rdp_shared_folders.iter().enumerate() {
                         ui.horizontal(|ui| {
                             ui.label(format!("  • {} ({})", f.name, f.path));
-                            if ui.small_button("✕").clicked() {
+                            if ui.small_button("×").clicked() {
                                 remove_idx = Some(idx);
                             }
                         });
@@ -2401,9 +2420,9 @@ impl SshApp {
             let ev = match res {
                 Ok(new_gist_id) => super::SyncBgEvent::UploadedOk {
                     msg: if is_auto {
-                        "✓ Авто-синхронизация завершена".to_string()
+                        "✔ Авто-синхронизация завершена".to_string()
                     } else {
-                        "✓ Настройки зашифрованы и выгружены".to_string()
+                        "✔ Настройки зашифрованы и выгружены".to_string()
                     },
                     new_hash,
                     new_gist_id,
@@ -2463,7 +2482,7 @@ impl SshApp {
                                         ("[+ Только на этом устройстве]", Color32::from_rgb(96, 165, 250))
                                     }
                                     crate::sync::ProfileDiffKind::Modified => {
-                                        ("[✎ Изменён]", Color32::from_rgb(250, 204, 21))
+                                        ("[✏ Изменён]", Color32::from_rgb(250, 204, 21))
                                     }
                                     crate::sync::ProfileDiffKind::DeletedRemote => {
                                         ("[🗑 Удалён]", Color32::from_rgb(248, 113, 113))
@@ -2542,7 +2561,7 @@ impl SshApp {
                             ui.label(RichText::new("Общие настройки:").strong());
                             for sd in &mut plan.setting_diffs {
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.label(RichText::new(format!("✎ {}:", sd.label)).color(Color32::from_rgb(250, 204, 21)));
+                                    ui.label(RichText::new(format!("✏ {}:", sd.label)).color(Color32::from_rgb(250, 204, 21)));
                                     ui.label(format!("{} → {}", sd.local_val, sd.remote_val));
                                     ui.checkbox(&mut sd.take_remote, "Применить");
                                 });
@@ -2608,7 +2627,7 @@ impl SshApp {
 
         if apply_clicked {
             crate::sync::apply_merge_plan(&mut self.profile_store, &plan);
-            self.sync_status = Some(("✓ Слияние применено".to_string(), false));
+            self.sync_status = Some(("✔ Слияние применено".to_string(), false));
             if plan.needs_write_back() && !self.profile_store.sync_config.linked_file_readonly {
                 self.start_sync_push();
             }
@@ -2653,7 +2672,7 @@ impl SshApp {
                                             );
                                             if plan.is_empty() {
                                                 self.sync_status = Some((
-                                                    "✓ Данные совпадают с выбранным снимком".to_string(),
+                                                    "✔ Данные совпадают с выбранным снимком".to_string(),
                                                     false,
                                                 ));
                                             } else {

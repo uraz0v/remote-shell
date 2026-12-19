@@ -100,6 +100,7 @@ fn render_profile_row(
     prof: &Profile,
     selected_id: &mut Option<String>,
     all_folders: &[String],
+    is_touch: bool,
     actions: &mut Vec<SidebarAction>,
 ) {
     let is_sel = selected_id.as_deref() == Some(prof.id.as_str());
@@ -113,6 +114,11 @@ fn render_profile_row(
     } else {
         Color32::from_rgb(203, 213, 225)
     };
+    let row_sense = if is_touch {
+        Sense::click()
+    } else {
+        Sense::click_and_drag()
+    };
     let resp = super::ui_kit::icon_label_button(
         ui,
         icon,
@@ -120,11 +126,13 @@ fn render_profile_row(
         &prof.name,
         is_sel,
         text_col,
-        Sense::click_and_drag(),
+        row_sense,
     )
     .on_hover_text(format!("{}@{}:{}", prof.username, prof.host, prof.port));
 
-    resp.dnd_set_drag_payload(prof.id.clone());
+    if !is_touch {
+        resp.dnd_set_drag_payload(prof.id.clone());
+    }
 
     if resp.clicked() {
         *selected_id = Some(prof.id.clone());
@@ -137,7 +145,7 @@ fn render_profile_row(
             actions.push(SidebarAction::Connect(prof.clone()));
             ui.close();
         }
-        if ui.button("◫ Разделить вправо").clicked() {
+        if ui.button("▸ Разделить вправо").clicked() {
             actions.push(SidebarAction::SplitRight(prof.clone()));
             ui.close();
         }
@@ -189,6 +197,7 @@ fn render_folder_node(
     force_expand: bool,
     selected_id: &mut Option<String>,
     all_folders: &[String],
+    is_touch: bool,
     actions: &mut Vec<SidebarAction>,
 ) {
     for child in node.children.values() {
@@ -274,6 +283,7 @@ fn render_folder_node(
                     force_expand,
                     selected_id,
                     all_folders,
+                    is_touch,
                     actions,
                 );
             });
@@ -281,7 +291,7 @@ fn render_folder_node(
     }
 
     for prof in &node.profiles {
-        render_profile_row(ui, prof, selected_id, all_folders, actions);
+        render_profile_row(ui, prof, selected_id, all_folders, is_touch, actions);
     }
 }
 
@@ -313,28 +323,26 @@ impl SshApp {
             .frame(
                 egui::Frame::NONE
                     .fill(palette.ui_bar_bg)
-                    .inner_margin(egui::Margin::same(8))
+                    .inner_margin(egui::Margin {
+                        left: 8,
+                        right: 0,
+                        top: 6,
+                        bottom: 6,
+                    })
                     .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(32, 36, 46))),
             )
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let root_drop = super::ui_kit::icon_label_button(
-                        ui,
-                        super::ui_kit::UiIcon::ProfilesSidebar,
-                        Color32::from_rgb(148, 163, 184),
-                        "Корень",
-                        false,
-                        Color32::from_rgb(148, 163, 184),
-                        Sense::click(),
-                    )
-                    .on_hover_text("Перетащите профиль сюда, чтобы переместить в корень");
-                    if let Some(dragged_prof_id) = root_drop.dnd_release_payload::<String>() {
-                        actions.push(SidebarAction::MoveToFolder(
-                            (*dragged_prof_id).clone(),
-                            String::new(),
-                        ));
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let is_touch = cfg!(target_os = "android") || ui.input(|i| i.any_touches());
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin {
+                        left: 0,
+                        right: 8,
+                        top: 0,
+                        bottom: 0,
+                    })
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let btn_sz = Vec2::splat(26.0);
                         if super::ui_kit::toolbar_icon_button(
                             ui,
@@ -397,16 +405,17 @@ impl SshApp {
                                 .unwrap_or_default();
                             actions.push(SidebarAction::NewProfileInFolder(target_folder));
                         }
-                    });
-                });
+                            });
+                        });
 
-                ui.add_space(4.0);
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.profiles_sidebar_filter)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("🔍 Фильтр (папка / имя / хост)…"),
-                );
-                ui.separator();
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.profiles_sidebar_filter)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("🔍 Фильтр (папка / имя / хост)…"),
+                        );
+                        ui.separator();
+                    });
 
                 let query = self.profiles_sidebar_filter.trim().to_string();
                 let filtered_profiles: Vec<Profile> = if query.is_empty() {
@@ -430,30 +439,7 @@ impl SshApp {
                     .cloned()
                     .collect();
 
-                let list_h = (ui.available_height() - 96.0).max(120.0);
-                egui::ScrollArea::vertical()
-                    .id_salt("profiles_sidebar_tree_scroll")
-                    .max_height(list_h)
-                    .show(ui, |ui| {
-                        render_folder_node(
-                            ui,
-                            &tree,
-                            &mut collapsed_set,
-                            &mut collapse_changed,
-                            !query.is_empty(),
-                            &mut self.selected_sidebar_profile_id,
-                            &all_folders,
-                            &mut actions,
-                        );
-                    });
-
-                if collapse_changed {
-                    self.profile_store.collapsed_profile_folders =
-                        collapsed_set.into_iter().collect();
-                    let _ = self.profile_store.save();
-                }
-
-                // Нижняя секция «Конфигурация» (инспектор выбранного профиля в стиле mRemoteNG)
+                // Нижняя секция «Конфигурация» закреплена через Panel::bottom до ScrollArea, чтобы не уходить за экран на Android
                 if let Some(sel_id) = self.selected_sidebar_profile_id.as_deref() {
                     if let Some(prof) = self
                         .profile_store
@@ -462,52 +448,113 @@ impl SshApp {
                         .find(|p| p.id == sel_id)
                         .cloned()
                     {
-                        ui.separator();
-                        egui::Frame::NONE
-                            .fill(Color32::from_rgb(20, 24, 33))
-                            .corner_radius(6.0)
-                            .inner_margin(egui::Margin::same(6))
+                        egui::Panel::bottom("profiles_selected_inspector")
+                            .frame(
+                                egui::Frame::NONE
+                                    .fill(palette.ui_bar_bg)
+                                    .inner_margin(egui::Margin {
+                                        left: 0,
+                                        right: 8,
+                                        top: 4,
+                                        bottom: 2,
+                                    }),
+                            )
                             .show(ui, |ui| {
-                                ui.set_min_width(ui.available_width());
-                                ui.label(RichText::new(&prof.name).strong().color(Color32::WHITE));
-                                if !prof.folder_path.is_empty() {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "📁 {}",
-                                            prof.folder_path.replace('/', " › ")
-                                        ))
-                                        .small()
-                                        .color(Color32::from_rgb(148, 163, 184)),
-                                    );
-                                }
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{}@{}:{}",
-                                        prof.username, prof.host, prof.port
-                                    ))
-                                    .monospace()
-                                    .small()
-                                    .color(Color32::from_rgb(125, 211, 252)),
-                                );
-                                ui.add_space(4.0);
-                                ui.columns(2, |cols| {
-                                    let w0 = cols[0].available_width();
-                                    if cols[0]
-                                        .add_sized(Vec2::new(w0, 26.0), egui::Button::new("▶ Подкл."))
-                                        .clicked()
-                                    {
-                                        actions.push(SidebarAction::Connect(prof.clone()));
-                                    }
-                                    let w1 = cols[1].available_width();
-                                    if cols[1]
-                                        .add_sized(Vec2::new(w1, 26.0), egui::Button::new("✏ Изм."))
-                                        .clicked()
-                                    {
-                                        actions.push(SidebarAction::Edit(prof.clone()));
-                                    }
-                                });
+                                ui.separator();
+                                egui::Frame::NONE
+                                    .fill(Color32::from_rgb(20, 24, 33))
+                                    .corner_radius(6.0)
+                                    .inner_margin(egui::Margin::same(6))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        ui.label(
+                                            RichText::new(&prof.name).strong().color(Color32::WHITE),
+                                        );
+                                        if !prof.folder_path.is_empty() {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "📁 {}",
+                                                    prof.folder_path.replace('/', " › ")
+                                                ))
+                                                .small()
+                                                .color(Color32::from_rgb(148, 163, 184)),
+                                            );
+                                        }
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{}@{}:{}",
+                                                prof.username, prof.host, prof.port
+                                            ))
+                                            .monospace()
+                                            .small()
+                                            .color(Color32::from_rgb(125, 211, 252)),
+                                        );
+                                        ui.add_space(4.0);
+                                        let gap = ui.spacing().item_spacing.x;
+                                        let btn_w = ((ui.available_width() - gap) * 0.5).max(52.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            if ui
+                                                .add_sized(
+                                                    Vec2::new(btn_w, 26.0),
+                                                    egui::Button::new("▶ Подкл."),
+                                                )
+                                                .clicked()
+                                            {
+                                                actions.push(SidebarAction::Connect(prof.clone()));
+                                            }
+                                            if ui
+                                                .add_sized(
+                                                    Vec2::new(btn_w, 26.0),
+                                                    egui::Button::new("✏ Изм."),
+                                                )
+                                                .clicked()
+                                            {
+                                                actions.push(SidebarAction::Edit(prof.clone()));
+                                            }
+                                        });
+                                    });
                             });
                     }
+                }
+
+                egui::ScrollArea::vertical()
+                    .id_salt("profiles_sidebar_tree_scroll")
+                    .auto_shrink([false, false])
+                    .max_height(ui.available_height().max(80.0))
+                    .show(ui, |ui| {
+                        let root_drop = super::ui_kit::icon_label_button(
+                            ui,
+                            super::ui_kit::UiIcon::ProfilesSidebar,
+                            Color32::from_rgb(148, 163, 184),
+                            "Корень",
+                            false,
+                            Color32::from_rgb(148, 163, 184),
+                            Sense::click(),
+                        )
+                        .on_hover_text("Перетащите профиль сюда, чтобы переместить в корень");
+                        if let Some(dragged_prof_id) = root_drop.dnd_release_payload::<String>() {
+                            actions.push(SidebarAction::MoveToFolder(
+                                (*dragged_prof_id).clone(),
+                                String::new(),
+                            ));
+                        }
+                        render_folder_node(
+                            ui,
+                            &tree,
+                            &mut collapsed_set,
+                            &mut collapse_changed,
+                            !query.is_empty(),
+                            &mut self.selected_sidebar_profile_id,
+                            &all_folders,
+                            is_touch,
+                            &mut actions,
+                        );
+                    });
+
+                if collapse_changed {
+                    self.profile_store.collapsed_profile_folders =
+                        collapsed_set.into_iter().collect();
+                    let _ = self.profile_store.save();
                 }
             });
 

@@ -425,7 +425,7 @@ fn render_single_pane(
                                 *rcx.reconnect_pane_idx = Some(pane_idx);
                             }
                             if auto_info.is_some()
-                                && ui.small_button("✕ Отмена").clicked()
+                                && ui.small_button("× Отмена").clicked()
                             {
                                 *rcx.cancel_auto_reconnect_idx = Some(pane_idx);
                             }
@@ -602,10 +602,10 @@ fn render_single_pane(
             )
         } else {
             (
-                "◫ Разделить вправо (SSH / Quick Connect)",
-                "⬓ Разделить вниз (SSH / Quick Connect)",
-                "◫ Локальный терминал вправо",
-                "⬓ Локальный терминал вниз",
+                "▸ Разделить вправо (SSH / Quick Connect)",
+                "▾ Разделить вниз (SSH / Quick Connect)",
+                "▸ Локальный терминал вправо",
+                "▾ Локальный терминал вниз",
             )
         };
         if ui.button(lbl_ssh_h).clicked() {
@@ -1595,7 +1595,7 @@ fn render_single_pane(
                         }
                     }
 
-// === START: [2026-12-14] Адаптивная ширина popup автодополнения, обрезка длинных строк и hover-подсветка ✕ ===
+// === START: [2026-12-14] Адаптивная ширина popup автодополнения, обрезка длинных строк и hover-подсветка × ===
                     if rcx.autocomplete_mode == AutocompleteMode::PopupAndGhost {
                         let row_h = (line_h * 1.18).max(20.0);
                         let chrome_h = 34.0f32;
@@ -1633,13 +1633,13 @@ fn render_single_pane(
                             let del_hotkey = match rcx.hotkeys.primary_modifier {
                                 crate::profile::PrimaryHotkeyModifier::Command => {
                                     if cfg!(target_os = "macos") {
-                                        "⌘⌫"
+                                        "⌘Bksp"
                                     } else {
-                                        "Ctrl+⌫"
+                                        "Ctrl+Bksp"
                                     }
                                 }
-                                crate::profile::PrimaryHotkeyModifier::Ctrl => "Ctrl+⌫",
-                                crate::profile::PrimaryHotkeyModifier::Alt => "Alt+⌫",
+                                crate::profile::PrimaryHotkeyModifier::Ctrl => "Ctrl+Bksp",
+                                crate::profile::PrimaryHotkeyModifier::Alt => "Alt+Bksp",
                             };
 
                             egui::Area::new(Id::unique(("ac_popup", rcx.tab_idx, pane_idx)))
@@ -1749,7 +1749,7 @@ fn render_single_pane(
                                                 ui.painter().text(
                                                     del_rect.center(),
                                                     egui::Align2::CENTER_CENTER,
-                                                    "✕",
+                                                    "×",
                                                     FontId::proportional(11.0),
                                                     x_col,
                                                 );
@@ -1776,7 +1776,7 @@ fn render_single_pane(
                                             ui.add(
                                                 egui::Label::new(
                                                     RichText::new(format!(
-                                                        "→ подставить · ↑↓ выбор · {del_hotkey}/✕ удалить · Esc"
+                                                        "→ подставить · ↑↓ выбор · {del_hotkey}/× удалить · Esc"
                                                     ))
                                                     .small()
                                                     .color(Color32::from_rgb(148, 163, 184)),
@@ -1788,7 +1788,7 @@ fn render_single_pane(
                                 });
                         }
                     }
-// === END: [2026-12-14] Адаптивная ширина popup автодополнения, обрезка длинных строк и hover-подсветка ✕ ===
+// === END: [2026-12-14] Адаптивная ширина popup автодополнения, обрезка длинных строк и hover-подсветка × ===
                 }
             }
         }

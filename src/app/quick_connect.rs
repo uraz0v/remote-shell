@@ -205,11 +205,15 @@ impl SshApp {
                 };
                 let host_edit = ui.add(
                     egui::TextEdit::singleline(&mut self.quick_connect_query)
+                        .id(egui::Id::unique("quick_connect_host_input"))
                         .desired_width(f32::INFINITY)
                         .hint_text(hint),
                 );
                 if self.quick_connect_just_opened {
                     host_edit.request_focus();
+                    ui.ctx().request_repaint();
+                    #[cfg(target_os = "android")]
+                    crate::android_show_soft_keyboard();
                     self.quick_connect_just_opened = false;
                 }
                 if host_edit.has_focus() {

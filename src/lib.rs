@@ -3,6 +3,9 @@ pub mod app;
 pub mod autocomplete;
 pub mod ppk;
 pub mod profile;
+// === START: [2026-12-19] Модуль SSH-пробросов портов ===
+pub mod port_forward;
+// === END: [2026-12-19] Модуль SSH-пробросов портов ===
 pub mod rdp;
 pub mod session;
 pub mod sync;

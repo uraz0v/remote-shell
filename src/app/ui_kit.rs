@@ -1,4 +1,5 @@
 // === START: [2026-12-18] Общий UI-кит: векторные иконки, кнопки, скролл Настроек и адресная строка SFTP ===
+// === START: [2026-12-19] Правило проверки иконок: перед сдачей новой иконки проверять её наличие и рендер на всех платформах (macOS, Windows, Linux, Android) и проходить тест portable_ui_glyphs_all_exist_in_builtin_fonts ===
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,6 +21,11 @@ pub enum UiIcon {
     Refresh,
     ArrowGo,
     Columns,
+    MoreVertical,
+    PortForward,
+    DualPane,
+    SideDrawer,
+    DragGrip,
 }
 
 pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color: Color32) {
@@ -136,6 +142,37 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color: Colo
             let x2 = r.min.x + r.width() * 0.67;
             painter.line_segment([Pos2::new(x1, r.min.y + 1.0), Pos2::new(x1, r.max.y - 1.0)], thin);
             painter.line_segment([Pos2::new(x2, r.min.y + 1.0), Pos2::new(x2, r.max.y - 1.0)], thin);
+        }
+        UiIcon::MoreVertical => {
+            for dy in [-3.6f32, 0.0, 3.6] {
+                painter.circle_filled(Pos2::new(cx, cy + dy), 1.35, color);
+            }
+        }
+        UiIcon::PortForward => {
+            let y_top = cy - 2.6;
+            let y_bot = cy + 2.6;
+            painter.line_segment([Pos2::new(r.min.x + 1.5, y_top), Pos2::new(r.max.x - 1.5, y_top)], stroke);
+            painter.line_segment([Pos2::new(r.max.x - 4.5, y_top - 2.2), Pos2::new(r.max.x - 1.5, y_top)], thin);
+            painter.line_segment([Pos2::new(r.max.x - 4.5, y_top + 2.2), Pos2::new(r.max.x - 1.5, y_top)], thin);
+            painter.line_segment([Pos2::new(r.min.x + 1.5, y_bot), Pos2::new(r.max.x - 1.5, y_bot)], stroke);
+            painter.line_segment([Pos2::new(r.min.x + 4.5, y_bot - 2.2), Pos2::new(r.min.x + 1.5, y_bot)], thin);
+            painter.line_segment([Pos2::new(r.min.x + 4.5, y_bot + 2.2), Pos2::new(r.min.x + 1.5, y_bot)], thin);
+        }
+        UiIcon::DualPane => {
+            painter.rect_stroke(r, 1.3, stroke, egui::StrokeKind::Inside);
+            painter.line_segment([Pos2::new(cx, r.min.y + 1.0), Pos2::new(cx, r.max.y - 1.0)], stroke);
+        }
+        UiIcon::SideDrawer => {
+            painter.rect_stroke(r, 1.3, stroke, egui::StrokeKind::Inside);
+            let x = r.min.x + r.width() * 0.65;
+            painter.line_segment([Pos2::new(x, r.min.y + 1.0), Pos2::new(x, r.max.y - 1.0)], stroke);
+        }
+        UiIcon::DragGrip => {
+            for dx in [-2.2f32, 2.2] {
+                for dy in [-3.4f32, 0.0, 3.4] {
+                    painter.circle_filled(Pos2::new(cx + dx, cy + dy), 1.0, color);
+                }
+            }
         }
     }
 }
@@ -311,3 +348,91 @@ pub fn compact_address_bar(
     }
 }
 // === END: [2026-12-18] Общий UI-кит: векторные иконки, кнопки, скролл Настроек и адресная строка SFTP ===
+
+// === START: [2026-12-19] Адаптивная строка формы Настроек и автотест портативных глифов UI ===
+#[allow(dead_code)]
+pub fn responsive_form_row(
+    ui: &mut egui::Ui,
+    is_narrow: bool,
+    label: &str,
+    add_control: impl FnOnce(&mut egui::Ui),
+) {
+    if is_narrow {
+        ui.vertical(|ui| {
+            ui.label(
+                egui::RichText::new(label)
+                    .small()
+                    .color(Color32::from_rgb(160, 170, 188)),
+            );
+            ui.horizontal_wrapped(|ui| {
+                add_control(ui);
+            });
+            ui.add_space(4.0);
+        });
+    } else {
+        ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(200.0, 22.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.label(label);
+                },
+            );
+            ui.horizontal_wrapped(|ui| {
+                add_control(ui);
+            });
+        });
+        ui.add_space(2.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn portable_ui_glyphs_all_exist_in_builtin_fonts() {
+        use eframe::egui;
+        let ctx = egui::Context::default();
+        ctx.set_fonts(super::super::SshApp::build_portable_font_definitions());
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
+        out.textures_delta.clear();
+
+        let mut missing = Vec::new();
+        let mut files = Vec::new();
+        if let Ok(entries) = std::fs::read_dir("src/app") {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("rs") {
+                    files.push(p);
+                }
+            }
+        }
+        files.push(std::path::PathBuf::from("src/profile.rs"));
+
+        let font_id = egui::FontId::proportional(14.0);
+        for path in files {
+            let Ok(content) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            for (ln, line) in content.lines().enumerate() {
+                if line.trim_start().starts_with("//") {
+                    continue;
+                }
+                for ch in line.chars() {
+                    let cp = ch as u32;
+                    if cp > 0x2000 && !(0x0400..=0x04FF).contains(&cp) && cp != 0xFE0F {
+                        let ok = ctx.fonts_mut(|f| f.has_glyph(&font_id, ch));
+                        if !ok {
+                            missing.push(format!("{}:{} U+{:04X} ({ch})", path.display(), ln + 1, cp));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "Обнаружены UI-глифы, отсутствующие во встроенных шрифтах egui:\n{}",
+            missing.join("\n")
+        );
+    }
+}
+// === END: [2026-12-19] Адаптивная строка формы Настроек и автотест портативных глифов UI ===
