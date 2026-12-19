@@ -119,6 +119,10 @@ pub struct SyncedAppSettings {
     #[serde(default)]
     pub profile_folders: Vec<String>,
 // === END: [2026-12-18] Синхронизация списка папок профилей ===
+// === START: [2026-12-19] Синхронизация редактируемых пресетов SSH-пробросов портов ===
+    #[serde(default = "crate::profile::default_port_forward_presets")]
+    pub port_forward_presets: Vec<crate::profile::PortForwardRule>,
+// === END: [2026-12-19] Синхронизация редактируемых пресетов SSH-пробросов портов ===
 }
 
 impl Default for SyncedAppSettings {
@@ -161,6 +165,9 @@ impl SyncedAppSettings {
             android_always_show_extra_keys: store.android_always_show_extra_keys,
 // === END: [2026-12-18] Копирование настроек доп. клавиш в SyncedAppSettings ===
             profile_folders: store.profile_folders.clone(),
+// === START: [2026-12-19] Копирование пресетов SSH-пробросов в SyncedAppSettings ===
+            port_forward_presets: store.port_forward_presets.clone(),
+// === END: [2026-12-19] Копирование пресетов SSH-пробросов в SyncedAppSettings ===
         }
     }
 }
@@ -768,6 +775,17 @@ pub fn build_merge_plan(
             take_remote: true,
         });
     }
+// === START: [2026-12-19] Сравнение пресетов SSH-пробросов при построении плана слияния ===
+    if ls.port_forward_presets != rs.port_forward_presets {
+        setting_diffs.push(SettingDiffItem {
+            key: "port_forward_presets",
+            label: "Пресеты SSH-пробросов портов",
+            local_val: format!("{} шт.", ls.port_forward_presets.len()),
+            remote_val: format!("{} шт.", rs.port_forward_presets.len()),
+            take_remote: true,
+        });
+    }
+// === END: [2026-12-19] Сравнение пресетов SSH-пробросов при построении плана слияния ===
 
     let new_commands_count = count_new_sync_entries(&remote.command_history);
     let new_deleted_commands_count = count_new_deleted_commands(&remote.deleted_commands);
@@ -870,6 +888,11 @@ pub fn apply_merge_plan(store: &mut ProfileStore, plan: &SyncMergePlan) {
                 store.highlight_terminal_syntax = rs.highlight_terminal_syntax;
                 store.highlight_settings = rs.highlight_settings.clone();
             }
+// === START: [2026-12-19] Применение синхронизированных пресетов SSH-пробросов ===
+            "port_forward_presets" => {
+                store.port_forward_presets = rs.port_forward_presets.clone();
+            }
+// === END: [2026-12-19] Применение синхронизированных пресетов SSH-пробросов ===
             _ => {}
         }
     }
@@ -2059,5 +2082,25 @@ mod tests {
         assert!(!plan.is_empty());
     }
 // === END: [2026-12-14] Юнит-тест обнаружения удалённых команд в плане слияния ===
+
+// === START: [2026-12-19] Юнит-тест синхронизации редактируемых пресетов SSH-пробросов ===
+    #[test]
+    fn merge_plan_syncs_edited_port_forward_presets() {
+        let mut local = ProfileStore::default();
+        let mut remote_store = ProfileStore::default();
+        remote_store.port_forward_presets[0].bind_port = 1088;
+        remote_store.port_forward_presets[0].label = "SOCKS5 Custom".to_string();
+
+        let bundle = build_local_bundle(&remote_store, false);
+        let plan = build_merge_plan(&local, bundle, false);
+        assert!(
+            plan.setting_diffs.iter().any(|d| d.key == "port_forward_presets"),
+            "Изменение пресетов должно отражаться в плане слияния"
+        );
+        apply_merge_plan(&mut local, &plan);
+        assert_eq!(local.port_forward_presets[0].bind_port, 1088);
+        assert_eq!(local.port_forward_presets[0].label, "SOCKS5 Custom");
+    }
+// === END: [2026-12-19] Юнит-тест синхронизации редактируемых пресетов SSH-пробросов ===
 }
 // === END: [2026-12-08] Сквозная синхронизация настроек (PBKDF2-HMAC-SHA256 + AES-256-GCM, SFTP, Облака/Шары/SAF, Diff & Merge) ===

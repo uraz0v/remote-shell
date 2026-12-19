@@ -522,16 +522,18 @@ impl SshApp {
                     .auto_shrink([false, false])
                     .max_height(ui.available_height().max(80.0))
                     .show(ui, |ui| {
+// === START: [2026-12-19] Отдельная векторная иконка UiIcon::TreeRoot для «Корня» ===
                         let root_drop = super::ui_kit::icon_label_button(
                             ui,
-                            super::ui_kit::UiIcon::ProfilesSidebar,
-                            Color32::from_rgb(148, 163, 184),
+                            super::ui_kit::UiIcon::TreeRoot,
+                            Color32::from_rgb(125, 211, 252),
                             "Корень",
                             false,
                             Color32::from_rgb(148, 163, 184),
                             Sense::click(),
                         )
                         .on_hover_text("Перетащите профиль сюда, чтобы переместить в корень");
+// === END: [2026-12-19] Отдельная векторная иконка UiIcon::TreeRoot для «Корня» ===
                         if let Some(dragged_prof_id) = root_drop.dnd_release_payload::<String>() {
                             actions.push(SidebarAction::MoveToFolder(
                                 (*dragged_prof_id).clone(),

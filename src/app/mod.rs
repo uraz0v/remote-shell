@@ -1979,7 +1979,9 @@ impl eframe::App for SshApp {
         }
 
         self.render_sftp_panel(ui);
-        self.render_port_forward_panel(ui);
+// === START: [2026-12-19] Передача палитры в панель SSH-пробросов портов ===
+        self.render_port_forward_panel(ui, &palette);
+// === END: [2026-12-19] Передача палитры в панель SSH-пробросов портов ===
 
         #[cfg(target_os = "android")]
         self.render_android_extra_keys_bar(ui, &palette);

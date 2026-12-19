@@ -451,32 +451,16 @@ impl SshApp {
                             .toggle_profiles_panel
                             .display_label_for(self.profile_store.hotkeys.primary_modifier)
                     );
-                    let sidebar_clicked = if compact_bar {
-                        super::ui_kit::toolbar_icon_button(
-                            ui,
-                            super::ui_kit::UiIcon::ProfilesSidebar,
-                            Vec2::splat(26.0),
-                            sidebar_open,
-                            &sidebar_tip,
-                        )
-                        .clicked()
-                    } else {
-                        super::ui_kit::icon_label_button(
-                            ui,
-                            super::ui_kit::UiIcon::ProfilesSidebar,
-                            if sidebar_open {
-                                Color32::WHITE
-                            } else {
-                                Color32::from_rgb(96, 165, 250)
-                            },
-                            "Профили",
-                            sidebar_open,
-                            Color32::from_rgb(203, 213, 225),
-                            Sense::click(),
-                        )
-                        .on_hover_text(&sidebar_tip)
-                        .clicked()
-                    };
+// === START: [2026-12-19] Кнопка панели профилей без текстовой подписи (только иконка) ===
+                    let sidebar_clicked = super::ui_kit::toolbar_icon_button(
+                        ui,
+                        super::ui_kit::UiIcon::ProfilesSidebar,
+                        Vec2::splat(26.0),
+                        sidebar_open,
+                        &sidebar_tip,
+                    )
+                    .clicked();
+// === END: [2026-12-19] Кнопка панели профилей без текстовой подписи (только иконка) ===
                     if sidebar_clicked {
                         self.profile_store.profiles_sidebar_open = !sidebar_open;
                         let _ = self.profile_store.save();

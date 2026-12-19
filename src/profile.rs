@@ -239,6 +239,31 @@ impl PortForwardRule {
 }
 // === END: [2026-12-19] Модель правил SSH-проброса портов (Local -L, Remote -R, Dynamic SOCKS5 -D) ===
 
+// === START: [2026-12-19] Стандартные редактируемые пресеты SSH-проброса портов ===
+pub fn default_port_forward_presets() -> Vec<PortForwardRule> {
+    [
+        ("preset-socks5-1080", "SOCKS5 :1080", PortForwardKind::Dynamic, 1080u16),
+        ("preset-pg-5432", "Postgres :5432", PortForwardKind::Local, 5432),
+        ("preset-mysql-3306", "MySQL :3306", PortForwardKind::Local, 3306),
+        ("preset-redis-6379", "Redis :6379", PortForwardKind::Local, 6379),
+        ("preset-http-8080", "HTTP :8080", PortForwardKind::Local, 8080),
+        ("preset-rdp-3389", "RDP :3389", PortForwardKind::Local, 3389),
+    ]
+    .into_iter()
+    .map(|(id, label, kind, port)| PortForwardRule {
+        id: id.to_string(),
+        label: label.to_string(),
+        kind,
+        bind_addr: "127.0.0.1".to_string(),
+        bind_port: port,
+        target_host: "127.0.0.1".to_string(),
+        target_port: if kind == PortForwardKind::Dynamic { 0 } else { port },
+        auto_start: false,
+    })
+    .collect()
+}
+// === END: [2026-12-19] Стандартные редактируемые пресеты SSH-проброса портов ===
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Profile {
     pub id: String,
@@ -931,6 +956,10 @@ pub struct ProfileStore {
     #[serde(default)]
     pub sftp_columns: SftpColumnsConfig,
 // === END: [2026-12-18] Настройки режима SFTP и последнего локального каталога ===
+// === START: [2026-12-19] Редактируемые пресеты SSH-пробросов портов в ProfileStore ===
+    #[serde(default = "default_port_forward_presets")]
+    pub port_forward_presets: Vec<PortForwardRule>,
+// === END: [2026-12-19] Редактируемые пресеты SSH-пробросов портов в ProfileStore ===
 }
 
 fn default_profiles_sidebar_width() -> f32 {
@@ -1363,6 +1392,9 @@ impl Default for ProfileStore {
             sftp_view_mode: SftpViewMode::default(),
             last_local_file_dir: String::new(),
             sftp_columns: SftpColumnsConfig::default(),
+// === START: [2026-12-19] Инициализация пресетов SSH-пробросов в ProfileStore ===
+            port_forward_presets: default_port_forward_presets(),
+// === END: [2026-12-19] Инициализация пресетов SSH-пробросов в ProfileStore ===
 // === START: [2026-11-30] Значение по умолчанию timestamp_mode в ProfileStore ===
             timestamp_mode: TimestampMode::default(),
 // === END: [2026-11-30] Значение по умолчанию timestamp_mode в ProfileStore ===
@@ -1490,6 +1522,9 @@ impl ProfileStore {
             sftp_view_mode: SftpViewMode::default(),
             last_local_file_dir: String::new(),
             sftp_columns: SftpColumnsConfig::default(),
+// === START: [2026-12-19] Инициализация пресетов SSH-пробросов в ProfileStore ===
+            port_forward_presets: default_port_forward_presets(),
+// === END: [2026-12-19] Инициализация пресетов SSH-пробросов в ProfileStore ===
 // === START: [2026-11-30] Значение по умолчанию timestamp_mode в ProfileStore ===
             timestamp_mode: TimestampMode::default(),
 // === END: [2026-11-30] Значение по умолчанию timestamp_mode в ProfileStore ===

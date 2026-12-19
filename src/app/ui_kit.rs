@@ -26,7 +26,40 @@ pub enum UiIcon {
     DualPane,
     SideDrawer,
     DragGrip,
+// === START: [2026-12-19] Отдельная векторная иконка корневого узла дерева профилей ===
+    TreeRoot,
+// === END: [2026-12-19] Отдельная векторная иконка корневого узла дерева профилей ===
 }
+
+// === START: [2026-12-19] Полный список вариантов UiIcon для автотеста векторного рендера ===
+impl UiIcon {
+    #[allow(dead_code)]
+    pub const ALL: &'static [Self] = &[
+        Self::ProfilesSidebar,
+        Self::SshTerminal,
+        Self::RdpMonitor,
+        Self::FolderClosed,
+        Self::FolderOpen,
+        Self::FolderPlus,
+        Self::Plus,
+        Self::ExpandAll,
+        Self::CollapseAll,
+        Self::Close,
+        Self::SplitRight,
+        Self::SplitDown,
+        Self::ArrowUp,
+        Self::Refresh,
+        Self::ArrowGo,
+        Self::Columns,
+        Self::MoreVertical,
+        Self::PortForward,
+        Self::DualPane,
+        Self::SideDrawer,
+        Self::DragGrip,
+        Self::TreeRoot,
+    ];
+}
+// === END: [2026-12-19] Полный список вариантов UiIcon для автотеста векторного рендера ===
 
 pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color: Color32) {
     let r = Rect::from_center_size(rect.center(), Vec2::splat(rect.width().min(rect.height()).min(13.0)));
@@ -174,6 +207,21 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color: Colo
                 }
             }
         }
+// === START: [2026-12-19] Векторная иконка корневого узла дерева профилей (UiIcon::TreeRoot) ===
+        UiIcon::TreeRoot => {
+            let root = Rect::from_center_size(Pos2::new(cx, r.min.y + 2.4), Vec2::new(4.6, 3.2));
+            painter.rect_stroke(root, 0.8, stroke, egui::StrokeKind::Inside);
+            let branch_y = cy + 0.4;
+            painter.line_segment([Pos2::new(cx, root.max.y), Pos2::new(cx, branch_y)], thin);
+            painter.line_segment([Pos2::new(cx - 3.8, branch_y), Pos2::new(cx + 3.8, branch_y)], thin);
+            let left_child = Rect::from_center_size(Pos2::new(cx - 3.8, r.max.y - 2.2), Vec2::new(3.6, 2.8));
+            let right_child = Rect::from_center_size(Pos2::new(cx + 3.8, r.max.y - 2.2), Vec2::new(3.6, 2.8));
+            painter.line_segment([Pos2::new(cx - 3.8, branch_y), Pos2::new(cx - 3.8, left_child.min.y)], thin);
+            painter.line_segment([Pos2::new(cx + 3.8, branch_y), Pos2::new(cx + 3.8, right_child.min.y)], thin);
+            painter.rect_stroke(left_child, 0.7, thin, egui::StrokeKind::Inside);
+            painter.rect_stroke(right_child, 0.7, thin, egui::StrokeKind::Inside);
+        }
+// === END: [2026-12-19] Векторная иконка корневого узла дерева профилей (UiIcon::TreeRoot) ===
     }
 }
 
@@ -434,5 +482,28 @@ mod tests {
             missing.join("\n")
         );
     }
+
+// === START: [2026-12-19] Автотест чисто векторного рендера всех иконок UiIcon ===
+    #[test]
+    fn all_ui_icons_render_pure_vector_shapes_without_missing_glyphs() {
+        use eframe::egui;
+        for icon in super::UiIcon::ALL {
+            let ctx = egui::Context::default();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                super::paint_icon(
+                    ui.painter(),
+                    egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::splat(16.0)),
+                    *icon,
+                    egui::Color32::WHITE,
+                );
+            });
+            out.textures_delta.clear();
+            assert!(
+                !out.shapes.is_empty(),
+                "Иконка UiIcon::{icon:?} не добавила ни одной векторной фигуры"
+            );
+        }
+    }
+// === END: [2026-12-19] Автотест чисто векторного рендера всех иконок UiIcon ===
 }
 // === END: [2026-12-19] Адаптивная строка формы Настроек и автотест портативных глифов UI ===
