@@ -1847,7 +1847,7 @@ impl Session {
 
                         let chosen = prompt_full_cwd
                             .as_deref()
-                            .and_then(&resolve_dir)
+                            .and_then(resolve_dir)
                             .or_else(|| {
                                 prompt_basename.as_deref().and_then(|base| {
                                     let safe = !base.is_empty()
@@ -1858,14 +1858,14 @@ impl Session {
                                     }
                                     probe_remote_shell_cwd(sess, Some(base))
                                         .as_deref()
-                                        .and_then(&resolve_dir)
+                                        .and_then(resolve_dir)
                                         .or_else(|| resolve_dir(&home.join(base).to_string_lossy()))
                                 })
                             })
                             .or_else(|| {
                                 probe_remote_shell_cwd(sess, None)
                                     .as_deref()
-                                    .and_then(&resolve_dir)
+                                    .and_then(resolve_dir)
                             })
                             .unwrap_or(home);
 
