@@ -448,9 +448,11 @@ impl SshApp {
                     self.open_profile_editor(p);
                 }
 
+                let confirm_was_open = self.confirm_delete_profile.is_some();
                 if let Some((del_id, del_name)) = self.confirm_delete_profile.clone() {
                     let del_esc = ui.input(escape_pressed);
                     if del_esc {
+                        ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
                         #[cfg(target_os = "android")]
                         crate::consume_android_escape_frame();
                         self.confirm_delete_profile = None;
@@ -479,7 +481,7 @@ impl SshApp {
                 ui.separator();
                 let key_modal_open = self.key_picker_target.is_some()
                     || self.key_paste_target.is_some()
-                    || self.confirm_delete_profile.is_some();
+                    || confirm_was_open;
                 let (enter_plain, shift_enter, cmd_enter, esc_pressed) = ui.input(|i| {
                     let eff = super::hotkeys::effective_modifiers(i);
                     let cmd = eff.mac_cmd || eff.command || eff.ctrl;

@@ -2001,15 +2001,16 @@ pub fn import_ssh_key_content(name: &str, content: &str) -> Result<PathBuf, Stri
     Ok(path)
 }
 
-fn is_candidate_key_file(path: &PathBuf, in_ssh_dir: bool) -> bool {
+fn is_candidate_key_file(path: &PathBuf, _in_ssh_dir: bool) -> bool {
     let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    if !in_ssh_dir && fname.starts_with('.') {
+    if fname.starts_with('.') {
         return false;
     }
     let lower = fname.to_ascii_lowercase();
     if lower.ends_with(".pub")
+        || lower.ends_with(".tmp")
         || lower.starts_with("known_hosts")
         || lower == "config"
         || lower == "authorized_keys"

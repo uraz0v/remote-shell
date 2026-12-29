@@ -142,10 +142,9 @@ impl WinConPtyHandles {
     }
 
     fn terminate_and_close(&mut self) {
-        if let Some(h_proc) = self.h_process.take() {
+        if let Some(h_proc) = self.h_process {
             unsafe {
                 let _ = TerminateProcess(h_proc, 0);
-                CloseHandle(h_proc);
             }
         }
         self.close_pseudo_console_only();
@@ -282,10 +281,13 @@ impl WinConPty {
             }));
             let watch_inner = std::sync::Arc::clone(&inner);
             let raw_proc = pi.h_process as usize;
-            std::thread::spawn(move || {
+            std::thread::spawn(move || unsafe {
                 let _ = WaitForSingleObject(raw_proc as HANDLE, INFINITE);
                 if let Ok(mut guard) = watch_inner.lock() {
                     guard.close_pseudo_console_only();
+                    if let Some(h_proc) = guard.h_process.take() {
+                        CloseHandle(h_proc);
+                    }
                 }
             });
 

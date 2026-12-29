@@ -110,9 +110,11 @@ if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
     KEY_ALIAS="${ANDROID_KEY_ALIAS:-androiddebugkey}"
     KEY_PASS="${ANDROID_KEY_PASS:-$KS_PASS}"
 else
-    if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
-        echo "В GitHub Actions отсутствует ANDROID_KEYSTORE_BASE64 — релизная подпись невозможна." >&2
+    if [ "${REQUIRE_RELEASE_KEYSTORE:-}" = "1" ]; then
+        echo "Отсутствует ANDROID_KEYSTORE_BASE64 при REQUIRE_RELEASE_KEYSTORE=1." >&2
         exit 1
+    elif [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+        echo "::warning::ANDROID_KEYSTORE_BASE64 не задан — используется временный debug.keystore" >&2
     fi
     KEYSTORE="$HOME/.android/debug.keystore"
     if [ ! -f "$KEYSTORE" ]; then

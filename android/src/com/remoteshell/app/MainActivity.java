@@ -1146,19 +1146,21 @@ public class MainActivity extends NativeActivity {
             if (resultCode == RESULT_OK && data != null && data.getData() != null) {
                 final Uri treeUri = data.getData();
                 new Thread(() -> {
-                    File stageRoot = new File(getCacheDir(), "sftp_upload_" + System.currentTimeMillis());
-                    String folderName = queryDisplayName(treeUri);
-                    if (folderName == null || folderName.isEmpty()) {
-                        folderName = "folder";
-                    }
-                    File targetFolder = new File(stageRoot, sanitizeFileName(folderName, "folder"));
-                    //noinspection ResultOfMethodCallIgnored
-                    targetFolder.mkdirs();
-                    String docId = DocumentsContract.getTreeDocumentId(treeUri);
-                    copyDocumentTreeRecursive(treeUri, docId, targetFolder);
                     try {
+                        File stageRoot = new File(getCacheDir(), "sftp_upload_" + System.currentTimeMillis());
+                        String folderName = queryDisplayName(treeUri);
+                        if (folderName == null || folderName.isEmpty()) {
+                            folderName = "folder";
+                        }
+                        File targetFolder = new File(stageRoot, sanitizeFileName(folderName, "folder"));
+                        //noinspection ResultOfMethodCallIgnored
+                        targetFolder.mkdirs();
+                        String docId = DocumentsContract.getTreeDocumentId(treeUri);
+                        copyDocumentTreeRecursive(treeUri, docId, targetFolder);
                         nativeOnSftpUploadPicked(new String[]{targetFolder.getAbsolutePath()});
                     } catch (UnsatisfiedLinkError ignored) {
+                    } catch (Exception e) {
+                        Log.e(TAG, "Failed to stage SFTP folder", e);
                     }
                 }, "rshell-sftp-stage-dir").start();
             }

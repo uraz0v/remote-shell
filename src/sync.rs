@@ -357,6 +357,9 @@ pub fn build_local_bundle(store: &ProfileStore, include_secrets: bool) -> SyncBu
                 let path = entry.path();
                 if path.is_file() {
                     if let Some(fname) = path.file_name().and_then(|n| n.to_str()) {
+                        if fname.starts_with('.') || fname.to_ascii_lowercase().ends_with(".tmp") {
+                            continue;
+                        }
                         if !ssh_keys_map.contains_key(fname) {
                             if let Ok(pem) = fs::read_to_string(&path) {
                                 if pem.len() <= 65_536 {
@@ -1694,7 +1697,7 @@ pub fn gist_pull(token: &str, gist_id: &str, filename: &str) -> Result<Vec<u8>, 
     if !(200..300).contains(&status) {
         return Err(format!("GitHub Gist error ({status}): {resp}"));
     }
-    extract_gist_file_bytes(&resp, filename)
+    extract_gist_file_bytes_with_token(&resp, filename, Some(token))
 }
 
 pub fn gist_list_revisions(token: &str, gist_id: &str) -> Result<Vec<GistRevision>, String> {
@@ -1737,7 +1740,7 @@ pub fn gist_pull_revision(
     if !(200..300).contains(&status) {
         return Err(format!("GitHub Gist revision error ({status}): {resp}"));
     }
-    extract_gist_file_bytes(&resp, filename)
+    extract_gist_file_bytes_with_token(&resp, filename, Some(token))
 }
 
 pub fn gist_pull_optional(
@@ -1771,10 +1774,6 @@ pub fn gist_pull_optional(
         return Ok(None);
     }
     extract_gist_file_bytes_with_token(&resp, filename, Some(token)).map(Some)
-}
-
-fn extract_gist_file_bytes(json_body: &str, filename: &str) -> Result<Vec<u8>, String> {
-    extract_gist_file_bytes_with_token(json_body, filename, None)
 }
 
 fn extract_gist_file_bytes_with_token(
