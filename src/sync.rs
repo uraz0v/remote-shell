@@ -373,7 +373,7 @@ pub fn build_local_bundle(store: &ProfileStore, include_secrets: bool) -> SyncBu
     let vault_entries = if include_secrets {
         load_all_vault_entries()
             .into_iter()
-            .filter(|(k, _)| !k.starts_with("sync|"))
+            .filter(|(k, _)| !crate::profile::is_internal_sync_vault_key(k))
             .collect()
     } else {
         HashMap::new()
@@ -518,6 +518,17 @@ impl SyncMergePlan {
     // === END: [2026-12-09] Определение необходимости обратной записи после слияния ===
 }
 
+fn auth_types_equivalent_portable(local: &crate::profile::AuthType, remote: &crate::profile::AuthType) -> bool {
+    match (local, remote) {
+        (crate::profile::AuthType::KeyFile(lp), crate::profile::AuthType::KeyFile(rp)) => {
+            let ln = Path::new(lp).file_name().and_then(|n| n.to_str()).unwrap_or(lp);
+            let rn = Path::new(rp).file_name().and_then(|n| n.to_str()).unwrap_or(rp);
+            ln == rn
+        }
+        _ => local == remote,
+    }
+}
+
 fn describe_profile_changes(local: &Profile, remote: &Profile) -> Vec<String> {
     let mut diffs = Vec::new();
     if local.name != remote.name {
@@ -538,10 +549,14 @@ fn describe_profile_changes(local: &Profile, remote: &Profile) -> Vec<String> {
     if local.protocol != remote.protocol {
         diffs.push("Протокол изменён".to_string());
     }
-    if local.auth_type != remote.auth_type {
+    if !auth_types_equivalent_portable(&local.auth_type, &remote.auth_type) {
         diffs.push("Способ авторизации изменён".to_string());
     }
-    if local.cisco_mode != remote.cisco_mode || local.term_type != remote.term_type {
+    if local.cisco_mode != remote.cisco_mode
+        || local.term_type != remote.term_type
+        || local.paste_line_delay_ms != remote.paste_line_delay_ms
+        || local.hide_host_in_tab_title != remote.hide_host_in_tab_title
+    {
         diffs.push("Параметры терминала/Cisco изменены".to_string());
     }
     if local.port_forwards != remote.port_forwards {
@@ -554,10 +569,17 @@ fn describe_profile_changes(local: &Profile, remote: &Profile) -> Vec<String> {
     if local.rdp_quality != remote.rdp_quality
         || local.rdp_stretch_to_fit != remote.rdp_stretch_to_fit
         || local.rdp_domain != remote.rdp_domain
-// === START: [2026-12-15] Учёт rdp_sharp_text и rdp_logical_scale при сравнении профилей ===
         || local.rdp_sharp_text != remote.rdp_sharp_text
         || local.rdp_logical_scale != remote.rdp_logical_scale
-// === END: [2026-12-15] Учёт rdp_sharp_text и rdp_logical_scale при сравнении профилей ===
+        || local.rdp_open_external != remote.rdp_open_external
+        || local.rdp_auto_resize != remote.rdp_auto_resize
+        || local.rdp_width != remote.rdp_width
+        || local.rdp_height != remote.rdp_height
+        || local.rdp_clipboard != remote.rdp_clipboard
+        || local.rdp_shared_folders != remote.rdp_shared_folders
+        || local.rdp_redirect_devices != remote.rdp_redirect_devices
+        || local.rdp_ignore_cert != remote.rdp_ignore_cert
+        || local.rdp_credential_id != remote.rdp_credential_id
     {
         diffs.push("Параметры RDP изменены".to_string());
     }
@@ -667,7 +689,7 @@ pub fn build_merge_plan(
     let local_vault = load_all_vault_entries();
     let mut vault_diffs = Vec::new();
     for (k, rv) in &remote.vault_entries {
-        if k.starts_with("sync|") || rv.is_empty() {
+        if crate::profile::is_internal_sync_vault_key(k) || rv.is_empty() {
             continue;
         }
         match local_vault.get(k) {
@@ -785,6 +807,81 @@ pub fn build_merge_plan(
             take_remote: true,
         });
     }
+    if ls.restore_tabs_on_startup != rs.restore_tabs_on_startup {
+        setting_diffs.push(SettingDiffItem {
+            key: "restore_tabs_on_startup",
+            label: "Восстановление вкладок при запуске",
+            local_val: if ls.restore_tabs_on_startup { "Вкл" } else { "Выкл" }.to_string(),
+            remote_val: if rs.restore_tabs_on_startup { "Вкл" } else { "Выкл" }.to_string(),
+            take_remote: true,
+        });
+    }
+    if ls.notify_output_lines != rs.notify_output_lines
+        || ls.notify_min_duration_secs != rs.notify_min_duration_secs
+        || ls.notify_idle_ms != rs.notify_idle_ms
+        || ls.notify_prompt_exclude != rs.notify_prompt_exclude
+        || ls.notify_error_keywords != rs.notify_error_keywords
+    {
+        setting_diffs.push(SettingDiffItem {
+            key: "notify_settings",
+            label: "Уведомления о командах",
+            local_val: format!("{}с / {} стр.", ls.notify_min_duration_secs, ls.notify_output_lines),
+            remote_val: format!("{}с / {} стр.", rs.notify_min_duration_secs, rs.notify_output_lines),
+            take_remote: true,
+        });
+    }
+    if ls.default_ssh_key_mode != rs.default_ssh_key_mode
+        || ls.default_ssh_key_name != rs.default_ssh_key_name
+    {
+        setting_diffs.push(SettingDiffItem {
+            key: "default_ssh_key",
+            label: "SSH-ключ по умолчанию",
+            local_val: ls.default_ssh_key_name.clone().unwrap_or_else(|| "Системный".to_string()),
+            remote_val: rs.default_ssh_key_name.clone().unwrap_or_else(|| "Системный".to_string()),
+            take_remote: true,
+        });
+    }
+    if ls.default_rdp_credential_id != rs.default_rdp_credential_id {
+        setting_diffs.push(SettingDiffItem {
+            key: "default_rdp_credential_id",
+            label: "Учётная запись RDP по умолчанию",
+            local_val: ls.default_rdp_credential_id.clone().unwrap_or_else(|| "Нет".to_string()),
+            remote_val: rs.default_rdp_credential_id.clone().unwrap_or_else(|| "Нет".to_string()),
+            take_remote: true,
+        });
+    }
+    if ls.extra_key_groups != rs.extra_key_groups
+        || ls.android_always_show_extra_keys != rs.android_always_show_extra_keys
+    {
+        setting_diffs.push(SettingDiffItem {
+            key: "extra_keys",
+            label: "Панель клавиш Android",
+            local_val: format!("{} групп", ls.extra_key_groups.len()),
+            remote_val: format!("{} групп", rs.extra_key_groups.len()),
+            take_remote: true,
+        });
+    }
+    let ls_folders: std::collections::BTreeSet<String> = ls
+        .profile_folders
+        .iter()
+        .map(|f| crate::profile::normalize_folder_path(f))
+        .filter(|f| !f.is_empty())
+        .collect();
+    let rs_folders: std::collections::BTreeSet<String> = rs
+        .profile_folders
+        .iter()
+        .map(|f| crate::profile::normalize_folder_path(f))
+        .filter(|f| !f.is_empty())
+        .collect();
+    if ls_folders != rs_folders {
+        setting_diffs.push(SettingDiffItem {
+            key: "profile_folders",
+            label: "Папки профилей",
+            local_val: format!("{} шт.", ls_folders.len()),
+            remote_val: format!("{} шт.", rs_folders.len()),
+            take_remote: true,
+        });
+    }
 // === END: [2026-12-19] Сравнение пресетов SSH-пробросов при построении плана слияния ===
 
     let new_commands_count = count_new_sync_entries(&remote.command_history);
@@ -846,8 +943,13 @@ pub fn apply_merge_plan(store: &mut ProfileStore, plan: &SyncMergePlan) {
                         }
                     }
                     store.deleted_profiles.remove(&p.id);
-                    if let Some(existing) = store.profiles.iter_mut().find(|x| x.id == p.id) {
-                        *existing = p;
+                    let match_idx = store.profiles.iter().position(|x| x.id == p.id).or_else(|| {
+                        item.local
+                            .as_ref()
+                            .and_then(|lp| store.profiles.iter().position(|x| x.id == lp.id))
+                    });
+                    if let Some(idx) = match_idx {
+                        store.profiles[idx] = p;
                     } else {
                         store.profiles.push(p);
                     }
@@ -893,6 +995,44 @@ pub fn apply_merge_plan(store: &mut ProfileStore, plan: &SyncMergePlan) {
                 store.port_forward_presets = rs.port_forward_presets.clone();
             }
 // === END: [2026-12-19] Применение синхронизированных пресетов SSH-пробросов ===
+            "restore_tabs_on_startup" => {
+                store.restore_tabs_on_startup = rs.restore_tabs_on_startup;
+            }
+            "notify_settings" => {
+                store.notify_output_lines = rs.notify_output_lines;
+                store.notify_min_duration_secs = rs.notify_min_duration_secs;
+                store.notify_idle_ms = rs.notify_idle_ms;
+                store.notify_prompt_exclude = rs.notify_prompt_exclude.clone();
+                store.notify_error_keywords = rs.notify_error_keywords.clone();
+            }
+            "default_ssh_key" => {
+                store.default_ssh_key_mode = rs.default_ssh_key_mode;
+                if let Some(kname) = &rs.default_ssh_key_name {
+                    let local_k = keys_dir.join(kname);
+                    if local_k.exists() {
+                        store.default_ssh_key_path = local_k.to_string_lossy().to_string();
+                    }
+                }
+                crate::session::set_global_default_ssh_key(
+                    store.default_ssh_key_mode,
+                    store.default_ssh_key_path.clone(),
+                );
+            }
+            "default_rdp_credential_id" => {
+                store.default_rdp_credential_id = rs.default_rdp_credential_id.clone();
+            }
+            "extra_keys" => {
+                store.extra_key_groups = rs.extra_key_groups.clone();
+                store.android_always_show_extra_keys = rs.android_always_show_extra_keys;
+            }
+            "profile_folders" => {
+                for f in &rs.profile_folders {
+                    let norm = crate::profile::normalize_folder_path(f);
+                    if !norm.is_empty() && !store.profile_folders.contains(&norm) {
+                        store.profile_folders.push(norm);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1060,7 +1200,13 @@ pub fn sftp_download_sync_bytes(
                 .map_err(|e| format!("Ошибка чтения файла с сервера: {e}"))?;
             Ok(Some(buf))
         }
-        Err(_) => Ok(None),
+        Err(e) => {
+            if matches!(e.code(), ssh2::ErrorCode::SFTP(2)) {
+                Ok(None)
+            } else {
+                Err(format!("Ошибка открытия файла на SFTP: {e}"))
+            }
+        }
     }
 }
 
@@ -1076,13 +1222,30 @@ pub fn sftp_upload_sync_bytes(
     let sftp = sess.sftp().map_err(|e| format!("Ошибка SFTP: {e}"))?;
     let rpath = resolve_sftp_remote_path(&sftp, &cfg.sftp_remote_path);
     ensure_sftp_parent_dirs(&sftp, &rpath);
-    let mut wf = sftp
-        .create(&rpath)
-        .map_err(|e| format!("Не удалось создать файл на сервере ({}): {e}", rpath.display()))?;
-    wf.write_all(data)
-        .map_err(|e| format!("Ошибка записи на сервер: {e}"))?;
-    wf.flush()
-        .map_err(|e| format!("Ошибка сброса буфера на сервер: {e}"))?;
+    let tmp_path = PathBuf::from(format!("{}.tmp", rpath.display()));
+    let bak_path = PathBuf::from(format!("{}.bak1", rpath.display()));
+    {
+        let mut wf = sftp
+            .create(&tmp_path)
+            .map_err(|e| format!("Не удалось создать временный файл на сервере ({}): {e}", tmp_path.display()))?;
+        wf.write_all(data)
+            .map_err(|e| format!("Ошибка записи на сервер: {e}"))?;
+        wf.flush()
+            .map_err(|e| format!("Ошибка сброса буфера на сервер: {e}"))?;
+    }
+    if sftp.stat(&rpath).is_ok() {
+        let _ = sftp.unlink(&bak_path);
+        let _ = sftp.rename(&rpath, &bak_path, None);
+    }
+    sftp.rename(&tmp_path, &rpath, Some(ssh2::RenameFlags::OVERWRITE))
+        .or_else(|_| {
+            let _ = sftp.unlink(&rpath);
+            sftp.rename(&tmp_path, &rpath, None)
+        })
+        .map_err(|e| {
+            let _ = sftp.unlink(&tmp_path);
+            format!("Не удалось атомарно заменить файл на сервере: {e}")
+        })?;
     Ok(())
 }
 
@@ -1109,12 +1272,49 @@ pub fn bytes_sha256_hex(data: &[u8]) -> String {
     out
 }
 
-/// Уровень 1: шифрование + немедленная дешифровка в RAM для проверки целостности.
+/// Уровень 1: шифрование + немедленная дешифровка в RAM для проверки целостности (один прогон PBKDF2).
 pub fn encrypt_and_verify_bundle(bundle: &SyncBundle, master_password: &str) -> Result<Vec<u8>, String> {
-    let ct = encrypt_sync_bundle(bundle, master_password)?;
-    let _verified = decrypt_sync_bundle(&ct, master_password)
-        .map_err(|e| format!("Self-check дешифровки не прошёл: {e}"))?;
-    Ok(ct)
+    use aes_gcm::{
+        aead::{Aead, Generate},
+        Aes256Gcm, KeyInit, Nonce,
+    };
+    if master_password.chars().count() < MIN_MASTER_PASSWORD_LEN {
+        return Err(format!(
+            "Мастер-пароль должен содержать минимум {MIN_MASTER_PASSWORD_LEN} символов"
+        ));
+    }
+    let plain = serde_json::to_vec(bundle).map_err(|e| format!("Ошибка сериализации: {e}"))?;
+    let salt_key = aes_gcm::aead::Key::<Aes256Gcm>::generate();
+    let mut salt = [0u8; 16];
+    salt.copy_from_slice(&salt_key[..16]);
+
+    let key = pbkdf2_hmac_sha256(master_password.as_bytes(), &salt, SYNC_PBKDF2_ITERS);
+    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| format!("Ошибка шифра: {e}"))?;
+    let nonce = Nonce::generate();
+    let ct = cipher
+        .encrypt(&nonce, plain.as_ref())
+        .map_err(|_| "Ошибка шифрования пакета".to_string())?;
+
+    let mut out = Vec::with_capacity(4 + 1 + 4 + 16 + 12 + ct.len());
+    out.extend_from_slice(SYNC_MAGIC);
+    out.push(SYNC_VERSION);
+    out.extend_from_slice(&SYNC_PBKDF2_ITERS.to_be_bytes());
+    out.extend_from_slice(&salt);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ct);
+
+    if out.len() < 37 || &out[0..4] != SYNC_MAGIC || out[4] != SYNC_VERSION {
+        return Err("Self-check заголовка пакета не прошёл".to_string());
+    }
+    let nonce_arr: [u8; 12] = out[25..37]
+        .try_into()
+        .map_err(|_| "Self-check nonce не прошёл".to_string())?;
+    let verified_plain = cipher
+        .decrypt(&Nonce::from(nonce_arr), &out[37..])
+        .map_err(|_| "Self-check дешифровки не прошёл".to_string())?;
+    let _verified: SyncBundle = serde_json::from_slice(&verified_plain)
+        .map_err(|e| format!("Self-check разбора JSON не прошёл: {e}"))?;
+    Ok(out)
 }
 
 pub fn sync_backups_dir() -> PathBuf {
@@ -1134,7 +1334,8 @@ pub fn save_local_sync_snapshot(data: &[u8], tag: &str) -> Result<PathBuf, Strin
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
         .collect();
     let path = dir.join(format!("sync_{ts}_{safe_tag}.rshell"));
-    fs::write(&path, data).map_err(|e| format!("Не удалось записать снимок: {e}"))?;
+    crate::profile::write_private_file_atomic(&path, data)
+        .map_err(|e| format!("Не удалось записать снимок: {e}"))?;
 
     if let Ok(entries) = fs::read_dir(&dir) {
         let mut files: Vec<(String, PathBuf)> = entries
@@ -1259,6 +1460,109 @@ fn build_rustls_client_config() -> Result<std::sync::Arc<rustls::ClientConfig>, 
 }
 // === END: [2026-12-14] Явный выбор провайдера aws_lc_rs в rustls::ClientConfig::builder_with_provider ===
 
+fn connect_tcp_with_timeout(
+    host: &str,
+    port: u16,
+    timeout: std::time::Duration,
+) -> Result<std::net::TcpStream, String> {
+    use std::net::ToSocketAddrs;
+    let clean_host = crate::session::clean_host_for_socket(host);
+    let mut addrs: Vec<std::net::SocketAddr> = (clean_host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("Ошибка DNS для {clean_host}:{port}: {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("Не удалось разрешить адрес {clean_host}:{port}"));
+    }
+    addrs.sort_by_key(|a| if a.is_ipv4() { 0 } else { 1 });
+    let mut last_err = String::new();
+    for addr in &addrs {
+        match std::net::TcpStream::connect_timeout(addr, timeout) {
+            Ok(s) => return Ok(s),
+            Err(e) => last_err = format!("Ошибка подключения к {addr}: {e}"),
+        }
+    }
+    Err(last_err)
+}
+
+fn parse_content_length(head: &str) -> Option<usize> {
+    head.lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.trim()
+            .eq_ignore_ascii_case("content-length")
+            .then(|| v.trim().parse::<usize>().ok())
+            .flatten()
+    })
+}
+
+fn decode_chunked_bytes_strict(input: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    let mut saw_terminator = false;
+    while pos < input.len() {
+        let Some(rel_crlf) = input[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return Err("Некорректный или оборванный заголовок HTTP chunked".to_string());
+        };
+        let len_line = std::str::from_utf8(&input[pos..pos + rel_crlf])
+            .map_err(|_| "Некорректная длина HTTP chunked".to_string())?;
+        let len_hex = len_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(len_hex, 16)
+            .map_err(|_| format!("Некорректный hex-размер HTTP-чанка: {len_hex}"))?;
+        pos += rel_crlf + 2;
+        if chunk_len == 0 {
+            saw_terminator = true;
+            break;
+        }
+        if pos + chunk_len > input.len() {
+            return Err("Обрыв HTTP chunked-потока".to_string());
+        }
+        out.extend_from_slice(&input[pos..pos + chunk_len]);
+        pos += chunk_len;
+        if input[pos..].starts_with(b"\r\n") {
+            pos += 2;
+        } else {
+            return Err("Отсутствует разделитель CRLF после HTTP-чанка".to_string());
+        }
+    }
+    if !saw_terminator {
+        return Err("HTTP chunked-ответ оборван до завершающего чанка".to_string());
+    }
+    Ok(out)
+}
+
+fn parse_http_response_bytes(raw: &[u8]) -> Result<(u16, String, Vec<u8>), String> {
+    let hdr_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "Некорректный HTTP-ответ от сервера".to_string())?;
+    let head = String::from_utf8_lossy(&raw[..hdr_end]).to_string();
+    let raw_body = &raw[hdr_end + 4..];
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    let is_chunked = head
+        .lines()
+        .any(|l| l.to_ascii_lowercase().contains("transfer-encoding: chunked"));
+    let body = if is_chunked {
+        decode_chunked_bytes_strict(raw_body)?
+    } else if let Some(expected_len) = parse_content_length(&head) {
+        if raw_body.len() < expected_len {
+            return Err(format!(
+                "Обрыв HTTP-ответа: получено {} из {} байт",
+                raw_body.len(),
+                expected_len
+            ));
+        }
+        raw_body[..expected_len].to_vec()
+    } else {
+        raw_body.to_vec()
+    };
+    Ok((status, head, body))
+}
+
 fn https_request(
     method: &str,
     url: &str,
@@ -1277,16 +1581,13 @@ fn https_request(
         None => (host_port, 443),
     };
 
-    // === START: [2026-12-14] Использование build_rustls_client_config вместо устаревшего builder() ===
     let config = build_rustls_client_config()?;
     let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
         .map_err(|_| format!("Некорректный хост: {host}"))?;
     let conn = rustls::ClientConnection::new(config, server_name)
         .map_err(|e| format!("TLS init error: {e}"))?;
-    // === END: [2026-12-14] Использование build_rustls_client_config вместо устаревшего builder() ===
 
-    let tcp = std::net::TcpStream::connect((host, port))
-        .map_err(|e| format!("Ошибка подключения к {host}:{port}: {e}"))?;
+    let tcp = connect_tcp_with_timeout(host, port, std::time::Duration::from_secs(10))?;
     let _ = tcp.set_read_timeout(Some(std::time::Duration::from_secs(15)));
     let _ = tcp.set_write_timeout(Some(std::time::Duration::from_secs(15)));
     let mut tls = rustls::StreamOwned::new(conn, tcp);
@@ -1315,44 +1616,24 @@ fn https_request(
     tls.flush().ok();
 
     let mut raw = Vec::new();
-    let _ = tls.read_to_end(&mut raw);
-    let text = String::from_utf8_lossy(&raw);
-    let (head, raw_body) = text
-        .split_once("\r\n\r\n")
-        .ok_or_else(|| "Некорректный HTTP-ответ от сервера".to_string())?;
-    let status = head
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
-
-    let is_chunked = head
-        .lines()
-        .any(|l| l.to_ascii_lowercase().contains("transfer-encoding: chunked"));
-    let decoded_body = if is_chunked {
-        decode_chunked_http(raw_body)
-    } else {
-        raw_body.to_string()
-    };
-    Ok((status, decoded_body))
-}
-
-fn decode_chunked_http(input: &str) -> String {
-    let mut out = String::new();
-    let mut rest = input;
-    while let Some((len_line, after_len)) = rest.split_once("\r\n") {
-        let len_hex = len_line.split(';').next().unwrap_or("").trim();
-        let Ok(chunk_len) = usize::from_str_radix(len_hex, 16) else {
-            break;
-        };
-        if chunk_len == 0 || after_len.len() < chunk_len {
-            break;
+    let read_res = tls.read_to_end(&mut raw);
+    let (status, _head, body_bytes) = match parse_http_response_bytes(&raw) {
+        Ok(parsed) => parsed,
+        Err(parse_err) => {
+            if let Err(io_err) = read_res {
+                return Err(format!("Ошибка чтения HTTP-ответа: {io_err}"));
+            }
+            return Err(parse_err);
         }
-        out.push_str(&after_len[..chunk_len]);
-        rest = after_len[chunk_len..].strip_prefix("\r\n").unwrap_or(&after_len[chunk_len..]);
+    };
+    if let Err(io_err) = read_res {
+        if io_err.kind() != std::io::ErrorKind::UnexpectedEof {
+            return Err(format!("Ошибка чтения HTTP-ответа: {io_err}"));
+        }
     }
-    out
+    let decoded_body = String::from_utf8(body_bytes)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).to_string());
+    Ok((status, decoded_body))
 }
 
 #[derive(Debug, Clone)]
@@ -1459,7 +1740,48 @@ pub fn gist_pull_revision(
     extract_gist_file_bytes(&resp, filename)
 }
 
+pub fn gist_pull_optional(
+    token: &str,
+    gist_id: &str,
+    filename: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    if token.trim().is_empty() || gist_id.trim().is_empty() {
+        return Err("Укажите GitHub Token и Gist ID".to_string());
+    }
+    let url = format!("https://api.github.com/gists/{}", gist_id.trim());
+    let (status, resp) = https_request("GET", &url, Some(token), None)?;
+    if status == 404 {
+        return Ok(None);
+    }
+    if !(200..300).contains(&status) {
+        return Err(format!("GitHub Gist pull error ({status}): {resp}"));
+    }
+    let v: serde_json::Value =
+        serde_json::from_str(&resp).map_err(|e| format!("Ошибка разбора JSON Gist: {e}"))?;
+    let files = v
+        .get("files")
+        .and_then(|x| x.as_object())
+        .ok_or_else(|| "В Gist отсутствуют файлы".to_string())?;
+    let fname = if filename.trim().is_empty() {
+        "remote-shell-sync.rshell"
+    } else {
+        filename.trim()
+    };
+    if !files.contains_key(fname) && files.is_empty() {
+        return Ok(None);
+    }
+    extract_gist_file_bytes_with_token(&resp, filename, Some(token)).map(Some)
+}
+
 fn extract_gist_file_bytes(json_body: &str, filename: &str) -> Result<Vec<u8>, String> {
+    extract_gist_file_bytes_with_token(json_body, filename, None)
+}
+
+fn extract_gist_file_bytes_with_token(
+    json_body: &str,
+    filename: &str,
+    token: Option<&str>,
+) -> Result<Vec<u8>, String> {
     let v: serde_json::Value =
         serde_json::from_str(json_body).map_err(|e| format!("Ошибка разбора JSON Gist: {e}"))?;
     let files = v
@@ -1475,11 +1797,29 @@ fn extract_gist_file_bytes(json_body: &str, filename: &str) -> Result<Vec<u8>, S
         .get(fname)
         .or_else(|| files.values().next())
         .ok_or_else(|| format!("Файл '{fname}' не найден в Gist"))?;
-    let content = file_obj
-        .get("content")
-        .and_then(|x| x.as_str())
-        .ok_or_else(|| "Файл в Gist пуст".to_string())?;
-    crate::ppk::base64_decode(content)
+    let truncated = file_obj
+        .get("truncated")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    let inline_content = file_obj.get("content").and_then(|x| x.as_str());
+    let content_owned = if truncated || inline_content.is_none_or(|s| s.trim().is_empty()) {
+        if let Some(raw_url) = file_obj.get("raw_url").and_then(|x| x.as_str()) {
+            let safe_token = token.filter(|_| {
+                raw_url.starts_with("https://gist.githubusercontent.com/")
+                    || raw_url.starts_with("https://api.github.com/")
+            });
+            let (st, raw_body) = https_request("GET", raw_url, safe_token, None)?;
+            if !(200..300).contains(&st) {
+                return Err(format!("Ошибка загрузки полного файла Gist ({st})"));
+            }
+            raw_body
+        } else {
+            return Err("Файл в Gist обрезан и raw_url отсутствует".to_string());
+        }
+    } else {
+        inline_content.unwrap_or("").to_string()
+    };
+    crate::ppk::base64_decode(&content_owned)
 }
 
 #[derive(Debug, Clone)]
@@ -1578,29 +1918,25 @@ pub fn check_github_latest_release(repo: &str) -> Result<ReleaseInfo, String> {
 }
 
 // === START: [2026-12-14] Скачивание бинарных файлов по HTTPS с поддержкой редиректов и автообновление из GitHub Releases ===
-fn decode_chunked_bytes(input: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    while pos < input.len() {
-        let Some(rel_crlf) = input[pos..].windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
-        let len_line = String::from_utf8_lossy(&input[pos..pos + rel_crlf]);
-        let len_hex = len_line.split(';').next().unwrap_or("").trim();
-        let Ok(chunk_len) = usize::from_str_radix(len_hex, 16) else {
-            break;
-        };
-        pos += rel_crlf + 2;
-        if chunk_len == 0 || pos + chunk_len > input.len() {
-            break;
-        }
-        out.extend_from_slice(&input[pos..pos + chunk_len]);
-        pos += chunk_len;
-        if input[pos..].starts_with(b"\r\n") {
-            pos += 2;
-        }
+fn resolve_redirect_url(base_url: &str, location: &str) -> Result<String, String> {
+    if location.starts_with("https://") {
+        return Ok(location.to_string());
     }
-    out
+    if location.starts_with("http://") {
+        return Err("Небезопасный редирект на http:// запрещён".to_string());
+    }
+    let without_scheme = base_url
+        .strip_prefix("https://")
+        .ok_or_else(|| format!("Некорректный базовый URL: {base_url}"))?;
+    let origin = match without_scheme.find('/') {
+        Some(idx) => &without_scheme[..idx],
+        None => without_scheme,
+    };
+    if location.starts_with('/') {
+        Ok(format!("https://{origin}{location}"))
+    } else {
+        Ok(format!("https://{origin}/{location}"))
+    }
 }
 
 pub fn https_download_bytes(url: &str, max_redirects: u8) -> Result<Vec<u8>, String> {
@@ -1617,16 +1953,13 @@ pub fn https_download_bytes(url: &str, max_redirects: u8) -> Result<Vec<u8>, Str
         None => (host_port, 443),
     };
 
-    // === START: [2026-12-14] Использование build_rustls_client_config вместо устаревшего builder() ===
     let config = build_rustls_client_config()?;
     let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
         .map_err(|_| format!("Некорректный хост: {host}"))?;
     let conn = rustls::ClientConnection::new(config, server_name)
         .map_err(|e| format!("TLS init error: {e}"))?;
-    // === END: [2026-12-14] Использование build_rustls_client_config вместо устаревшего builder() ===
 
-    let tcp = std::net::TcpStream::connect((host, port))
-        .map_err(|e| format!("Ошибка подключения к {host}:{port}: {e}"))?;
+    let tcp = connect_tcp_with_timeout(host, port, std::time::Duration::from_secs(10))?;
     let _ = tcp.set_read_timeout(Some(std::time::Duration::from_secs(120)));
     let _ = tcp.set_write_timeout(Some(std::time::Duration::from_secs(30)));
     let mut tls = rustls::StreamOwned::new(conn, tcp);
@@ -1640,15 +1973,15 @@ pub fn https_download_bytes(url: &str, max_redirects: u8) -> Result<Vec<u8>, Str
     tls.flush().ok();
 
     let mut raw = Vec::new();
-    tls.read_to_end(&mut raw)
-        .map_err(|e| format!("Ошибка скачивания: {e}"))?;
+    let read_res = tls.read_to_end(&mut raw);
     let hdr_end = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| "Некорректный HTTP-ответ при скачивании".to_string())?;
+        .ok_or_else(|| match &read_res {
+            Err(e) => format!("Ошибка скачивания: {e}"),
+            Ok(_) => "Некорректный HTTP-ответ при скачивании".to_string(),
+        })?;
     let head = String::from_utf8_lossy(&raw[..hdr_end]);
-    let body = &raw[hdr_end + 4..];
-
     let status = head
         .lines()
         .next()
@@ -1667,21 +2000,21 @@ pub fn https_download_bytes(url: &str, max_redirects: u8) -> Result<Vec<u8>, Str
                 k.trim().eq_ignore_ascii_case("location").then(|| v.trim().to_string())
             })
             .ok_or_else(|| "Отсутствует заголовок Location при редиректе".to_string())?;
-        return https_download_bytes(&loc, max_redirects - 1);
+        let next_url = resolve_redirect_url(trimmed, &loc)?;
+        return https_download_bytes(&next_url, max_redirects - 1);
     }
 
     if !(200..300).contains(&status) {
         return Err(format!("Ошибка загрузки файла (HTTP {status})"));
     }
 
-    let is_chunked = head
-        .lines()
-        .any(|l| l.to_ascii_lowercase().contains("transfer-encoding: chunked"));
-    if is_chunked {
-        Ok(decode_chunked_bytes(body))
-    } else {
-        Ok(body.to_vec())
+    let (_, _, body) = parse_http_response_bytes(&raw)?;
+    if let Err(io_err) = read_res {
+        if io_err.kind() != std::io::ErrorKind::UnexpectedEof {
+            return Err(format!("Ошибка скачивания: {io_err}"));
+        }
     }
+    Ok(body)
 }
 
 pub fn cleanup_old_update_artifacts() {
@@ -1717,6 +2050,39 @@ pub fn cleanup_old_update_artifacts() {
     // === END: [2026-12-15] Очистка старых временных папок rs_update_* на macOS ===
 }
 
+fn verify_release_asset_sha256(info: &ReleaseInfo, asset_name: &str, bytes: &[u8]) -> Result<(), String> {
+    let Some(sums_asset) = info
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
+    else {
+        return Ok(());
+    };
+    let Ok(sums_bytes) = https_download_bytes(&sums_asset.download_url, 6) else {
+        return Ok(());
+    };
+    let sums_text = String::from_utf8_lossy(&sums_bytes);
+    let expected = sums_text.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        let hash = parts.next()?;
+        let fname = parts.next()?.trim_start_matches('*');
+        let base = std::path::Path::new(fname)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(fname);
+        (base == asset_name).then(|| hash.to_ascii_lowercase())
+    });
+    if let Some(exp) = expected {
+        let actual = bytes_sha256_hex(bytes);
+        if actual != exp {
+            return Err(format!(
+                "Контрольная сумма SHA-256 не совпала для {asset_name} (файл повреждён)"
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn install_github_release(info: &ReleaseInfo) -> Result<SelfUpdateOutcome, String> {
     #[cfg(target_os = "macos")]
     {
@@ -1730,6 +2096,7 @@ pub fn install_github_release(info: &ReleaseInfo) -> Result<SelfUpdateOutcome, S
             .ok_or_else(|| "В релизе не найден архив для macOS (.zip)".to_string())?;
 
         let bytes = https_download_bytes(&asset.download_url, 6)?;
+        verify_release_asset_sha256(info, &asset.name, &bytes)?;
         let tmp_root = std::env::temp_dir().join(format!("rs_update_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_root);
         std::fs::create_dir_all(&tmp_root)
@@ -1764,7 +2131,6 @@ pub fn install_github_release(info: &ReleaseInfo) -> Result<SelfUpdateOutcome, S
             })
             .ok_or_else(|| "В архиве не найден пакет .app".to_string())?;
 
-        // Снимаем quarantine и подписываем ad-hoc, чтобы macOS не блокировала обновление
         let _ = std::process::Command::new("xattr")
             .args(["-cr", &new_app.to_string_lossy()])
             .status();
@@ -1780,30 +2146,35 @@ pub fn install_github_release(info: &ReleaseInfo) -> Result<SelfUpdateOutcome, S
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| std::path::PathBuf::from("/Applications/Remote Shell.app"));
 
-// === START: [2026-12-15] Надёжная замена .app на macOS (без сбоя на root:wheel .old и с авто-запросом прав при необходимости) ===
         let pid = std::process::id();
         let bak_path = tmp_root.join(format!("prev_{pid}.app"));
         let legacy_old = format!("{}.old", target_app.display());
-        let script = format!(
-            "while kill -0 {pid} 2>/dev/null; do sleep 0.2; done; \
-             rm -rf \"{legacy_old}\" 2>/dev/null || true; \
-             if ! ((if [ -e \"{dst}\" ]; then mv \"{dst}\" \"{bak}\"; fi) && ditto \"{src}\" \"{dst}\"); then \
-                 osascript -e 'do shell script \"rm -rf \\\"{dst}\\\" \\\"{legacy_old}\\\" && ditto \\\"{src}\\\" \\\"{dst}\\\" && xattr -cr \\\"{dst}\\\"\" with administrator privileges' >/dev/null 2>&1 || true; \
-             fi; \
-             xattr -cr \"{dst}\" 2>/dev/null || true; \
-             codesign --force --deep --sign - \"{dst}\" 2>/dev/null || true; \
-             rm -rf \"{bak}\" \"{tmp}\" 2>/dev/null || true; \
-             open \"{dst}\"",
-            pid = pid,
-            src = new_app.display(),
-            dst = target_app.display(),
-            bak = bak_path.display(),
-            legacy_old = legacy_old,
-            tmp = tmp_root.display(),
-        );
-// === END: [2026-12-15] Надёжная замена .app на macOS (без сбоя на root:wheel .old и с авто-запросом прав при необходимости) ===
+        let script = r#"
+while kill -0 "$RS_PID" 2>/dev/null; do sleep 0.2; done
+rm -rf "$RS_OLD" 2>/dev/null || true
+if ! ((if [ -e "$RS_DST" ]; then mv "$RS_DST" "$RS_BAK"; fi) && ditto "$RS_SRC" "$RS_DST"); then
+    osascript - "$RS_DST" "$RS_OLD" "$RS_SRC" <<'OSA' >/dev/null 2>&1 || true
+on run argv
+    set dst to quoted form of (item 1 of argv)
+    set oldp to quoted form of (item 2 of argv)
+    set src to quoted form of (item 3 of argv)
+    do shell script "rm -rf " & dst & " " & oldp & " && ditto " & src & " " & dst & " && xattr -cr " & dst with administrator privileges
+end run
+OSA
+fi
+xattr -cr "$RS_DST" 2>/dev/null || true
+codesign --force --deep --sign - "$RS_DST" 2>/dev/null || true
+rm -rf "$RS_BAK" "$RS_TMP" 2>/dev/null || true
+open "$RS_DST"
+"#;
         std::process::Command::new("sh")
-            .args(["-c", &script])
+            .args(["-c", script])
+            .env("RS_PID", pid.to_string())
+            .env("RS_SRC", &new_app)
+            .env("RS_DST", &target_app)
+            .env("RS_BAK", &bak_path)
+            .env("RS_OLD", &legacy_old)
+            .env("RS_TMP", &tmp_root)
             .spawn()
             .map_err(|e| format!("Не удалось запустить установщик обновления: {e}"))?;
 
@@ -1822,6 +2193,10 @@ pub fn install_github_release(info: &ReleaseInfo) -> Result<SelfUpdateOutcome, S
             .ok_or_else(|| "В релизе не найден файл для Windows (.exe)".to_string())?;
 
         let bytes = https_download_bytes(&asset.download_url, 6)?;
+        verify_release_asset_sha256(info, &asset.name, &bytes)?;
+        if bytes.len() < 65_536 || &bytes[..2] != b"MZ" {
+            return Err("Скачанный файл повреждён (не является исполняемым файлом Windows)".to_string());
+        }
         let cur_exe = std::env::current_exe()
             .map_err(|e| format!("Не удалось определить путь к exe: {e}"))?;
         let new_exe = cur_exe.with_extension("exe.new");
@@ -1849,9 +2224,14 @@ pub fn install_github_release(info: &ReleaseInfo) -> Result<SelfUpdateOutcome, S
         let pkg_ext = if is_rpm { ".rpm" } else { ".deb" };
         if let Some(asset) = info.assets.iter().find(|a| a.name.to_lowercase().ends_with(pkg_ext)) {
             let bytes = https_download_bytes(&asset.download_url, 6)?;
+            verify_release_asset_sha256(info, &asset.name, &bytes)?;
+            let safe_name = std::path::Path::new(&asset.name)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| "Некорректное имя файла релиза".to_string())?;
             let dl_dir = dirs::download_dir().unwrap_or_else(std::env::temp_dir);
             let _ = std::fs::create_dir_all(&dl_dir);
-            let out_path = dl_dir.join(&asset.name);
+            let out_path = dl_dir.join(safe_name);
             std::fs::write(&out_path, &bytes)
                 .map_err(|e| format!("Ошибка сохранения пакета: {e}"))?;
             return Ok(SelfUpdateOutcome::DownloadedTo(out_path.to_string_lossy().to_string()));
@@ -1867,9 +2247,14 @@ pub fn install_github_release(info: &ReleaseInfo) -> Result<SelfUpdateOutcome, S
             .find(|a| a.name.to_lowercase().ends_with(".apk"))
             .ok_or_else(|| "В релизе не найден APK-файл".to_string())?;
         let bytes = https_download_bytes(&asset.download_url, 6)?;
+        verify_release_asset_sha256(info, &asset.name, &bytes)?;
         if bytes.len() < 1024 || &bytes[..4] != b"PK\x03\x04" {
             return Err("Скачанный файл повреждён (не является APK-архивом)".to_string());
         }
+        let safe_name = std::path::Path::new(&asset.name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| "Некорректное имя APK-файла".to_string())?;
         let cache_dir = crate::android_apk_update_dir()
             .unwrap_or_else(|| crate::profile::app_data_dir().join("apk_updates"));
         let _ = std::fs::create_dir_all(&cache_dir);
@@ -1879,7 +2264,7 @@ pub fn install_github_release(info: &ReleaseInfo) -> Result<SelfUpdateOutcome, S
 
         let dl_dir = std::path::PathBuf::from("/sdcard/Download/UrazovSSH");
         if std::fs::create_dir_all(&dl_dir).is_ok() {
-            let _ = std::fs::write(dl_dir.join(&asset.name), &bytes);
+            let _ = std::fs::write(dl_dir.join(safe_name), &bytes);
         }
 
         let out_str = out_path.to_string_lossy().to_string();

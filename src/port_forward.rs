@@ -1,8 +1,8 @@
 // === START: [2026-12-19] Движок SSH-пробросов портов (Local -L, Remote -R, Dynamic SOCKS5 -D) и парсер CLI ===
 use crate::profile::{PortForwardKind, PortForwardRule, Profile};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -298,6 +298,49 @@ struct ActivePipe {
     tcp: TcpStream,
     channel: Option<ssh2::Channel>,
     socks_stage: Option<SocksStage>,
+    handshake_buf: Vec<u8>,
+    tcp_to_ssh: VecDeque<u8>,
+    ssh_to_tcp: VecDeque<u8>,
+    tcp_read_eof: bool,
+    ssh_eof_sent: bool,
+    ssh_read_eof: bool,
+    tcp_write_shutdown: bool,
+}
+
+impl ActivePipe {
+    fn new(rule_id: String, tcp: TcpStream, channel: Option<ssh2::Channel>, socks_stage: Option<SocksStage>) -> Self {
+        Self {
+            rule_id,
+            tcp,
+            channel,
+            socks_stage,
+            handshake_buf: Vec::new(),
+            tcp_to_ssh: VecDeque::new(),
+            ssh_to_tcp: VecDeque::new(),
+            tcp_read_eof: false,
+            ssh_eof_sent: false,
+            ssh_read_eof: false,
+            tcp_write_shutdown: false,
+        }
+    }
+}
+
+fn flush_buf_to_writer<W: Write>(buf: &mut VecDeque<u8>, writer: &mut W, bytes_acc: &mut u64) -> bool {
+    while !buf.is_empty() {
+        let slice = buf.make_contiguous();
+        match writer.write(slice) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.drain(..n);
+                *bytes_acc += n as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::Interrupted => {
+                break;
+            }
+            Err(_) => return false,
+        }
+    }
+    true
 }
 
 fn pump_channel_pair(
@@ -305,29 +348,67 @@ fn pump_channel_pair(
     ssh_sess: Option<&ssh2::Session>,
     bytes_acc: &mut u64,
 ) -> bool {
-    // Для SOCKS5-соединений сначала выполняем рукопожатие
-    if let Some(stage) = pipe.socks_stage.take() {
-        let mut buf = [0u8; 512];
-        match stage {
-            SocksStage::Greeting => match pipe.tcp.read(&mut buf) {
-                Ok(0) => return false,
-                Ok(n) => {
-                    if n >= 2 && buf[0] == 0x05 {
-                        let _ = pipe.tcp.write_all(&[0x05, 0x00]);
-                        pipe.socks_stage = Some(SocksStage::Request);
-                    } else {
+    let mut tmp_acc = 0u64;
+    if !flush_buf_to_writer(&mut pipe.ssh_to_tcp, &mut pipe.tcp, &mut tmp_acc) {
+        return false;
+    }
+
+    // Потоковое SOCKS5-рукопожатие RFC 1928 с буферизацией фрагментов и pipeline-хвоста
+    if let Some(mut stage) = pipe.socks_stage.take() {
+        if matches!(stage, SocksStage::Greeting | SocksStage::Request) {
+            let mut buf = [0u8; 512];
+            if pipe.handshake_buf.len() < 1024 {
+                match pipe.tcp.read(&mut buf) {
+                    Ok(0) => return false,
+                    Ok(n) => pipe.handshake_buf.extend_from_slice(&buf[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => return false,
+                }
+            }
+        }
+
+        if matches!(stage, SocksStage::Greeting) && !pipe.handshake_buf.is_empty() {
+            if pipe.handshake_buf[0] != 0x05 {
+                return false;
+            }
+            if pipe.handshake_buf.len() >= 2 {
+                let nmethods = pipe.handshake_buf[1] as usize;
+                let need = 2 + nmethods;
+                if pipe.handshake_buf.len() >= need {
+                    let supports_no_auth = pipe.handshake_buf[2..need].contains(&0x00);
+                    pipe.handshake_buf.drain(..need);
+                    if !supports_no_auth {
+                        let _ = pipe.tcp.write_all(&[0x05, 0xFF]);
                         return false;
                     }
+                    pipe.ssh_to_tcp.extend([0x05, 0x00]);
+                    let _ = flush_buf_to_writer(&mut pipe.ssh_to_tcp, &mut pipe.tcp, &mut tmp_acc);
+                    stage = SocksStage::Request;
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    pipe.socks_stage = Some(SocksStage::Greeting);
+            }
+        }
+
+        if matches!(stage, SocksStage::Request) && pipe.handshake_buf.len() >= 4 {
+            if pipe.handshake_buf[0] != 0x05 || pipe.handshake_buf[1] != 0x01 {
+                let _ = pipe.tcp.write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+                return false;
+            }
+            let req_len = match pipe.handshake_buf[3] {
+                0x01 => Some(10usize),
+                0x04 => Some(22usize),
+                0x03 => pipe
+                    .handshake_buf
+                    .get(4)
+                    .map(|&l| 5 + (l as usize) + 2),
+                _ => {
+                    let _ = pipe.tcp.write_all(&[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+                    return false;
                 }
-                Err(_) => return false,
-            },
-            SocksStage::Request => match pipe.tcp.read(&mut buf) {
-                Ok(0) => return false,
-                Ok(n) => {
-                    let Ok((dest_host, dest_port)) = parse_socks5_connect_request(&buf[..n]) else {
+            };
+            if let Some(need) = req_len {
+                if pipe.handshake_buf.len() >= need {
+                    let req_slice: Vec<u8> = pipe.handshake_buf.drain(..need).collect();
+                    let Ok((dest_host, dest_port)) = parse_socks5_connect_request(&req_slice) else {
                         let _ = pipe.tcp.write_all(&[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
                         return false;
                     };
@@ -340,72 +421,73 @@ fn pump_channel_pair(
                     sess.set_blocking(false);
                     match ch_res {
                         Ok(ch) => {
-                            let _ = pipe
-                                .tcp
-                                .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+                            pipe.ssh_to_tcp.extend([0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+                            let _ = flush_buf_to_writer(&mut pipe.ssh_to_tcp, &mut pipe.tcp, &mut tmp_acc);
+                            if !pipe.handshake_buf.is_empty() {
+                                pipe.tcp_to_ssh.extend(pipe.handshake_buf.drain(..));
+                            }
                             pipe.channel = Some(ch);
-                            pipe.socks_stage = Some(SocksStage::Ready);
+                            stage = SocksStage::Ready;
                         }
                         Err(_) => {
-                            let _ = pipe
-                                .tcp
-                                .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+                            let _ = pipe.tcp.write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
                             return false;
                         }
                     }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    pipe.socks_stage = Some(SocksStage::Request);
-                }
-                Err(_) => return false,
-            },
-            SocksStage::Ready => {
-                pipe.socks_stage = Some(SocksStage::Ready);
             }
         }
+
+        pipe.socks_stage = Some(stage);
     }
 
     let Some(ch) = pipe.channel.as_mut() else {
         return pipe.socks_stage.is_some();
     };
 
+    const MAX_PIPE_BUF: usize = 64 * 1024;
     let mut buf = [0u8; 8192];
-    let mut alive = true;
 
-    match pipe.tcp.read(&mut buf) {
-        Ok(0) => {
-            let _ = ch.send_eof();
-            alive = false;
+    if !pipe.tcp_read_eof && pipe.tcp_to_ssh.len() < MAX_PIPE_BUF {
+        match pipe.tcp.read(&mut buf) {
+            Ok(0) => pipe.tcp_read_eof = true,
+            Ok(n) => pipe.tcp_to_ssh.extend(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
         }
-        Ok(n) => {
-            if ch.write_all(&buf[..n]).is_err() {
-                alive = false;
-            } else {
-                *bytes_acc += n as u64;
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-        Err(_) => alive = false,
     }
 
-    match ch.read(&mut buf) {
-        Ok(0) => {
-            if ch.eof() {
-                alive = false;
-            }
-        }
-        Ok(n) => {
-            if pipe.tcp.write_all(&buf[..n]).is_err() {
-                alive = false;
-            } else {
-                *bytes_acc += n as u64;
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-        Err(_) => alive = false,
+    if !flush_buf_to_writer(&mut pipe.tcp_to_ssh, ch, bytes_acc) {
+        return false;
     }
 
-    alive
+    if pipe.tcp_read_eof && pipe.tcp_to_ssh.is_empty() && !pipe.ssh_eof_sent && ch.send_eof().is_ok() {
+        pipe.ssh_eof_sent = true;
+    }
+
+    if !pipe.ssh_read_eof && pipe.ssh_to_tcp.len() < MAX_PIPE_BUF {
+        match ch.read(&mut buf) {
+            Ok(0) => {
+                if ch.eof() {
+                    pipe.ssh_read_eof = true;
+                }
+            }
+            Ok(n) => pipe.ssh_to_tcp.extend(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
+
+    if !flush_buf_to_writer(&mut pipe.ssh_to_tcp, &mut pipe.tcp, bytes_acc) {
+        return false;
+    }
+
+    if pipe.ssh_read_eof && pipe.ssh_to_tcp.is_empty() && !pipe.tcp_write_shutdown {
+        let _ = pipe.tcp.shutdown(Shutdown::Write);
+        pipe.tcp_write_shutdown = true;
+    }
+
+    !(pipe.tcp_read_eof && pipe.tcp_to_ssh.is_empty() && pipe.ssh_read_eof && pipe.ssh_to_tcp.is_empty())
 }
 
 fn run_tunnel_worker(
@@ -445,6 +527,8 @@ fn run_tunnel_worker(
                     if ssh_sess.is_none() {
                         match crate::session::establish_ssh_session(&profile) {
                             Ok(s) => {
+                                let ka = crate::session::global_ssh_keepalive_secs().max(15);
+                                s.set_keepalive(false, ka);
                                 s.set_blocking(false);
                                 ssh_sess = Some(s);
                             }
@@ -539,12 +623,7 @@ fn run_tunnel_worker(
                             );
                             sess.set_blocking(false);
                             if let Ok(ch) = ch {
-                                pipes.push(ActivePipe {
-                                    rule_id: id.clone(),
-                                    tcp: stream,
-                                    channel: Some(ch),
-                                    socks_stage: None,
-                                });
+                                pipes.push(ActivePipe::new(id.clone(), stream, Some(ch), None));
                             }
                         }
                     }
@@ -552,25 +631,29 @@ fn run_tunnel_worker(
                 ListenerEntry::Dynamic(listener) => {
                     while let Ok((stream, _)) = listener.accept() {
                         let _ = stream.set_nonblocking(true);
-                        pipes.push(ActivePipe {
-                            rule_id: id.clone(),
-                            tcp: stream,
-                            channel: None,
-                            socks_stage: Some(SocksStage::Greeting),
-                        });
+                        pipes.push(ActivePipe::new(
+                            id.clone(),
+                            stream,
+                            None,
+                            Some(SocksStage::Greeting),
+                        ));
                     }
                 }
                 ListenerEntry::Remote(listener) => {
                     while let Ok(ch) = listener.accept() {
-                        if let Ok(stream) = TcpStream::connect((rule.target_host.as_str(), rule.target_port))
-                        {
+                        let clean_target = crate::session::clean_host_for_socket(&rule.target_host);
+                        let mut connected = None;
+                        if let Ok(addrs) = (clean_target, rule.target_port).to_socket_addrs() {
+                            for addr in addrs {
+                                if let Ok(s) = TcpStream::connect_timeout(&addr, Duration::from_secs(4)) {
+                                    connected = Some(s);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(stream) = connected {
                             let _ = stream.set_nonblocking(true);
-                            pipes.push(ActivePipe {
-                                rule_id: id.clone(),
-                                tcp: stream,
-                                channel: Some(ch),
-                                socks_stage: None,
-                            });
+                            pipes.push(ActivePipe::new(id.clone(), stream, Some(ch), None));
                         }
                     }
                 }

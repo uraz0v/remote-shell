@@ -348,8 +348,8 @@ pub fn run_desktop() -> Result<(), eframe::Error> {
 
 // === START: [2026-12-01] JNI-мост с MainActivity (статус-бар, SAF пикер ключей, буфер обмена, Esc) ===
 #[cfg(target_os = "android")]
-static ANDROID_APP: std::sync::OnceLock<winit::platform::android::activity::AndroidApp> =
-    std::sync::OnceLock::new();
+static ANDROID_APP: std::sync::RwLock<Option<winit::platform::android::activity::AndroidApp>> =
+    std::sync::RwLock::new(None);
 
 #[cfg(target_os = "android")]
 static ANDROID_PENDING_KEY_PATH: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
@@ -442,19 +442,24 @@ pub fn take_android_layout_change() -> Option<bool> {
 
 // === START: [2026-12-18] Пробуждение egui UI на Android через request_repaint ===
 #[cfg(target_os = "android")]
-static ANDROID_EGUI_CTX: std::sync::OnceLock<egui::Context> = std::sync::OnceLock::new();
+static ANDROID_EGUI_CTX: std::sync::RwLock<Option<egui::Context>> = std::sync::RwLock::new(None);
 
 #[cfg(target_os = "android")]
 pub fn set_android_egui_ctx(ctx: &egui::Context) {
-    let _ = ANDROID_EGUI_CTX.set(ctx.clone());
+    if let Ok(mut guard) = ANDROID_EGUI_CTX.write() {
+        *guard = Some(ctx.clone());
+    }
 }
 
 #[cfg(target_os = "android")]
 fn wake_android_ui() {
-    if let Some(ctx) = ANDROID_EGUI_CTX.get() {
-        ctx.request_repaint();
+    if let Ok(guard) = ANDROID_EGUI_CTX.read() {
+        if let Some(ctx) = guard.as_ref() {
+            ctx.request_repaint();
+        }
     }
-    if let Some(app) = ANDROID_APP.get() {
+    let app_opt = ANDROID_APP.read().ok().and_then(|g| g.clone());
+    if let Some(app) = app_opt {
         app.create_waker().wake();
     }
 }
@@ -806,7 +811,7 @@ pub fn android_downloads_dir() -> std::path::PathBuf {
 fn with_android_activity<T>(
     f: impl FnOnce(&mut jni::Env<'_>, &jni::objects::JObject<'_>) -> jni::errors::Result<T>,
 ) -> Option<T> {
-    let app = ANDROID_APP.get()?;
+    let app = ANDROID_APP.read().ok().and_then(|g| g.clone())?;
     let vm = unsafe { jni::JavaVM::from_raw(app.vm_as_ptr().cast()) };
     let raw_activity = app.activity_as_ptr() as jni::sys::jobject;
     vm.attach_current_thread(|env| -> jni::errors::Result<Option<T>> {
@@ -1090,8 +1095,9 @@ pub fn android_share_sync_file(path: &str) {
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub fn android_main(app: winit::platform::android::activity::AndroidApp) {
-// === START: [2026-12-01] Сохранение AndroidApp и установка статус-бара через MainActivity ===
-    let _ = ANDROID_APP.set(app.clone());
+    if let Ok(mut guard) = ANDROID_APP.write() {
+        *guard = Some(app.clone());
+    }
     if let Some(dir) = app.internal_data_path() {
         profile::set_app_data_dir(dir);
     }
@@ -1128,6 +1134,12 @@ pub fn android_main(app: winit::platform::android::activity::AndroidApp) {
         native_options,
         Box::new(|cc| Ok(Box::new(SshApp::new(cc)))),
     );
+    if let Ok(mut guard) = ANDROID_EGUI_CTX.write() {
+        *guard = None;
+    }
+    if let Ok(mut guard) = ANDROID_APP.write() {
+        *guard = None;
+    }
 }
 // === END: [2026-12-01] Общая библиотека Urazov SSH с точками входа для Desktop и Android (NativeActivity) ===
 

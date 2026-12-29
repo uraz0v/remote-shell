@@ -367,7 +367,7 @@ pub(super) fn render_rdp_pane(
             did_manual_reconnect = true;
         }
 
-        if status == RdpStatus::Connected && !toggle_quality {
+        if status == RdpStatus::Connected && !toggle_quality && !toggle_logical_scale && !did_manual_reconnect {
             rdp.request_resize(geom.width, geom.height, geom.scale_pct);
         }
         rdp.tick(is_active && !rcx.modal_open);
@@ -479,8 +479,9 @@ pub(super) fn render_rdp_pane(
                         });
                 });
                 if submit_auth {
-                    let mut updated_prof = profile.clone();
-                    updated_prof.username = user_buf.clone();
+                    profile.username = user_buf.clone();
+                    profile.session_password = (!pass_buf.is_empty()).then(|| pass_buf.clone());
+                    let updated_prof = profile.clone();
                     if !pass_buf.is_empty() {
                         save_vault_password(&vault_key_for_profile(&updated_prof), pass_buf);
                     }

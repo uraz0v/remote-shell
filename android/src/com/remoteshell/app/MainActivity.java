@@ -1092,65 +1092,75 @@ public class MainActivity extends NativeActivity {
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         if (requestCode == REQUEST_PICK_KEY_FILE) {
             if (resultCode == RESULT_OK && data != null && data.getData() != null) {
-                String copied = copyKeyUriToPrivateStorage(data.getData());
-                if (copied != null) {
-                    try {
-                        nativeOnKeyFilePicked(copied);
-                    } catch (UnsatisfiedLinkError ignored) {
+                final Uri pickedUri = data.getData();
+                new Thread(() -> {
+                    String copied = copyKeyUriToPrivateStorage(pickedUri);
+                    if (copied != null) {
+                        try {
+                            nativeOnKeyFilePicked(copied);
+                        } catch (UnsatisfiedLinkError ignored) {
+                        }
                     }
-                }
+                }, "rshell-key-import").start();
             }
             return;
         }
         if (requestCode == REQUEST_PICK_SFTP_FILES) {
             if (resultCode == RESULT_OK && data != null) {
-                List<String> paths = new ArrayList<>();
-                File stageDir = new File(getCacheDir(), "sftp_upload_" + System.currentTimeMillis());
-                //noinspection ResultOfMethodCallIgnored
-                stageDir.mkdirs();
+                final List<Uri> uris = new ArrayList<>();
                 ClipData clip = data.getClipData();
                 if (clip != null) {
                     for (int i = 0; i < clip.getItemCount(); i++) {
                         Uri u = clip.getItemAt(i).getUri();
                         if (u != null) {
+                            uris.add(u);
+                        }
+                    }
+                } else if (data.getData() != null) {
+                    uris.add(data.getData());
+                }
+                if (!uris.isEmpty()) {
+                    new Thread(() -> {
+                        List<String> paths = new ArrayList<>();
+                        File stageDir = new File(getCacheDir(), "sftp_upload_" + System.currentTimeMillis());
+                        //noinspection ResultOfMethodCallIgnored
+                        stageDir.mkdirs();
+                        for (Uri u : uris) {
                             String p = copyUriToDir(u, stageDir);
                             if (p != null) {
                                 paths.add(p);
                             }
                         }
-                    }
-                } else if (data.getData() != null) {
-                    String p = copyUriToDir(data.getData(), stageDir);
-                    if (p != null) {
-                        paths.add(p);
-                    }
-                }
-                if (!paths.isEmpty()) {
-                    try {
-                        nativeOnSftpUploadPicked(paths.toArray(new String[0]));
-                    } catch (UnsatisfiedLinkError ignored) {
-                    }
+                        if (!paths.isEmpty()) {
+                            try {
+                                nativeOnSftpUploadPicked(paths.toArray(new String[0]));
+                            } catch (UnsatisfiedLinkError ignored) {
+                            }
+                        }
+                    }, "rshell-sftp-stage-files").start();
                 }
             }
             return;
         }
         if (requestCode == REQUEST_PICK_SFTP_FOLDER) {
             if (resultCode == RESULT_OK && data != null && data.getData() != null) {
-                Uri treeUri = data.getData();
-                File stageRoot = new File(getCacheDir(), "sftp_upload_" + System.currentTimeMillis());
-                String folderName = queryDisplayName(treeUri);
-                if (folderName == null || folderName.isEmpty()) {
-                    folderName = "folder";
-                }
-                File targetFolder = new File(stageRoot, sanitizeFileName(folderName, "folder"));
-                //noinspection ResultOfMethodCallIgnored
-                targetFolder.mkdirs();
-                String docId = DocumentsContract.getTreeDocumentId(treeUri);
-                copyDocumentTreeRecursive(treeUri, docId, targetFolder);
-                try {
-                    nativeOnSftpUploadPicked(new String[]{targetFolder.getAbsolutePath()});
-                } catch (UnsatisfiedLinkError ignored) {
-                }
+                final Uri treeUri = data.getData();
+                new Thread(() -> {
+                    File stageRoot = new File(getCacheDir(), "sftp_upload_" + System.currentTimeMillis());
+                    String folderName = queryDisplayName(treeUri);
+                    if (folderName == null || folderName.isEmpty()) {
+                        folderName = "folder";
+                    }
+                    File targetFolder = new File(stageRoot, sanitizeFileName(folderName, "folder"));
+                    //noinspection ResultOfMethodCallIgnored
+                    targetFolder.mkdirs();
+                    String docId = DocumentsContract.getTreeDocumentId(treeUri);
+                    copyDocumentTreeRecursive(treeUri, docId, targetFolder);
+                    try {
+                        nativeOnSftpUploadPicked(new String[]{targetFolder.getAbsolutePath()});
+                    } catch (UnsatisfiedLinkError ignored) {
+                    }
+                }, "rshell-sftp-stage-dir").start();
             }
             return;
         }
@@ -1256,6 +1266,11 @@ public class MainActivity extends NativeActivity {
     private String copyUriToDir(Uri uri, File dir) {
         String name = sanitizeFileName(queryDisplayName(uri), "file_" + System.currentTimeMillis());
         File out = new File(dir, name);
+        int idx = 1;
+        while (out.exists()) {
+            out = new File(dir, idx + "_" + name);
+            idx++;
+        }
         return copyUriToFile(uri, out) ? out.getAbsolutePath() : null;
     }
 
@@ -1302,10 +1317,13 @@ public class MainActivity extends NativeActivity {
             return null;
         }
         File outFile = new File(keysDir, safeName);
+        File tmpFile = new File(keysDir, safeName + ".tmp");
 
         try (InputStream in = getContentResolver().openInputStream(uri);
-             FileOutputStream out = new FileOutputStream(outFile, false)) {
+             FileOutputStream out = new FileOutputStream(tmpFile, false)) {
             if (in == null) {
+                //noinspection ResultOfMethodCallIgnored
+                tmpFile.delete();
                 return null;
             }
             byte[] buf = new byte[8192];
@@ -1314,6 +1332,8 @@ public class MainActivity extends NativeActivity {
             while ((n = in.read(buf)) != -1) {
                 total += n;
                 if (total > MAX_KEY_FILE_BYTES) {
+                    //noinspection ResultOfMethodCallIgnored
+                    tmpFile.delete();
                     return null;
                 }
                 out.write(buf, 0, n);
@@ -1321,14 +1341,21 @@ public class MainActivity extends NativeActivity {
             out.flush();
         } catch (Exception e) {
             Log.e(TAG, "Failed to copy picked key file", e);
+            //noinspection ResultOfMethodCallIgnored
+            tmpFile.delete();
             return null;
         }
 
-        outFile.setReadable(false, false);
-        outFile.setReadable(true, true);
-        outFile.setWritable(false, false);
-        outFile.setWritable(true, true);
-        outFile.setExecutable(false, false);
+        tmpFile.setReadable(false, false);
+        tmpFile.setReadable(true, true);
+        tmpFile.setWritable(false, false);
+        tmpFile.setWritable(true, true);
+        tmpFile.setExecutable(false, false);
+        if (!tmpFile.renameTo(outFile)) {
+            //noinspection ResultOfMethodCallIgnored
+            tmpFile.delete();
+            return null;
+        }
         return outFile.getAbsolutePath();
     }
 

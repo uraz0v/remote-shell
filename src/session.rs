@@ -23,6 +23,7 @@ use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use ssh2::{KeyboardInteractivePrompt, MethodType, Prompt, Session as Ssh2Session, Sftp};
 // === END: [2026-11-27] Поддержка legacy KEX/HostKey/Ciphers/MAC и keyboard-interactive для Cisco ASA ===
 use std::fs::{self, File};
+use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
@@ -174,6 +175,9 @@ pub struct RdpPaneState {
     pub texture: Option<eframe::egui::TextureHandle>,
     pub user_buf: String,
     pub pass_buf: String,
+    pub pressed_keys: std::collections::HashSet<eframe::egui::Key>,
+    pub prev_mods: eframe::egui::Modifiers,
+    pub last_caps_lock: Option<bool>,
 }
 
 pub enum SessionKind {
@@ -212,6 +216,7 @@ pub struct Session {
 // === START: [2026-11-30] Состояние соединения, отмена старого потока и авто-реконнект SSH ===
     conn_state: Arc<Mutex<SessionConnState>>,
     worker_cancelled: Arc<AtomicBool>,
+    paste_cancel_gen: Arc<std::sync::atomic::AtomicU64>,
     had_connected_once: bool,
     pub auto_reconnect_attempts: u32,
     pub next_reconnect_at: Option<Instant>,
@@ -220,6 +225,13 @@ pub struct Session {
 // === START: [2026-12-08] Флаг однократного фонового подхвата истории команд с SSH-сервера ===
     fetched_remote_history: bool,
 // === END: [2026-12-08] Флаг однократного фонового подхвата истории команд с SSH-сервера ===
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.worker_cancelled.store(true, Ordering::Relaxed);
+        self.paste_cancel_gen.fetch_add(1, Ordering::Relaxed);
+    }
 }
 // === END: [2026-11-27] Поля активности, прогресса и уведомлений в Session ===
 // === END: [2026-11-30] Вынесение состояния RDP в Box<RdpPaneState> (large_enum_variant) и debounce ресайза в Session ===
@@ -359,6 +371,16 @@ fn auth_pubkey_with_pem(
 }
 
 #[cfg(target_os = "windows")]
+struct TempKeyGuard(PathBuf);
+
+#[cfg(target_os = "windows")]
+impl Drop for TempKeyGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn auth_pubkey_with_pem(
     sess: &Ssh2Session,
     username: &str,
@@ -370,15 +392,14 @@ fn auth_pubkey_with_pem(
     if raw == pem {
         return sess.userauth_pubkey_file(username, None, orig_path, passphrase);
     }
-    let tmp_path = std::env::temp_dir().join(format!(
-        "rshell_key_{}_{}.pem",
+    let tmp_path = crate::profile::ssh_keys_dir().join(format!(
+        ".rshell_tmp_{}_{}.pem",
         std::process::id(),
         chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
     ));
-    if std::fs::write(&tmp_path, pem.as_bytes()).is_ok() {
-        let res = sess.userauth_pubkey_file(username, None, &tmp_path, passphrase);
-        let _ = std::fs::remove_file(&tmp_path);
-        return res;
+    if crate::profile::write_private_file_atomic(&tmp_path, pem.as_bytes()).is_ok() {
+        let guard = TempKeyGuard(tmp_path);
+        return sess.userauth_pubkey_file(username, None, &guard.0, passphrase);
     }
     sess.userauth_pubkey_file(username, None, orig_path, passphrase)
 }
@@ -478,11 +499,15 @@ fn try_password_auth(
     sess.authenticated()
 }
 
+pub(crate) fn clean_host_for_socket(host: &str) -> &str {
+    host.trim().trim_start_matches('[').trim_end_matches(']')
+}
+
 /// Установление и аутентификация SSH-сессии по профилю
 pub(crate) fn establish_ssh_session(profile: &Profile) -> Result<Ssh2Session, String> {
-    let tcp_addr = format!("{}:{}", profile.host, profile.port);
-// === START: [2026-11-27] Перебор всех DNS-адресов с приоритетом IPv4 (fallback с IPv6 при No route to host) ===
-    let mut addrs: Vec<std::net::SocketAddr> = tcp_addr
+    let clean_host = clean_host_for_socket(&profile.host);
+    let tcp_addr = format!("{}:{}", clean_host, profile.port);
+    let mut addrs: Vec<std::net::SocketAddr> = (clean_host, profile.port)
         .to_socket_addrs()
         .map_err(|e| format!("Ошибка DNS для {}: {}", tcp_addr, e))?
         .collect();
@@ -505,14 +530,12 @@ pub(crate) fn establish_ssh_session(profile: &Profile) -> Result<Ssh2Session, St
         }
     }
     let tcp = tcp_opt.ok_or(last_err)?;
-// === END: [2026-11-27] Перебор всех DNS-адресов с приоритетом IPv4 (fallback с IPv6 при No route to host) ===
     let _ = tcp.set_nodelay(true);
-// === START: [2026-11-30] TCP Keepalive и таймаут ретрансляции (защита от мёртвого туннеля после сна) ===
     configure_tcp_keepalive(&tcp, global_ssh_keepalive_secs());
-// === END: [2026-11-30] TCP Keepalive и таймаут ретрансляции (защита от мёртвого туннеля после сна) ===
 
     let mut sess = Ssh2Session::new().map_err(|e| format!("Ошибка инициализации SSH: {}", e))?;
     sess.set_tcp_stream(tcp);
+    sess.set_timeout(15_000);
 
 // === START: [2026-11-27] Фильтрация supported_algs и fallback на системный ssh с legacy-флагами для Cisco ASA ===
     for m_type in [
@@ -706,7 +729,7 @@ fn download_recursive(
             .map_err(|e| format!("Ошибка чтения папки {}: {}", remote_path, e))?;
         for (p, stat) in entries {
             let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
-            if name == "." || name == ".." {
+            if name.is_empty() || name == "." || name == ".." {
                 continue;
             }
             let child_remote = join_remote(remote_path, &name);
@@ -742,8 +765,21 @@ fn upload_recursive(
     remote_dest: &str,
     sftp_state: &Arc<Mutex<SftpState>>,
 ) -> Result<(), String> {
-    if local_src.is_dir() {
-        let _ = sftp.mkdir(Path::new(remote_dest), 0o755);
+    let meta = fs::symlink_metadata(local_src)
+        .map_err(|e| format!("Ошибка чтения метаданных {}: {}", local_src.display(), e))?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if meta.is_dir() {
+        if let Err(e) = sftp.mkdir(Path::new(remote_dest), 0o755) {
+            let already_dir = sftp
+                .stat(Path::new(remote_dest))
+                .map(|st| st.is_dir())
+                .unwrap_or(false);
+            if !already_dir {
+                return Err(format!("Не удалось создать папку {}: {}", remote_dest, e));
+            }
+        }
         let entries = fs::read_dir(local_src).map_err(|e| format!("Ошибка чтения папки: {}", e))?;
         for entry in entries.flatten() {
             let path = entry.path();
@@ -829,9 +865,28 @@ fn run_legacy_openssh_pty(
         args.push("-o".to_string());
         args.push("TCPKeepAlive=yes".to_string());
     }
+    match &profile.auth_type {
+        AuthType::KeyFile(p) if !p.trim().is_empty() => {
+            args.push("-i".to_string());
+            args.push(expand_tilde_path(p).to_string_lossy().to_string());
+        }
+        AuthType::Default => {
+            let (def_mode, def_path) = global_default_ssh_key();
+            if def_mode == DefaultSshKeyMode::KeyFile && !def_path.trim().is_empty() {
+                args.push("-i".to_string());
+                args.push(expand_tilde_path(&def_path).to_string_lossy().to_string());
+            }
+        }
+        _ => {}
+    }
     args.push("-p".to_string());
     args.push(profile.port.to_string());
-    args.push(format!("{}@{}", profile.username, profile.host));
+    args.push("--".to_string());
+    args.push(format!(
+        "{}@{}",
+        profile.username,
+        clean_host_for_socket(&profile.host)
+    ));
     cmd.args(args);
     let term_type = if profile.cisco_mode { "vt100" } else { &profile.term_type };
     cmd.env("TERM", term_type);
@@ -1160,15 +1215,15 @@ impl Session {
         let terminal = SharedTerminal::new(cols, rows);
         let term_clone = terminal.clone();
         let (tx, rx): (Sender<SessionCommand>, Receiver<SessionCommand>) = unbounded();
-        let tx_reply = tx.clone();
 
-// === START: [2026-12-14] Прямой Win32 ConPTY (dwFlags=0) на Windows и write_bytes_with_replies для локального PTY ===
         #[cfg(target_os = "windows")]
         {
             let (shell, shell_args, _short_title) = resolve_windows_shell(win_shell);
             let cwd = dirs::home_dir().unwrap_or_else(|| PathBuf::from(r"C:\"));
-            let (win_pty, mut reader, mut writer) =
+            let (win_pty, mut reader, writer) =
                 crate::win_pty::WinConPty::spawn(&shell, &shell_args, &cwd, cols, rows)?;
+            let writer_shared = Arc::new(Mutex::new(writer));
+            let writer_for_reader = Arc::clone(&writer_shared);
 
             thread::spawn(move || {
                 let mut buf = [0u8; 8192];
@@ -1184,7 +1239,10 @@ impl Session {
                         Ok(n) => {
                             let replies = term_clone.write_bytes_with_replies(&buf[..n]);
                             if !replies.is_empty() {
-                                let _ = tx_reply.send(SessionCommand::Input(replies));
+                                if let Ok(mut w) = writer_for_reader.lock() {
+                                    let _ = w.write_all(&replies);
+                                    let _ = w.flush();
+                                }
                             }
                         }
                         Err(e) => {
@@ -1203,10 +1261,14 @@ impl Session {
                 while let Ok(cmd) = rx.recv() {
                     match cmd {
                         SessionCommand::Input(data) => {
-                            if writer.write_all(&data).is_err() {
+                            if let Ok(mut w) = writer_shared.lock() {
+                                if w.write_all(&data).is_err() {
+                                    break;
+                                }
+                                let _ = w.flush();
+                            } else {
                                 break;
                             }
-                            let _ = writer.flush();
                         }
                         SessionCommand::Resize(c, r) => {
                             win_pty.resize(c, r);
@@ -1266,7 +1328,9 @@ impl Session {
             drop(pair.slave);
 
             let mut reader = pair.master.try_clone_reader()?;
-            let mut writer = pair.master.take_writer()?;
+            let writer = pair.master.take_writer()?;
+            let writer_shared = Arc::new(Mutex::new(writer));
+            let writer_for_reader = Arc::clone(&writer_shared);
             let master_pty = Arc::new(Mutex::new(pair.master));
 
             thread::spawn(move || {
@@ -1283,7 +1347,10 @@ impl Session {
                         Ok(n) => {
                             let replies = term_clone.write_bytes_with_replies(&buf[..n]);
                             if !replies.is_empty() {
-                                let _ = tx_reply.send(SessionCommand::Input(replies));
+                                if let Ok(mut w) = writer_for_reader.lock() {
+                                    let _ = w.write_all(&replies);
+                                    let _ = w.flush();
+                                }
                             }
                         }
                         Err(e) => {
@@ -1303,10 +1370,14 @@ impl Session {
                 while let Ok(cmd) = rx.recv() {
                     match cmd {
                         SessionCommand::Input(data) => {
-                            if writer.write_all(&data).is_err() {
+                            if let Ok(mut w) = writer_shared.lock() {
+                                if w.write_all(&data).is_err() {
+                                    break;
+                                }
+                                let _ = w.flush();
+                            } else {
                                 break;
                             }
-                            let _ = writer.flush();
                         }
                         SessionCommand::Resize(c, r) => {
                             if let Ok(m) = master_resize.lock() {
@@ -1356,6 +1427,7 @@ impl Session {
             has_resized_once: false,
             conn_state: Arc::new(Mutex::new(SessionConnState::Local)),
             worker_cancelled: Arc::new(AtomicBool::new(false)),
+            paste_cancel_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             had_connected_once: false,
             auto_reconnect_attempts: 0,
             next_reconnect_at: None,
@@ -1388,11 +1460,14 @@ impl Session {
                 Err(err) => {
 // === START: [2026-12-01] На Android не запускать OpenSSH fallback, показывать реальную ошибку libssh2 ===
                     #[cfg(not(target_os = "android"))]
-                    if err.contains("-5")
+                    if (err.contains("-5")
                         || err.contains("Unable to exchange encryption keys")
-                        || err.contains("Ошибка авторизации")
+                        || err.contains("Ошибка авторизации"))
+                        && !err.contains("Файл ключа не найден")
+                        && !err.contains("Не удалось прочитать ключ")
+                        && !err.contains("Вставлен публичный ключ")
                     {
-                        term_clone.write_bytes("[Режим совместимости SSH...]\r\n".as_bytes());
+                        term_clone.write_bytes(format!("\r\n[libssh2: {err}]\r\n[Режим совместимости SSH...]\r\n").as_bytes());
                         run_legacy_openssh_pty(
                             &p_clone,
                             &term_clone,
@@ -1470,6 +1545,7 @@ impl Session {
             let mut last_keepalive = Instant::now();
 
             let mut buf = [0u8; 8192];
+            let mut pending_out: VecDeque<u8> = VecDeque::new();
             let mut idle_polls: u32 = 0;
             'ssh_loop: loop {
                 if cancelled.load(Ordering::Relaxed) {
@@ -1500,33 +1576,7 @@ impl Session {
                     Ok(n) => {
                         let replies = term_clone.write_bytes_with_replies(&buf[..n]);
                         if !replies.is_empty() {
-                            let mut offset = 0;
-                            while offset < replies.len() {
-                                match channel.write(&replies[offset..]) {
-                                    Ok(0) => break,
-                                    Ok(wn) => offset += wn,
-                                    Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
-                                        thread::sleep(Duration::from_millis(1));
-                                    }
-                                    Err(e) => {
-                                        if !cancelled.load(Ordering::Relaxed) {
-                                            let msg = format!("Ошибка записи SSH: {}", e);
-                                            term_clone.write_bytes(format!("\r\n\x1b[31m[{}]\x1b[0m\r\n", msg).as_bytes());
-                                            set_conn_state(
-                                                &conn_state,
-                                                &term_clone,
-                                                &cancelled,
-                                                SessionConnState::Disconnected {
-                                                    reason: msg,
-                                                    clean_exit: false,
-                                                },
-                                            );
-                                        }
-                                        break 'ssh_loop;
-                                    }
-                                }
-                            }
-                            let _ = channel.flush();
+                            pending_out.extend(replies);
                         }
                         did_work = true;
                     }
@@ -1550,37 +1600,11 @@ impl Session {
                 }
 
                 let mut latest_resize: Option<(u16, u16)> = None;
-                loop {
+                while pending_out.len() < 256 * 1024 {
                     match rx.try_recv() {
                         Ok(SessionCommand::Input(data)) => {
                             did_work = true;
-                            let mut offset = 0;
-                            while offset < data.len() {
-                                match channel.write(&data[offset..]) {
-                                    Ok(0) => break,
-                                    Ok(n) => offset += n,
-                                    Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
-                                        thread::sleep(Duration::from_millis(1));
-                                    }
-                                    Err(e) => {
-                                        if !cancelled.load(Ordering::Relaxed) {
-                                            let msg = format!("Ошибка записи SSH: {}", e);
-                                            term_clone.write_bytes(format!("\r\n\x1b[31m[{}]\x1b[0m\r\n", msg).as_bytes());
-                                            set_conn_state(
-                                                &conn_state,
-                                                &term_clone,
-                                                &cancelled,
-                                                SessionConnState::Disconnected {
-                                                    reason: msg,
-                                                    clean_exit: false,
-                                                },
-                                            );
-                                        }
-                                        break 'ssh_loop;
-                                    }
-                                }
-                            }
-                            let _ = channel.flush();
+                            pending_out.extend(data);
                         }
                         Ok(SessionCommand::Resize(c, r)) => {
                             did_work = true;
@@ -1592,6 +1616,33 @@ impl Session {
                         Err(TryRecvError::Empty) => break,
                         Err(TryRecvError::Disconnected) => {
                             let _ = channel.close();
+                            break 'ssh_loop;
+                        }
+                    }
+                }
+                while !pending_out.is_empty() {
+                    let slice = pending_out.make_contiguous();
+                    match channel.write(slice) {
+                        Ok(0) => break,
+                        Ok(wn) => {
+                            pending_out.drain(..wn);
+                            did_work = true;
+                        }
+                        Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
+                        Err(e) => {
+                            if !cancelled.load(Ordering::Relaxed) {
+                                let msg = format!("Ошибка записи SSH: {}", e);
+                                term_clone.write_bytes(format!("\r\n\x1b[31m[{}]\x1b[0m\r\n", msg).as_bytes());
+                                set_conn_state(
+                                    &conn_state,
+                                    &term_clone,
+                                    &cancelled,
+                                    SessionConnState::Disconnected {
+                                        reason: msg,
+                                        clean_exit: false,
+                                    },
+                                );
+                            }
                             break 'ssh_loop;
                         }
                     }
@@ -1829,6 +1880,10 @@ impl Session {
                                 }
                             }
                             Err(e) => {
+                                if sftp.realpath(Path::new(".")).is_err() {
+                                    cached_sftp = None;
+                                    cached_sess = None;
+                                }
                                 if let Ok(mut st) = sftp_state_bg.lock() {
                                     st.loading = false;
                                     st.status = Some(format!("Ошибка SFTP: {e}"));
@@ -1843,6 +1898,12 @@ impl Session {
                             .map(|s| s.cwd.clone())
                             .unwrap_or_else(|_| "/".to_string());
                         let entries = read_dir_entries(sftp, Path::new(&cur_cwd)).ok();
+                        let conn_dead = (res.is_err() || entries.is_none())
+                            && sftp.realpath(Path::new(".")).is_err();
+                        if conn_dead {
+                            cached_sftp = None;
+                            cached_sess = None;
+                        }
                         if let Ok(mut st) = sftp_state_bg.lock() {
                             if let Some(e) = entries {
                                 st.files = Arc::new(e);
@@ -1866,7 +1927,7 @@ impl Session {
                                         .file_name()
                                         .map(|n| n.to_string_lossy().to_string())
                                         .unwrap_or_default();
-                                    if name == "." || name == ".." {
+                                    if name.is_empty() || name == "." || name == ".." {
                                         continue;
                                     }
                                     if stat.is_dir() {
@@ -1896,6 +1957,12 @@ impl Session {
                             .map(|s| s.cwd.clone())
                             .unwrap_or_else(|_| "/".to_string());
                         let entries = read_dir_entries(sftp, Path::new(&cur_cwd)).ok();
+                        let conn_dead = (last_err.is_some() || entries.is_none())
+                            && sftp.realpath(Path::new(".")).is_err();
+                        if conn_dead {
+                            cached_sftp = None;
+                            cached_sess = None;
+                        }
                         if let Ok(mut st) = sftp_state_bg.lock() {
                             if let Some(e) = entries {
                                 st.files = Arc::new(e);
@@ -2021,6 +2088,21 @@ impl Session {
                         local_paths,
                         remote_dir,
                     } => {
+                        let effective_remote_dir = if remote_dir.trim().is_empty() {
+                            let cur = sftp_state_bg
+                                .lock()
+                                .map(|s| s.cwd.clone())
+                                .unwrap_or_default();
+                            if cur.is_empty() || cur == "/" {
+                                sftp.realpath(Path::new("."))
+                                    .map(|p| p.to_string_lossy().to_string())
+                                    .unwrap_or_else(|_| "/".to_string())
+                            } else {
+                                cur
+                            }
+                        } else {
+                            remote_dir
+                        };
                         let mut errors = Vec::new();
                         for local_src in &local_paths {
                             let name = local_src
@@ -2028,15 +2110,16 @@ impl Session {
                                 .unwrap_or_default()
                                 .to_string_lossy()
                                 .to_string();
-                            let remote_dest = join_remote(&remote_dir, &name);
+                            let remote_dest = join_remote(&effective_remote_dir, &name);
                             if let Err(e) =
                                 upload_recursive(sftp, local_src, &remote_dest, &sftp_state_bg)
                             {
                                 errors.push(e);
                             }
                         }
-                        if let Ok(entries) = read_dir_entries(sftp, Path::new(&remote_dir)) {
+                        if let Ok(entries) = read_dir_entries(sftp, Path::new(&effective_remote_dir)) {
                             if let Ok(mut st) = sftp_state_bg.lock() {
+                                st.cwd = effective_remote_dir.clone();
                                 st.files = Arc::new(entries);
                             }
                         }
@@ -2052,7 +2135,7 @@ impl Session {
                                 st.status = Some(format!(
                                     "Загружено ({} шт.) в {}",
                                     local_paths.len(),
-                                    remote_dir
+                                    effective_remote_dir
                                 ));
                             } else {
                                 st.status = Some(errors.join("; "));
@@ -2069,7 +2152,7 @@ impl Session {
                             };
                             send_system_notification(
                                 "SFTP: загрузка завершена",
-                                &format!("{desc} -> {remote_dir}"),
+                                &format!("{desc} -> {effective_remote_dir}"),
                             );
                         } else {
                             send_system_notification(
@@ -2078,7 +2161,6 @@ impl Session {
                             );
                         }
                     }
-// === START: [2026-12-08] Тихое чтение .zsh_history/.bash_history по SFTP без изменения sftp_state ===
                     SftpCommand::FetchShellHistory { host_tag } => {
                         use std::io::Seek;
                         if let Ok(home_dir) = sftp.realpath(Path::new(".")) {
@@ -2093,24 +2175,31 @@ impl Session {
                                     let mut buf = Vec::new();
                                     let _ = rf.take(65_536).read_to_end(&mut buf);
                                     if !buf.is_empty() {
-                                        crate::autocomplete::merge_remote_shell_history(&host_tag, &buf);
+                                        let slice = if start > 0 {
+                                            match buf.iter().position(|&b| b == b'\n') {
+                                                Some(pos) => &buf[pos + 1..],
+                                                None => continue,
+                                            }
+                                        } else {
+                                            &buf[..]
+                                        };
+                                        crate::autocomplete::merge_remote_shell_history(&host_tag, slice);
                                     }
                                 }
                             }
                         }
                     }
-// === END: [2026-12-08] Тихое чтение .zsh_history/.bash_history по SFTP без изменения sftp_state ===
                 }
             }
         });
 // === END: [2026-11-27] Кеширование открытого SFTP-канала поверх SSH-сессии ===
 
-        Ok(Self {
+        let mut sess_out = Self {
             id: format!(
                 "ssh-{}",
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
+                    .unwrap_or_default()
                     .as_millis()
             ),
             title,
@@ -2136,12 +2225,15 @@ impl Session {
             has_resized_once: false,
             conn_state,
             worker_cancelled,
+            paste_cancel_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             had_connected_once: false,
             auto_reconnect_attempts: 0,
             next_reconnect_at: None,
             auto_reconnect_cancelled: false,
             fetched_remote_history: false,
-        })
+        };
+        sess_out.ensure_auto_start_tunnels();
+        Ok(sess_out)
     }
 
 // === START: [2026-11-30] Использование empty_stub, RdpPaneState, scale_pct и ctx в new_rdp / reconnect_clone ===
@@ -2194,6 +2286,9 @@ impl Session {
                 texture: None,
                 user_buf,
                 pass_buf: String::new(),
+                pressed_keys: std::collections::HashSet::new(),
+                prev_mods: eframe::egui::Modifiers::NONE,
+                last_caps_lock: None,
             })),
             tx_cmd: tx,
             paste_delay_ms: 0,
@@ -2212,6 +2307,7 @@ impl Session {
             has_resized_once: true,
             conn_state: Arc::new(Mutex::new(SessionConnState::Local)),
             worker_cancelled: Arc::new(AtomicBool::new(false)),
+            paste_cancel_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             had_connected_once: false,
             auto_reconnect_attempts: 0,
             next_reconnect_at: None,
@@ -2361,6 +2457,7 @@ impl Session {
             _ => return,
         };
         self.worker_cancelled.store(true, Ordering::Relaxed);
+        self.paste_cancel_gen.fetch_add(1, Ordering::Relaxed);
         let (tx, rx): (Sender<SessionCommand>, Receiver<SessionCommand>) = unbounded();
         self.tx_cmd = tx;
         let new_state = Arc::new(Mutex::new(SessionConnState::Connecting));
@@ -2488,7 +2585,31 @@ impl Session {
 
 // === START: [2026-11-27] Умный трекинг имени запущенной команды и краткого вывода для уведомления ===
 // === START: [2026-11-27] Сброс scrollback в 0 при вводе с клавиатуры ===
+    pub fn ensure_auto_start_tunnels(&mut self) {
+        let SessionKind::Ssh { profile, .. } = &self.kind else {
+            return;
+        };
+        let auto_rules: Vec<_> = profile
+            .port_forwards
+            .iter()
+            .filter(|r| r.auto_start)
+            .cloned()
+            .collect();
+        if auto_rules.is_empty() {
+            return;
+        }
+        let tunnels = self
+            .tunnels
+            .get_or_insert_with(|| crate::port_forward::SessionTunnels::new((**profile).clone()));
+        for rule in auto_rules {
+            tunnels.start_rule(rule);
+        }
+    }
+
     pub fn send_input(&mut self, data: &[u8]) {
+        if data.contains(&0x03) {
+            self.paste_cancel_gen.fetch_add(1, Ordering::Relaxed);
+        }
         if let Ok(mut p) = self.terminal.parser.lock() {
             let sb = p.screen().scrollback();
             let rows = p.screen().size().0.get() as usize;
@@ -2764,18 +2885,36 @@ fn has_error_keyword(text: &str, keywords_csv: &str) -> bool {
         let tx = self.tx_cmd.clone();
         let delay_ms = self.paste_delay_ms;
         let text = text.to_string();
+        let my_gen = self.paste_cancel_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let cancel_gen = Arc::clone(&self.paste_cancel_gen);
+        let worker_cancelled = Arc::clone(&self.worker_cancelled);
 
         thread::spawn(move || {
             for (idx, line) in text.split('\n').enumerate() {
+                if worker_cancelled.load(Ordering::Relaxed)
+                    || cancel_gen.load(Ordering::Relaxed) != my_gen
+                {
+                    break;
+                }
                 if idx > 0 {
-                    let _ = tx.send(SessionCommand::Input(vec![b'\r']));
-                    if delay_ms > 0 {
-                        thread::sleep(Duration::from_millis(delay_ms));
+                    if tx.send(SessionCommand::Input(vec![b'\r'])).is_err() {
+                        break;
+                    }
+                    let mut remaining = delay_ms;
+                    while remaining > 0 {
+                        if worker_cancelled.load(Ordering::Relaxed)
+                            || cancel_gen.load(Ordering::Relaxed) != my_gen
+                        {
+                            return;
+                        }
+                        let step = remaining.min(25);
+                        thread::sleep(Duration::from_millis(step));
+                        remaining -= step;
                     }
                 }
                 let bytes = line.trim_end_matches('\r').as_bytes().to_vec();
-                if !bytes.is_empty() {
-                    let _ = tx.send(SessionCommand::Input(bytes));
+                if !bytes.is_empty() && tx.send(SessionCommand::Input(bytes)).is_err() {
+                    break;
                 }
             }
         });

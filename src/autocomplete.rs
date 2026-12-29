@@ -2,7 +2,10 @@
 use crate::profile::{app_data_dir, SavedHistoryLine, SavedTabsStore};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
+use std::fs;
+#[cfg(not(target_os = "android"))]
+use std::fs::File;
+#[cfg(not(target_os = "android"))]
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
@@ -127,14 +130,8 @@ impl CommandHistoryStore {
 
     pub fn save(&self) -> Result<(), std::io::Error> {
         let path = Self::path();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let json = serde_json::to_vec(self)?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, json)?;
-        fs::rename(&tmp, &path)?;
-        Ok(())
+        crate::profile::write_private_file_atomic(&path, &json)
     }
 
     fn trim_to_limit(&mut self) {
@@ -154,10 +151,10 @@ impl CommandHistoryStore {
     }
 
     pub fn record(&mut self, host_tag: &str, cmd: &str, ts: i64, increment_count: bool) -> bool {
-        let trimmed = cmd.trim();
-        if !is_safe_command_to_record("", trimmed) {
+        if !is_safe_command_to_record("", cmd) {
             return false;
         }
+        let trimmed = cmd.trim();
         // === START: [2026-12-14] Авто-разблокировка команды при ручном вводе в терминале и блокировка фонового импорта ===
         if increment_count {
             self.deleted_commands.remove(trimmed);
@@ -197,8 +194,11 @@ impl CommandHistoryStore {
     pub fn merge_entries(&mut self, incoming: &[CommandHistoryEntry]) -> usize {
         let mut added = 0usize;
         for item in incoming {
+            if !is_safe_command_to_record("", &item.command) {
+                continue;
+            }
             let trimmed = item.command.trim();
-            if !is_safe_command_to_record("", trimmed) || self.is_deleted(trimmed) {
+            if self.is_deleted(trimmed) {
                 continue;
             }
             if let Some(existing) = self
@@ -264,6 +264,39 @@ impl CommandHistoryStore {
 // === END: [2026-12-14] Сквозное удаление команды и синхронизация deleted_commands ===
 }
 
+fn extract_prompt_command_candidates(line: &str) -> Vec<&str> {
+    let mut best_pos: Option<(usize, usize)> = None;
+    for sep in ["# ", "$ ", "% ", "> "] {
+        let mut from = 0usize;
+        while let Some(rel) = line[from..].find(sep) {
+            let pos = from + rel;
+            if best_pos.is_none_or(|(bp, _)| pos < bp) {
+                best_pos = Some((pos, sep.len()));
+            }
+            from = pos + sep.len();
+        }
+    }
+    let mut out = Vec::new();
+    if let Some((pos, len)) = best_pos {
+        out.push(&line[pos + len..]);
+    }
+    out
+}
+
+fn saved_line_matches_deleted_command(line: &str, target: &str) -> bool {
+    for sep in ["# ", "$ ", "% ", "> "] {
+        let mut from = 0usize;
+        while let Some(rel) = line[from..].find(sep) {
+            let pos = from + rel;
+            if line[pos + sep.len()..].trim() == target {
+                return true;
+            }
+            from = pos + sep.len();
+        }
+    }
+    false
+}
+
 fn purge_command_from_saved_tabs_file(command: &str) {
     let target = command.trim();
     if target.is_empty() {
@@ -282,14 +315,9 @@ fn purge_command_from_saved_tabs_file(command: &str) {
             if !line.cmd {
                 continue;
             }
-            for sep in ["# ", "$ ", "% ", "> "] {
-                if let Some(pos) = line.text.find(sep) {
-                    if line.text[pos + sep.len()..].trim() == target {
-                        line.cmd = false;
-                        changed = true;
-                    }
-                    break;
-                }
+            if saved_line_matches_deleted_command(&line.text, target) {
+                line.cmd = false;
+                changed = true;
             }
         }
     };
@@ -341,14 +369,10 @@ pub fn import_from_saved_history(host_tag: &str, lines: &[SavedHistoryLine]) {
             if !line.cmd {
                 continue;
             }
-            for sep in ["# ", "$ ", "% ", "> "] {
-                if let Some(pos) = line.text.find(sep) {
-                    let cmd = line.text[pos + sep.len()..].trim();
-                    let ts = line.ts.unwrap_or(fallback_ts);
-                    if store.record(host_tag, cmd, ts, false) {
-                        changed = true;
-                    }
-                    break;
+            for cmd in extract_prompt_command_candidates(&line.text) {
+                let ts = line.ts.unwrap_or(fallback_ts);
+                if store.record(host_tag, cmd, ts, false) {
+                    changed = true;
                 }
             }
         }
@@ -359,7 +383,23 @@ pub fn import_from_saved_history(host_tag: &str, lines: &[SavedHistoryLine]) {
 }
 
 pub fn parse_shell_history_bytes(bytes: &[u8], host_tag: &str) -> Vec<CommandHistoryEntry> {
-    let text = String::from_utf8_lossy(bytes);
+    parse_shell_history_slice(bytes, host_tag, false)
+}
+
+pub fn parse_shell_history_slice(
+    bytes: &[u8],
+    host_tag: &str,
+    truncated_head: bool,
+) -> Vec<CommandHistoryEntry> {
+    let slice = if truncated_head {
+        match bytes.iter().position(|&b| b == b'\n') {
+            Some(pos) => &bytes[pos + 1..],
+            None => return Vec::new(),
+        }
+    } else {
+        bytes
+    };
+    let text = String::from_utf8_lossy(slice);
     let mut out = Vec::new();
     let mut pending = String::new();
     let now = chrono::Local::now().timestamp();
@@ -390,10 +430,9 @@ pub fn parse_shell_history_bytes(bytes: &[u8], host_tag: &str) -> Vec<CommandHis
             s
         };
 
-        let trimmed = full.trim();
-        if is_safe_command_to_record("", trimmed) {
+        if is_safe_command_to_record("", &full) {
             out.push(CommandHistoryEntry {
-                command: trimmed.to_string(),
+                command: full.trim().to_string(),
                 host_tag: host_tag.to_string(),
                 last_used: now,
                 run_count: 1,
@@ -417,7 +456,11 @@ pub fn import_local_shell_history_once() {
                         if f.seek(SeekFrom::Start(start)).is_ok() {
                             let mut buf = Vec::new();
                             if f.read_to_end(&mut buf).is_ok() {
-                                collected.extend(parse_shell_history_bytes(&buf, "local"));
+                                collected.extend(parse_shell_history_slice(
+                                    &buf,
+                                    "local",
+                                    start > 0,
+                                ));
                             }
                         }
                     }

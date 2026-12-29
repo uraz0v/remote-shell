@@ -646,14 +646,8 @@ impl SavedTabsStore {
 
     pub fn save(&self) -> Result<(), std::io::Error> {
         let path = Self::path();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let json = serde_json::to_vec(self)?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, json)?;
-        fs::rename(&tmp, &path)?;
-        Ok(())
+        write_private_file_atomic(&path, &json)
     }
 }
 // === END: [2026-12-04] Отдельное хранилище сохранённых вкладок и истории (saved_tabs.json) ===
@@ -858,6 +852,7 @@ pub struct ProfileStore {
     pub saved_credentials: Vec<SavedCredential>,
     #[serde(default)]
     pub default_rdp_credential_id: Option<String>,
+    #[serde(default)]
     pub recent_hosts: Vec<String>,
     #[serde(default = "default_font_size")]
     pub font_size: f32,
@@ -1438,56 +1433,65 @@ impl ProfileStore {
 
     pub fn load() -> Self {
         let path = Self::config_path();
-        if let Ok(content) = fs::read_to_string(&path) {
-            if let Ok(mut store) = serde_json::from_str::<Self>(&content) {
-                if store.default_username.trim().is_empty() {
-                    store.default_username = whoami();
-                }
-// === START: [2026-11-27] Обновление инициализации полей ProfileStore::load ===
-// === START: [2026-11-27] Обновление ProfileStore::load для ui_font_size ===
-                if store.ui_scale < 0.7 || store.ui_scale > 2.5 {
-                    store.ui_scale = default_ui_scale();
-                }
-                if store.ui_font_size < 10.0 || store.ui_font_size > 28.0 {
-                    store.ui_font_size = default_ui_font_size();
-                }
-// === START: [2026-12-18] Заполнение групп доп. клавиш по умолчанию при пустом списке ===
-                if store.extra_key_groups.is_empty() {
-                    store.extra_key_groups = default_extra_key_groups();
-                }
-// === END: [2026-12-18] Заполнение групп доп. клавиш по умолчанию при пустом списке ===
-                if store.notify_output_lines > 10 {
-                    store.notify_output_lines = default_notify_output_lines();
-                }
-                if store.notify_min_duration_secs == 0 || store.notify_min_duration_secs > 120 {
-                    store.notify_min_duration_secs = default_notify_min_secs();
-                }
-                if store.notify_idle_ms < 300 || store.notify_idle_ms > 30000 {
-                    store.notify_idle_ms = default_notify_idle_ms();
-                }
-                if store.scrollback_lines < 200 || store.scrollback_lines > 10000 {
-                    store.scrollback_lines = default_scrollback_lines();
-                }
-                store.window_state = store.window_state.sanitized();
-                // === START: [2026-12-14] Однократная миграция основного модификатора на Alt для Windows/Linux ===
-                #[cfg(not(any(target_os = "macos", target_os = "android")))]
-                if !store.hotkeys.desktop_alt_default_migrated
-                    || store.hotkeys.primary_modifier == PrimaryHotkeyModifier::Command
-                {
-                    store.hotkeys.primary_modifier = PrimaryHotkeyModifier::Alt;
-                    store.hotkeys.desktop_alt_default_migrated = true;
-                    let _ = store.save();
-                }
-                // === END: [2026-12-14] Однократная миграция основного модификатора на Alt для Windows/Linux ===
-// === START: [2026-12-18] Миграция хоткея боковой панели профилей на Mod+Shift+E ===
-                if !store.hotkeys.profiles_hotkey_shift_e_migrated {
-                    if store.hotkeys.toggle_profiles_panel == HotkeyBinding::new(true, false, false, "B") {
-                        store.hotkeys.toggle_profiles_panel = HotkeyBinding::new(true, true, false, "E");
+        let file_existed = path.exists();
+        if file_existed {
+            match fs::read_to_string(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|content| serde_json::from_str::<Self>(&content).map_err(|e| e.to_string()))
+            {
+                Ok(mut store) => {
+                    if store.default_username.trim().is_empty() {
+                        store.default_username = whoami();
                     }
-                    store.hotkeys.profiles_hotkey_shift_e_migrated = true;
+                    if !store.font_size.is_finite() || !(8.0..=48.0).contains(&store.font_size) {
+                        store.font_size = default_font_size();
+                    }
+                    if !store.ui_scale.is_finite() || !(0.7..=2.5).contains(&store.ui_scale) {
+                        store.ui_scale = default_ui_scale();
+                    }
+                    if !store.ui_font_size.is_finite() || !(10.0..=28.0).contains(&store.ui_font_size) {
+                        store.ui_font_size = default_ui_font_size();
+                    }
+                    if !store.profiles_sidebar_width.is_finite()
+                        || !(140.0..=600.0).contains(&store.profiles_sidebar_width)
+                    {
+                        store.profiles_sidebar_width = default_profiles_sidebar_width();
+                    }
+                    if store.extra_key_groups.is_empty() {
+                        store.extra_key_groups = default_extra_key_groups();
+                    }
+                    if store.notify_output_lines > 10 {
+                        store.notify_output_lines = default_notify_output_lines();
+                    }
+                    if store.notify_min_duration_secs == 0 || store.notify_min_duration_secs > 120 {
+                        store.notify_min_duration_secs = default_notify_min_secs();
+                    }
+                    if store.notify_idle_ms < 300 || store.notify_idle_ms > 30000 {
+                        store.notify_idle_ms = default_notify_idle_ms();
+                    }
+                    if store.scrollback_lines < 200 || store.scrollback_lines > 10000 {
+                        store.scrollback_lines = default_scrollback_lines();
+                    }
+                    store.window_state = store.window_state.sanitized();
+                    #[cfg(not(any(target_os = "macos", target_os = "android")))]
+                    if !store.hotkeys.desktop_alt_default_migrated
+                        || store.hotkeys.primary_modifier == PrimaryHotkeyModifier::Command
+                    {
+                        store.hotkeys.primary_modifier = PrimaryHotkeyModifier::Alt;
+                        store.hotkeys.desktop_alt_default_migrated = true;
+                        let _ = store.save();
+                    }
+                    if !store.hotkeys.profiles_hotkey_shift_e_migrated {
+                        if store.hotkeys.toggle_profiles_panel == HotkeyBinding::new(true, false, false, "B") {
+                            store.hotkeys.toggle_profiles_panel = HotkeyBinding::new(true, true, false, "E");
+                        }
+                        store.hotkeys.profiles_hotkey_shift_e_migrated = true;
+                    }
+                    return store;
                 }
-// === END: [2026-12-18] Миграция хоткея боковой панели профилей на Mod+Shift+E ===
-                return store;
+                Err(_) => {
+                    backup_corrupt_file(&path);
+                }
             }
         }
 
@@ -1551,22 +1555,16 @@ impl ProfileStore {
 // === END: [2026-11-27] Обновление ProfileStore::load для restore_tabs_on_startup ===
 // === END: [2026-11-27] Обновление ProfileStore::load для ui_font_size ===
 // === END: [2026-11-27] Обновление инициализации полей ProfileStore::load ===
-        let _ = store.save();
+        if !file_existed {
+            let _ = store.save();
+        }
         store
     }
 
     pub fn save(&self) -> Result<(), std::io::Error> {
         let path = Self::config_path();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let json = serde_json::to_string_pretty(self)?;
-// === START: [2026-11-30] Атомарная запись profiles.json через временный файл ===
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, json)?;
-        fs::rename(&tmp, &path)?;
-// === END: [2026-11-30] Атомарная запись profiles.json через временный файл ===
-        Ok(())
+        write_private_file_atomic(&path, json.as_bytes())
     }
 
     pub fn find_by_host_or_name(&self, query: &str) -> Option<Profile> {
@@ -1593,8 +1591,30 @@ impl ProfileStore {
         let _ = self.save();
     }
 
+    pub fn cleanup_orphan_vault_key(&self, old_vkey: &str) {
+        if old_vkey.is_empty() {
+            return;
+        }
+        let still_used = self
+            .profiles
+            .iter()
+            .any(|p| vault_key_for_profile(p) == old_vkey);
+        if !still_used {
+            delete_vault_password(old_vkey);
+        }
+    }
+
     pub fn delete_profile(&mut self, id: &str) {
+        let removed_keys: Vec<String> = self
+            .profiles
+            .iter()
+            .filter(|p| p.id == id)
+            .map(vault_key_for_profile)
+            .collect();
         self.profiles.retain(|p| p.id != id);
+        for key in removed_keys {
+            self.cleanup_orphan_vault_key(&key);
+        }
         self.deleted_profiles
             .insert(id.to_string(), chrono::Local::now().timestamp());
         let _ = self.save();
@@ -1686,10 +1706,87 @@ pub fn whoami() -> String {
         .unwrap_or_else(|_| "user".to_string())
 }
 
+pub fn is_internal_sync_vault_key(k: &str) -> bool {
+    k.starts_with("sync|") || k.starts_with("sync:")
+}
+
+pub(crate) fn write_private_file_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+            if !parent.exists() {
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)?;
+            } else {
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            fs::create_dir_all(parent)?;
+        }
+    }
+
+    let tmp = path.with_extension(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!("{e}.tmp"))
+            .unwrap_or_else(|| "tmp".to_string()),
+    );
+    {
+        use std::io::Write;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(data)?;
+        let _ = file.sync_all();
+    }
+    fs::rename(&tmp, path)?;
+    set_private_permissions(path);
+    Ok(())
+}
+
+fn backup_corrupt_file(path: &std::path::Path) {
+    if !path.exists() {
+        return;
+    }
+    let ts = chrono::Local::now().timestamp();
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let backup = path.with_file_name(format!("{name}.corrupt_{ts}"));
+    if !backup.exists() {
+        let _ = fs::copy(path, backup);
+    }
+}
+
 pub fn uuid_simple() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-    format!("{:x}", now)
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let rand_tail = {
+        use aes_gcm::{
+            aead::{Generate, Key},
+            Aes256Gcm,
+        };
+        let bytes = Key::<Aes256Gcm>::generate();
+        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+    };
+    format!("{:x}-{:x}-{:x}", now, seq, rand_tail)
 }
 
 // === START: [2026-11-27] Зашифрованное локальное хранилище паролей (vault.dat, AES-256-GCM) ===
@@ -1729,9 +1826,7 @@ fn generate_and_save_salt(salt_path: &std::path::Path) -> Vec<u8> {
         Aes256Gcm,
     };
     let new_salt = Key::<Aes256Gcm>::generate().to_vec();
-    if fs::write(salt_path, &new_salt).is_ok() {
-        set_private_permissions(salt_path);
-    }
+    let _ = write_private_file_atomic(salt_path, &new_salt);
     new_salt
 }
 // === END: [2026-11-30] Адаптация генерации соли под aes-gcm 0.11 ===
@@ -1808,9 +1903,16 @@ fn save_vault_map_to(dir: &std::path::Path, prefix: &[u8], map: &HashMap<String,
 
 fn load_vault_map() -> HashMap<String, String> {
     let dir = vault_dir();
-    load_vault_map_from(&dir, b"remote-shell-vault-v1:")
+    if let Some(map) = load_vault_map_from(&dir, b"remote-shell-vault-v1:")
         .or_else(|| load_vault_map_from(&dir, b"urazov-ssh-vault-v1:"))
-        .unwrap_or_default()
+    {
+        return map;
+    }
+    let vault_path = dir.join("vault.dat");
+    if vault_path.exists() {
+        backup_corrupt_file(&vault_path);
+    }
+    HashMap::new()
 }
 
 fn save_vault_map(map: &HashMap<String, String>) {
@@ -1828,7 +1930,7 @@ pub(crate) fn merge_vault_entries(updates: &HashMap<String, String>) {
     }
     let mut map = load_vault_map();
     for (k, v) in updates {
-        if !k.starts_with("sync|") && !v.is_empty() {
+        if !is_internal_sync_vault_key(k) && !v.is_empty() {
             map.insert(k.clone(), v.clone());
         }
     }
@@ -1892,16 +1994,9 @@ pub fn import_ssh_key_content(name: &str, content: &str) -> Result<PathBuf, Stri
     };
 
     let dir = ssh_keys_dir();
-    fs::create_dir_all(&dir).map_err(|e| format!("Не удалось создать папку ключей: {e}"))?;
     let path = dir.join(filename);
-    fs::write(&path, normalized.as_bytes())
+    write_private_file_atomic(&path, normalized.as_bytes())
         .map_err(|e| format!("Не удалось сохранить ключ: {e}"))?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    }
 
     Ok(path)
 }

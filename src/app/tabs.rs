@@ -234,6 +234,10 @@ impl Tab {
         } else if self.active_pane > idx {
             self.active_pane -= 1;
         }
+        if self.panes.len() <= 1 {
+            self.broadcast_mode = BroadcastMode::Off;
+            self.broadcast_targets.clear();
+        }
         false
     }
 

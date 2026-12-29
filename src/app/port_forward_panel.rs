@@ -500,21 +500,21 @@ impl SshApp {
                                         profile.port_forwards.iter_mut().find(|r| r.id == rule_id)
                                     {
                                         *slot = updated.clone();
-                                    }
-                                    if let Some(t) = &session.tunnels {
-                                        let was_running = matches!(
-                                            t.status_of(&rule_id),
-                                            TunnelRuleStatus::Active { .. }
-                                                | TunnelRuleStatus::Starting
-                                        );
-                                        if was_running {
-                                            t.stop_rule(&rule_id);
+                                        if let Some(t) = &session.tunnels {
+                                            let was_running = matches!(
+                                                t.status_of(&rule_id),
+                                                TunnelRuleStatus::Active { .. }
+                                                    | TunnelRuleStatus::Starting
+                                            );
+                                            if was_running {
+                                                t.stop_rule(&rule_id);
+                                            }
+                                            if was_running || updated.auto_start {
+                                                t.start_rule(updated);
+                                            }
                                         }
-                                        if was_running || updated.auto_start {
-                                            t.start_rule(updated);
-                                        }
+                                        sync_profile_to_store = Some((**profile).clone());
                                     }
-                                    sync_profile_to_store = Some((**profile).clone());
                                     self.port_forward_ui.editing_rule_id = None;
                                     self.port_forward_ui.cli_error = None;
                                 }

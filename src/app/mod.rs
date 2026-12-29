@@ -413,7 +413,8 @@ impl SshApp {
             sync_merge_plan: None,
             sync_confirm_overwrite: false,
             sync_startup_checked: false,
-            sync_github_token: crate::profile::load_vault_password("sync:github_token")
+            sync_github_token: crate::profile::load_vault_password("sync|github_token")
+                .or_else(|| crate::profile::load_vault_password("sync:github_token"))
                 .unwrap_or_default(),
             sync_auto_dirty_since: None,
             sync_show_backups_modal: false,
@@ -616,7 +617,16 @@ impl SshApp {
         let res = if cfg.linked_file_path.starts_with("content://") {
             #[cfg(target_os = "android")]
             {
-                crate::android_write_sync_uri_bytes(&cfg.linked_file_path, &bytes)
+                match crate::android_read_sync_uri_bytes(&cfg.linked_file_path) {
+                    Some(ex) => crate::sync::check_safe_auto_overwrite(
+                        (!ex.is_empty()).then_some(ex.as_slice()),
+                        &self.sync_master_password,
+                        cfg.last_synced_hash.as_deref(),
+                        self.profile_store.profiles.len(),
+                    )
+                    .and_then(|_| crate::android_write_sync_uri_bytes(&cfg.linked_file_path, &bytes)),
+                    None => Err("Не удалось прочитать SAF-файл перед авто-записью".to_string()),
+                }
             }
             #[cfg(not(target_os = "android"))]
             {
@@ -624,7 +634,14 @@ impl SshApp {
             }
         } else {
             let p = std::path::Path::new(&cfg.linked_file_path);
-            let existing = std::fs::read(p).ok();
+            let existing = if p.exists() {
+                match std::fs::read(p) {
+                    Ok(b) => Some(b),
+                    Err(_) => return,
+                }
+            } else {
+                None
+            };
             crate::sync::check_safe_auto_overwrite(
                 existing.as_deref(),
                 &self.sync_master_password,
@@ -1599,15 +1616,20 @@ impl eframe::App for SshApp {
                 if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
                     if let Some(session) = tab.active_session_mut() {
                         if session.is_ssh() {
-                            if !session.sftp_open {
+                            let was_open = session.sftp_open;
+                            if !was_open {
                                 session.sftp_open = true;
                                 session.open_sftp_at_terminal_cwd();
                             }
-                            let cwd = session
-                                .sftp_state
-                                .lock()
-                                .map(|s| s.cwd.clone())
-                                .unwrap_or_else(|_| "/".to_string());
+                            let cwd = if was_open {
+                                session
+                                    .sftp_state
+                                    .lock()
+                                    .map(|s| s.cwd.clone())
+                                    .unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
                             session.request_sftp_upload_items(sftp_uploads, cwd);
                         }
                     }
@@ -1674,6 +1696,7 @@ impl eframe::App for SshApp {
         let palette = get_theme_palette(self.profile_store.theme);
         let term_id = Id::unique("terminal_canvas");
         let modal_open = self.show_quick_connect
+            || self.confirm_delete_profile.is_some()
             || self.show_settings_modal
             || self.editing_profile.is_some()
             || self.renaming_tab_index.is_some()
@@ -1731,7 +1754,10 @@ impl eframe::App for SshApp {
                     self.sftp_local_pane.mobile_show_remote =
                         self.sftp_local_pane.active_is_remote;
                     ctx.memory_mut(|m| lock_terminal_focus(m, sftp_focus_id));
-                } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+                {
+                    #[cfg(target_os = "android")]
+                    crate::consume_android_escape_frame();
                     ctx.memory_mut(|m| lock_terminal_focus(m, sftp_focus_id));
                 }
             }
@@ -1947,25 +1973,23 @@ impl eframe::App for SshApp {
 
         let dropped_files = ctx.input(|i| i.raw.dropped_files.clone());
         if !dropped_files.is_empty() {
-    // === START: [2026-12-18] Отрисовка двухпанельного SFTP-менеджера вместо терминала при активном режиме Far/TC ===
-        if self.is_dual_pane_sftp_active() {
-            let frame = egui::Frame::NONE.fill(palette.bg).inner_margin(egui::Margin::same(6));
-            egui::CentralPanel::default().frame(frame).show(ui, |ui| {
-                self.render_dual_pane_sftp(ui, &palette);
-            });
-        } else if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
-// === END: [2026-12-18] Отрисовка двухпанельного SFTP-менеджера вместо терминала при активном режиме Far/TC ===
+            if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
                 if let Some(session) = tab.active_session_mut() {
                     if session.is_ssh() {
-                        if !session.sftp_open {
+                        let was_open = session.sftp_open;
+                        if !was_open {
                             session.sftp_open = true;
                             session.open_sftp_at_terminal_cwd();
                         }
-                        let cwd = session
-                            .sftp_state
-                            .lock()
-                            .map(|s| s.cwd.clone())
-                            .unwrap_or_else(|_| "/".to_string());
+                        let cwd = if was_open {
+                            session
+                                .sftp_state
+                                .lock()
+                                .map(|s| s.cwd.clone())
+                                .unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
                         let paths: Vec<_> = dropped_files
                             .into_iter()
                             .map(|df| df.path().to_path_buf())

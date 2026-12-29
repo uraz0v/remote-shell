@@ -8,6 +8,26 @@ use eframe::egui::{
     Color32, EventFilter, Key, RichText, Vec2,
 };
 
+pub(crate) fn split_host_and_port(host_part: &str, default_port: u16) -> (&str, u16) {
+    let trimmed = host_part.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some((host, port_str)) = rest.split_once("]:") {
+            return (host, port_str.parse().unwrap_or(default_port));
+        }
+        if let Some(host) = rest.strip_suffix(']') {
+            return (host, default_port);
+        }
+    }
+    if trimmed.matches(':').count() == 1 {
+        if let Some((host, port_str)) = trimmed.split_once(':') {
+            if let Ok(port) = port_str.parse::<u16>() {
+                return (host, port);
+            }
+        }
+    }
+    (trimmed, default_port)
+}
+
 impl SshApp {
     pub(super) fn open_quick_connect(&mut self) {
         self.show_quick_connect = true;
@@ -46,15 +66,7 @@ impl SshApp {
         } else {
             self.quick_connect_port.trim().parse::<u16>().unwrap_or(22)
         };
-        let (host_clean, port) = if host_part.contains(':') {
-            let mut hp = host_part.split(':');
-            (
-                hp.next().unwrap_or(host_part),
-                hp.next().and_then(|p| p.parse().ok()).unwrap_or(default_port),
-            )
-        } else {
-            (host_part, default_port)
-        };
+        let (host_clean, port) = split_host_and_port(host_part, default_port);
 
         if is_rdp {
             let mut p = Profile::new_rdp(host_clean, host_clean, user);
@@ -63,7 +75,9 @@ impl SshApp {
             p.rdp_credential_id = self.quick_connect_rdp_cred_id.clone();
             p
         } else if is_cisco {
-            Profile::new_cisco(host_clean, host_clean, user)
+            let mut p = Profile::new_cisco(host_clean, host_clean, user);
+            p.port = port;
+            p
         } else {
             let key_trimmed = self.quick_connect_key_path.trim();
             let auth_type = if key_trimmed.is_empty() {
@@ -435,29 +449,37 @@ impl SshApp {
                 }
 
                 if let Some((del_id, del_name)) = self.confirm_delete_profile.clone() {
-                    egui::Window::new("Подтверждение удаления")
-                        .collapsible(false)
-                        .resizable(false)
-                        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                        .show(ctx, |ui| {
-                            ui.label(format!("Удалить профиль «{}»?", del_name));
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                if ui.button("🗑 Удалить").clicked() {
-                                    self.profile_store.profiles.retain(|pr| pr.id != del_id);
-                                    self.save_config_now();
-                                    self.confirm_delete_profile = None;
-                                }
-                                if ui.button("Отмена").clicked() {
-                                    self.confirm_delete_profile = None;
-                                }
+                    let del_esc = ui.input(escape_pressed);
+                    if del_esc {
+                        #[cfg(target_os = "android")]
+                        crate::consume_android_escape_frame();
+                        self.confirm_delete_profile = None;
+                    } else {
+                        egui::Window::new("Подтверждение удаления")
+                            .collapsible(false)
+                            .resizable(false)
+                            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                            .show(ctx, |ui| {
+                                ui.label(format!("Удалить профиль «{}»?", del_name));
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    if ui.button("🗑 Удалить").clicked() {
+                                        self.profile_store.delete_profile(&del_id);
+                                        self.save_synced_config_now();
+                                        self.confirm_delete_profile = None;
+                                    }
+                                    if ui.button("Отмена").clicked() {
+                                        self.confirm_delete_profile = None;
+                                    }
+                                });
                             });
-                        });
+                    }
                 }
 
                 ui.separator();
-                let key_modal_open =
-                    self.key_picker_target.is_some() || self.key_paste_target.is_some();
+                let key_modal_open = self.key_picker_target.is_some()
+                    || self.key_paste_target.is_some()
+                    || self.confirm_delete_profile.is_some();
                 let (enter_plain, shift_enter, cmd_enter, esc_pressed) = ui.input(|i| {
                     let eff = super::hotkeys::effective_modifiers(i);
                     let cmd = eff.mac_cmd || eff.command || eff.ctrl;

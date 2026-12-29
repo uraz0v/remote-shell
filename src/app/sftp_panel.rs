@@ -897,6 +897,7 @@ impl SshApp {
             self.sftp_local_pane.last_synced_remote_cwd = remote_cwd.clone();
             self.sftp_local_pane.remote_path_input = remote_cwd.clone();
             self.sftp_local_pane.remote_cursor_idx = 0;
+            self.sftp_selected.clear();
         }
 
         let mut local_nav_to: Option<std::path::PathBuf> = None;

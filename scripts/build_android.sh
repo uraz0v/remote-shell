@@ -68,6 +68,7 @@ OUT_DIR="target/android"
 WORK_DIR="$OUT_DIR/work"
 rm -rf "$WORK_DIR"
 mkdir -p "$WORK_DIR/res_flat" "$WORK_DIR/apk_stage/lib/arm64-v8a" "$WORK_DIR/java_classes"
+trap 'rm -f "$WORK_DIR/release.keystore"' EXIT
 
 # === START: [2026-12-08] Компиляция Java-классов Remote Shell (com.remoteshell.app) -> classes.dex (javac + d8) ===
 javac --release 11 -classpath "$ANDROID_JAR" -d "$WORK_DIR/java_classes" \
@@ -109,6 +110,10 @@ if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
     KEY_ALIAS="${ANDROID_KEY_ALIAS:-androiddebugkey}"
     KEY_PASS="${ANDROID_KEY_PASS:-$KS_PASS}"
 else
+    if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+        echo "В GitHub Actions отсутствует ANDROID_KEYSTORE_BASE64 — релизная подпись невозможна." >&2
+        exit 1
+    fi
     KEYSTORE="$HOME/.android/debug.keystore"
     if [ ! -f "$KEYSTORE" ]; then
         mkdir -p "$HOME/.android"
@@ -122,10 +127,11 @@ else
     KEY_PASS="android"
 fi
 
+export KS_PASS KEY_PASS
 "$BUILD_TOOLS_DIR/apksigner" sign \
     --ks "$KEYSTORE" \
-    --ks-pass "pass:$KS_PASS" \
-    --key-pass "pass:$KEY_PASS" \
+    --ks-pass env:KS_PASS \
+    --key-pass env:KEY_PASS \
     --ks-key-alias "$KEY_ALIAS" \
     --out "$FINAL_APK" \
     "$WORK_DIR/aligned.apk"

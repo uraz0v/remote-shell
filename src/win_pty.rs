@@ -107,7 +107,10 @@ extern "system" {
         lp_process_information: *mut PROCESS_INFORMATION,
     ) -> BOOL;
     fn TerminateProcess(h_process: HANDLE, u_exit_code: u32) -> BOOL;
+    fn WaitForSingleObject(h_handle: HANDLE, dw_milliseconds: DWORD) -> DWORD;
 }
+
+const INFINITE: DWORD = 0xFFFF_FFFF;
 
 fn to_wide_null(s: &str) -> Vec<u16> {
     OsStr::new(s)
@@ -116,12 +119,38 @@ fn to_wide_null(s: &str) -> Vec<u16> {
         .collect()
 }
 
+struct WinConPtyHandles {
+    h_pc: Option<HPCON>,
+    h_process: Option<HANDLE>,
+}
+
+unsafe impl Send for WinConPtyHandles {}
+
 pub struct WinConPty {
-    h_pc: HPCON,
-    h_process: HANDLE,
+    inner: std::sync::Arc<std::sync::Mutex<WinConPtyHandles>>,
 }
 
 unsafe impl Send for WinConPty {}
+
+impl WinConPtyHandles {
+    fn close_pseudo_console_only(&mut self) {
+        if let Some(h_pc) = self.h_pc.take() {
+            unsafe {
+                ClosePseudoConsole(h_pc);
+            }
+        }
+    }
+
+    fn terminate_and_close(&mut self) {
+        if let Some(h_proc) = self.h_process.take() {
+            unsafe {
+                let _ = TerminateProcess(h_proc, 0);
+                CloseHandle(h_proc);
+            }
+        }
+        self.close_pseudo_console_only();
+    }
+}
 
 impl WinConPty {
     pub fn spawn(
@@ -247,37 +276,44 @@ impl WinConPty {
             CloseHandle(pi.h_thread);
             let reader = File::from_raw_handle(out_read as RawHandle);
             let writer = File::from_raw_handle(in_write as RawHandle);
+            let inner = std::sync::Arc::new(std::sync::Mutex::new(WinConPtyHandles {
+                h_pc: Some(h_pc),
+                h_process: Some(pi.h_process),
+            }));
+            let watch_inner = std::sync::Arc::clone(&inner);
+            let raw_proc = pi.h_process as usize;
+            std::thread::spawn(move || {
+                let _ = WaitForSingleObject(raw_proc as HANDLE, INFINITE);
+                if let Ok(mut guard) = watch_inner.lock() {
+                    guard.close_pseudo_console_only();
+                }
+            });
 
-            Ok((
-                Self {
-                    h_pc,
-                    h_process: pi.h_process,
-                },
-                reader,
-                writer,
-            ))
+            Ok((Self { inner }, reader, writer))
         }
     }
 
     pub fn resize(&self, cols: u16, rows: u16) {
-        unsafe {
-            let _ = ResizePseudoConsole(
-                self.h_pc,
-                COORD {
-                    x: cols.max(2) as i16,
-                    y: rows.max(2) as i16,
-                },
-            );
+        if let Ok(guard) = self.inner.lock() {
+            if let Some(h_pc) = guard.h_pc {
+                unsafe {
+                    let _ = ResizePseudoConsole(
+                        h_pc,
+                        COORD {
+                            x: cols.max(2) as i16,
+                            y: rows.max(2) as i16,
+                        },
+                    );
+                }
+            }
         }
     }
 }
 
 impl Drop for WinConPty {
     fn drop(&mut self) {
-        unsafe {
-            let _ = TerminateProcess(self.h_process, 0);
-            CloseHandle(self.h_process);
-            ClosePseudoConsole(self.h_pc);
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.terminate_and_close();
         }
     }
 }

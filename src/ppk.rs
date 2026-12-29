@@ -27,17 +27,30 @@ pub fn prepare_private_key_pem(raw: &str) -> Result<String, String> {
         );
     }
 
-    if let Some(begin_idx) = trimmed.find("-----BEGIN ") {
-        let slice = &trimmed[begin_idx..];
-        if let Some(end_rel) = slice.find("-----END ") {
-            let after_end = &slice[end_rel..];
-            let end_line_len = after_end
-                .find('\n')
-                .unwrap_or(after_end.len());
-            let mut extracted = slice[..end_rel + end_line_len].trim().to_string();
-            extracted.push('\n');
-            return Ok(extracted);
+    if trimmed.contains("-----BEGIN ") {
+        let mut search_from = 0usize;
+        while let Some(rel) = trimmed[search_from..].find("-----BEGIN ") {
+            let begin_idx = search_from + rel;
+            let after_begin = &trimmed[begin_idx..];
+            let header_end = after_begin.find('\n').unwrap_or(after_begin.len());
+            let header_line = after_begin[..header_end].trim();
+            if header_line.ends_with("PRIVATE KEY-----") {
+                if let Some(end_rel) = after_begin.find("-----END ") {
+                    let after_end = &after_begin[end_rel..];
+                    let end_line_len = after_end.find('\n').unwrap_or(after_end.len());
+                    let end_line = after_end[..end_line_len].trim();
+                    if end_line.ends_with("PRIVATE KEY-----") {
+                        let mut extracted = after_begin[..end_rel + end_line_len].trim().to_string();
+                        extracted.push('\n');
+                        return Ok(extracted);
+                    }
+                }
+            }
+            search_from = begin_idx + header_end.max(1);
         }
+        return Err(
+            "В файле не найден блок приватного ключа (-----BEGIN ... PRIVATE KEY-----).".to_string(),
+        );
     }
 
     let mut out = trimmed.to_string();

@@ -1349,9 +1349,11 @@ impl SshApp {
                                                 {
                                                     let t = self.sync_github_token.trim();
                                                     if t.is_empty() {
+                                                        crate::profile::delete_vault_password("sync|github_token");
                                                         crate::profile::delete_vault_password("sync:github_token");
                                                     } else {
-                                                        crate::profile::save_vault_password("sync:github_token", t);
+                                                        crate::profile::save_vault_password("sync|github_token", t);
+                                                        crate::profile::delete_vault_password("sync:github_token");
                                                     }
                                                 }
                                                 ui.end_row();
@@ -2367,12 +2369,22 @@ impl SshApp {
         std::thread::spawn(move || {
             let res: Result<Option<String>, String> = (|| {
                 match cfg.backend {
-                crate::sync::SyncBackend::CloudOrFile => {
+                        crate::sync::SyncBackend::CloudOrFile => {
                     if cfg.linked_file_path.trim().is_empty() {
                         Err("Сначала выберите или создайте файл синхронизации".to_string())
                     } else if cfg.linked_file_path.starts_with("content://") {
                         #[cfg(target_os = "android")]
                         {
+                            if is_auto {
+                                let existing = crate::android_read_sync_uri_bytes(&cfg.linked_file_path)
+                                    .ok_or_else(|| "Авто-синхронизация остановлена: не удалось прочитать SAF-файл".to_string())?;
+                                crate::sync::check_safe_auto_overwrite(
+                                    (!existing.is_empty()).then_some(existing.as_slice()),
+                                    &master_pw,
+                                    cfg.last_synced_hash.as_deref(),
+                                    local_profiles_count,
+                                )?;
+                            }
                             crate::android_write_sync_uri_bytes(&cfg.linked_file_path, &bytes)
                                 .map(|()| None)
                         }
@@ -2382,10 +2394,11 @@ impl SshApp {
                         }
                     } else {
                         let p = std::path::Path::new(&cfg.linked_file_path);
-                        if is_auto {
-                            let existing = std::fs::read(p).ok();
+                        if is_auto && p.exists() {
+                            let existing = std::fs::read(p)
+                                .map_err(|e| format!("Авто-синхронизация остановлена: не удалось прочитать удалённый файл ({e})"))?;
                             crate::sync::check_safe_auto_overwrite(
-                                existing.as_deref(),
+                                Some(existing.as_slice()),
                                 &master_pw,
                                 cfg.last_synced_hash.as_deref(),
                                 local_profiles_count,
@@ -2395,16 +2408,28 @@ impl SshApp {
                     }
                 }
                 crate::sync::SyncBackend::Sftp => {
+                    if is_auto {
+                        let existing = crate::sync::sftp_download_sync_bytes(
+                            &cfg,
+                            &store,
+                            sftp_pw.clone(),
+                        )?;
+                        crate::sync::check_safe_auto_overwrite(
+                            existing.as_deref(),
+                            &master_pw,
+                            cfg.last_synced_hash.as_deref(),
+                            local_profiles_count,
+                        )?;
+                    }
                     crate::sync::sftp_upload_sync_bytes(&cfg, &store, sftp_pw, &bytes).map(|()| None)
                 }
                 crate::sync::SyncBackend::GitHubGist => {
                     if is_auto && !cfg.gist_id.trim().is_empty() {
-                        let existing = crate::sync::gist_pull(
+                        let existing = crate::sync::gist_pull_optional(
                             &gist_token,
                             &cfg.gist_id,
                             &cfg.gist_filename,
-                        )
-                        .ok();
+                        )?;
                         crate::sync::check_safe_auto_overwrite(
                             existing.as_deref(),
                             &master_pw,
@@ -2577,6 +2602,20 @@ impl SshApp {
                                     &mut kd.take_remote,
                                     format!("🔑 {} ({tag})", kd.filename),
                                 );
+                            }
+                            ui.add_space(6.0);
+                        }
+
+                        if !plan.new_credentials.is_empty() {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Сохранённые учётные записи ({} шт.):",
+                                    plan.new_credentials.len()
+                                ))
+                                .strong(),
+                            );
+                            for (cred, take) in &mut plan.new_credentials {
+                                ui.checkbox(take, format!("🔑 {} ({})", cred.label, cred.username));
                             }
                             ui.add_space(6.0);
                         }

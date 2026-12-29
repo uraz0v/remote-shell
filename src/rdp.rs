@@ -165,7 +165,9 @@ pub enum RdpCmd {
 // === END: [2026-11-27] Zero-buffer очередь патчей/кадров RDP и поддержка картинок в буфере обмена ===
 
 // === START: [2026-11-30] Неблокирующий буфер обмена, пауза скрытых вкладок и динамический scale_pct в RdpSession ===
+#[cfg(not(target_os = "android"))]
 struct BusyReset(Arc<AtomicBool>);
+#[cfg(not(target_os = "android"))]
 impl Drop for BusyReset {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
@@ -411,15 +413,15 @@ impl RdpSession {
     }
 
     pub fn send_wheel(&self, vertical: bool, delta: f32, x: u16, y: u16) {
-        let ticks = (delta / 20.0).round() as i16;
-        if ticks == 0 {
+        let units = (delta * 6.0).round().clamp(-32_400.0, 32_400.0) as i16;
+        if units == 0 {
             return;
         }
         self.send_ops(vec![
             InputOp::MouseMove(MousePosition { x, y }),
             InputOp::WheelRotations(WheelRotations {
                 is_vertical: vertical,
-                rotation_units: ticks * 120,
+                rotation_units: units,
             }),
         ]);
     }
@@ -932,12 +934,13 @@ pub fn egui_key_to_scancode(key: egui::Key) -> Option<Scancode> {
 }
 
 fn resolve_addrs_ipv4_first(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
-    let addrs: Vec<SocketAddr> = (host, port)
+    let clean_host = crate::session::clean_host_for_socket(host);
+    let addrs: Vec<SocketAddr> = (clean_host, port)
         .to_socket_addrs()
-        .map_err(|e| format!("Ошибка DNS для {host}:{port}: {e}"))?
+        .map_err(|e| format!("Ошибка DNS для {clean_host}:{port}: {e}"))?
         .collect();
     if addrs.is_empty() {
-        return Err(format!("Не найдены адреса для {host}:{port}"));
+        return Err(format!("Не найдены адреса для {clean_host}:{port}"));
     }
     let mut v4: Vec<SocketAddr> = addrs.iter().copied().filter(|a| a.is_ipv4()).collect();
     let v6: Vec<SocketAddr> = addrs.into_iter().filter(|a| a.is_ipv6()).collect();
@@ -988,6 +991,7 @@ fn fast_img_sig(w: usize, h: usize, bytes: &[u8]) -> u64 {
     hasher.finish()
 }
 
+#[cfg(not(target_os = "android"))]
 fn encode_rgba_to_dib(w: usize, h: usize, rgba: &[u8]) -> Option<Vec<u8>> {
     if w == 0 || h == 0 || rgba.len() < w * h * 4 || w > 8192 || h > 8192 {
         return None;
@@ -1858,16 +1862,29 @@ async fn run_rdp_loop(args: RdpLoopArgs) {
     }
     #[cfg(windows)]
     {
-        if !profile.rdp_shared_folders.is_empty() || profile.rdp_redirect_devices {
-            let drives: Vec<(u32, String)> = profile
-                .rdp_shared_folders
-                .iter()
-                .enumerate()
-                .map(|(idx, f)| ((idx as u32) + 1, f.name.clone()))
-                .collect();
-            let initial_drives = if drives.is_empty() { None } else { Some(drives) };
+        let mut valid_drives = Vec::new();
+        for (idx, f) in profile.rdp_shared_folders.iter().enumerate() {
+            let dev_id = ironrdp_rdpdr_native::FIRST_NAMED_DRIVE_DEVICE_ID + (idx as u32);
+            if let Ok(drv) = ironrdp_rdpdr_native::RedirectedDrive::new(
+                dev_id,
+                f.name.clone(),
+                f.path.as_str(),
+                false,
+            ) {
+                valid_drives.push(drv);
+            }
+        }
+        if !valid_drives.is_empty() {
+            if let Ok(factory) = ironrdp_rdpdr_native::WindowsRdpdrBackendFactory::from_drives(valid_drives) {
+                let initial = factory.initial_drives();
+                let rdpdr = Rdpdr::new(Box::new(factory.build()), "RemoteShell".to_string())
+                    .with_drives(Some(initial));
+                connector.attach_static_channel(rdpdr);
+            }
+            connector.attach_static_channel(Rdpsnd::new(Box::new(NoopRdpsndBackend)));
+        } else if profile.rdp_redirect_devices {
             let rdpdr = Rdpdr::new(Box::new(NoopRdpdrBackend), "RemoteShell".to_string())
-                .with_drives(initial_drives);
+                .with_drives(None);
             connector.attach_static_channel(rdpdr);
             connector.attach_static_channel(Rdpsnd::new(Box::new(NoopRdpsndBackend)));
         }
@@ -1923,10 +1940,17 @@ async fn run_rdp_loop(args: RdpLoopArgs) {
     connector.attach_static_channel(dvc);
 
     let should_upgrade = tokio::select! {
-        res = connect_begin(&mut framed, &mut connector) => match res {
-            Ok(u) => u,
-            Err(e) => {
+        res = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            connect_begin(&mut framed, &mut connector),
+        ) => match res {
+            Ok(Ok(u)) => u,
+            Ok(Err(e)) => {
                 set_status_and_repaint(&status, &repaint_ctx, RdpStatus::Error(format!("Ошибка рукопожатия RDP: {e}")));
+                return;
+            }
+            Err(_) => {
+                set_status_and_repaint(&status, &repaint_ctx, RdpStatus::Error("Таймаут рукопожатия RDP (15с)".to_string()));
                 return;
             }
         },
@@ -1936,6 +1960,7 @@ async fn run_rdp_loop(args: RdpLoopArgs) {
         }
     };
 
+    let clean_host = crate::session::clean_host_for_socket(&profile.host);
     let initial_stream = framed.into_inner_no_leftover();
     let cert_policy = if profile.rdp_ignore_cert {
         ironrdp_tls::CertificateValidation::DangerouslyAcceptInvalidCertificate
@@ -1943,10 +1968,17 @@ async fn run_rdp_loop(args: RdpLoopArgs) {
         ironrdp_tls::CertificateValidation::Strict
     };
     let (upgraded_stream, tls_cert) = tokio::select! {
-        res = ironrdp_tls::upgrade_with_certificate_validation(initial_stream, &profile.host, cert_policy) => match res {
-            Ok(r) => r,
-            Err(e) => {
+        res = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            ironrdp_tls::upgrade_with_certificate_validation(initial_stream, clean_host, cert_policy),
+        ) => match res {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
                 set_status_and_repaint(&status, &repaint_ctx, RdpStatus::Error(format!("Ошибка TLS: {e}")));
+                return;
+            }
+            Err(_) => {
+                set_status_and_repaint(&status, &repaint_ctx, RdpStatus::Error("Таймаут TLS-рукопожатия RDP (15с)".to_string()));
                 return;
             }
         },
@@ -1974,16 +2006,19 @@ async fn run_rdp_loop(args: RdpLoopArgs) {
 
 // === START: [2026-11-27] Финализация RDP-подключения с диагностикой этапа ===
     let outcome = tokio::select! {
-        res = connect_finalize_with_diag(
-            upgraded,
-            connector,
-            &mut upgraded_framed,
-            &mut network_client,
-            ServerName::new(&profile.host),
-            server_public_key,
+        res = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            connect_finalize_with_diag(
+                upgraded,
+                connector,
+                &mut upgraded_framed,
+                &mut network_client,
+                ServerName::new(clean_host),
+                server_public_key,
+            ),
         ) => match res {
-            Ok(r) => r,
-            Err((stage, e)) => {
+            Ok(Ok(r)) => r,
+            Ok(Err((stage, e))) => {
                 let mut detail = format!("{e}");
                 if let Some(src) = std::error::Error::source(&e) {
                     detail.push_str(&format!(" ({src})"));
@@ -1992,6 +2027,14 @@ async fn run_rdp_loop(args: RdpLoopArgs) {
                     &status,
                     &repaint_ctx,
                     RdpStatus::Error(format!("Ошибка авторизации RDP [{stage}]: {detail}")),
+                );
+                return;
+            }
+            Err(_) => {
+                set_status_and_repaint(
+                    &status,
+                    &repaint_ctx,
+                    RdpStatus::Error("Таймаут авторизации RDP (15с)".to_string()),
                 );
                 return;
             }
@@ -2550,9 +2593,11 @@ pub fn launch_external_rdp(profile: &Profile) -> Result<(), String> {
                 if !profile.rdp_domain.trim().is_empty() {
                     args.push(format!("/d:{}", profile.rdp_domain.trim()));
                 }
+                let mut password_for_stdin: Option<String> = None;
                 if let Some(pw) = &profile.session_password {
                     if !pw.is_empty() {
-                        args.push(format!("/p:{pw}"));
+                        args.push("/from-stdin".to_string());
+                        password_for_stdin = Some(pw.clone());
                     }
                 }
                 if profile.rdp_clipboard {
@@ -2564,11 +2609,19 @@ pub fn launch_external_rdp(profile: &Profile) -> Result<(), String> {
                 for folder in &profile.rdp_shared_folders {
                     args.push(format!("/drive:{},{}", folder.name, folder.path));
                 }
-                return Command::new(bin)
-                    .args(&args)
+                let mut cmd = Command::new(bin);
+                cmd.args(&args);
+                if password_for_stdin.is_some() {
+                    cmd.stdin(std::process::Stdio::piped());
+                }
+                let mut child = cmd
                     .spawn()
-                    .map(|_| ())
-                    .map_err(|e| format!("Ошибка запуска {bin}: {e}"));
+                    .map_err(|e| format!("Ошибка запуска {bin}: {e}"))?;
+                if let (Some(pw), Some(mut stdin)) = (password_for_stdin, child.stdin.take()) {
+                    use std::io::Write;
+                    let _ = writeln!(stdin, "{pw}");
+                }
+                return Ok(());
             }
         }
         if Command::new("which")

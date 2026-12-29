@@ -297,6 +297,10 @@ struct AnsiNormalizer {
 }
 
 impl AnsiNormalizer {
+    fn is_idle(&self) -> bool {
+        matches!(self.state, NormState::Normal) && self.pending.is_empty() && self.utf8_buf_len == 0
+    }
+
     fn update_last_graphic_from_slice(&mut self, input: &[u8]) {
         if input.is_empty() {
             return;
@@ -1258,26 +1262,26 @@ impl SharedTerminal {
 
     pub fn write_bytes_with_replies(&self, bytes: &[u8]) -> Vec<u8> {
 // === START: [2026-11-30] Нормализация CSI-последовательностей до сохранения в raw_history и разбора vt100 ===
-        let normalized: Cow<'_, [u8]> = if let Ok(mut norm) = self.ansi_norm.lock() {
-            match norm.normalize(bytes) {
-                Cow::Borrowed(_) => Cow::Borrowed(bytes),
-                Cow::Owned(v) => Cow::Owned(v),
-            }
-        } else {
-            Cow::Borrowed(bytes)
-        };
+        let (normalized, was_norm_idle): (Cow<'_, [u8]>, bool) =
+            if let Ok(mut norm) = self.ansi_norm.lock() {
+                let idle = norm.is_idle();
+                let res = match norm.normalize(bytes) {
+                    Cow::Borrowed(_) => Cow::Borrowed(bytes),
+                    Cow::Owned(v) => Cow::Owned(v),
+                };
+                (res, idle)
+            } else {
+                (Cow::Borrowed(bytes), true)
+            };
         let data: &[u8] = normalized.as_ref();
-// === START: [2026-12-18] Обновление osc7_cwd из входящего потока терминала ===
         if let Some(cwd) = parse_osc7_cwd(data) {
             if let Ok(mut g) = self.osc7_cwd.lock() {
                 *g = Some(cwd);
             }
         }
-// === END: [2026-12-18] Обновление osc7_cwd из входящего потока терминала ===
 
-// === START: [2026-11-30] Запись маркеров времени в raw_history и трекинг скролла ===
         let now_sec = Local::now().timestamp();
-        let need_raw_ts = if !data.is_empty() {
+        let need_raw_ts = if !data.is_empty() && was_norm_idle {
             self.timestamps
                 .lock()
                 .map(|mut ts| {
@@ -1520,9 +1524,13 @@ impl SharedTerminal {
     /// Получение последних видимых непустых строк экрана для сохранения между сессиями
 // === START: [2026-11-27] Склейка перенесённых строк (row_wrapped) в get_recent_lines ===
     pub fn get_recent_lines(&self, max_lines: usize) -> Vec<String> {
-        let Ok(parser) = self.parser.lock() else {
+        let Ok(mut parser) = self.parser.lock() else {
             return Vec::new();
         };
+        let old_sb = parser.screen().scrollback();
+        if old_sb > 0 {
+            parser.screen_mut().set_scrollback(0);
+        }
         let screen = parser.screen();
         let (rows_nz, cols_nz) = screen.size();
         let (rows, cols) = (rows_nz.get(), cols_nz.get());
@@ -1532,13 +1540,11 @@ impl SharedTerminal {
             let mut row_str = String::new();
             for c in 0..cols {
                 if let Some(cell) = screen.cell(r, c) {
-// === START: [2026-11-30] Zero-alloc на пустых ячейках в get_recent_lines и get_selected_text ===
                     if cell.has_contents() {
                         row_str.push_str(cell.contents());
                     } else {
                         row_str.push(' ');
                     }
-// === END: [2026-11-30] Zero-alloc на пустых ячейках в get_recent_lines и get_selected_text ===
                 }
             }
             if screen.row_wrapped(r) && r + 1 < rows {
@@ -1551,6 +1557,9 @@ impl SharedTerminal {
                 }
                 current.clear();
             }
+        }
+        if old_sb > 0 {
+            parser.screen_mut().set_scrollback(old_sb);
         }
         if lines.len() > max_lines {
             lines.split_off(lines.len() - max_lines)
@@ -1921,11 +1930,11 @@ impl SharedTerminal {
         let sb_u16 = sb as u16;
 
         let mut start_r = cur_row;
-        while start_r > 0 && screen.row_wrapped(start_r - 1) {
+        while start_r > 0 && screen.row_wrapped(start_r + sb_u16 - 1) {
             start_r -= 1;
         }
         let mut end_r = cur_row;
-        while end_r + 1 < rows && screen.row_wrapped(end_r) {
+        while ((end_r as usize) + sb + 1) < (rows as usize) && screen.row_wrapped(end_r + sb_u16) {
             end_r += 1;
         }
 
@@ -3383,14 +3392,19 @@ impl SharedTerminal {
                 }
             }
         }
-        let Ok(parser) = self.parser.lock() else {
+        let Ok(mut parser) = self.parser.lock() else {
             return (None, None);
         };
+        let old_sb = parser.screen().scrollback();
+        if old_sb > 0 {
+            parser.screen_mut().set_scrollback(0);
+        }
         let screen = parser.screen();
         let (cur_row, _) = screen.cursor_position();
         let (rows, cols) = screen.size();
         let start_row = cur_row.min(rows.get().saturating_sub(1));
         let mut checked = 0usize;
+        let mut result = (None, None);
         for r in (0..=start_row).rev() {
             let mut line = String::with_capacity(cols.get() as usize);
             for c in 0..cols.get() {
@@ -3410,14 +3424,18 @@ impl SharedTerminal {
             }
             let (full, base) = parse_prompt_cwd_line(&line);
             if full.is_some() || base.is_some() {
-                return (full, base);
+                result = (full, base);
+                break;
             }
             checked += 1;
             if checked >= 3 {
                 break;
             }
         }
-        (None, None)
+        if old_sb > 0 {
+            parser.screen_mut().set_scrollback(old_sb);
+        }
+        result
     }
 }
 
